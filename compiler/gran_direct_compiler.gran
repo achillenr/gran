@@ -60,7 +60,9 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
         "globals": { "args": 0 },
         "global_consts": {},
         "global_types": {},
-        "next_global_idx": 2, // [0]=args, [1]=rng_state, [2..]=globales utilisateur
+        "float_const_map": {},
+        "float_consts": [],
+        "next_global_idx": 2, // [0]=args, [1]=rng_state, [2..]=globales & constantes float
         "loop_breaks": [],
         "loop_continues": [],
         "loop_depth": 0,
@@ -179,14 +181,14 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
     emit_call_iat(code_buf, ctx, "iat_getheap")
     emit_mov_rr(code_buf, reg_r13(), reg_rax())
 
-    // Allouer et zero-initialiser la table des globales dans R15
-    var globals_bytes = ctx["next_global_idx"] * 8
-    if globals_bytes < 64: globals_bytes = 64
-    emit_mov_ri32(code_buf, reg_rcx(), globals_bytes)
+    // Allouer et zero-initialiser la table des globales + pool de constantes float dans R15
+    emit_mov_ri32(code_buf, reg_rcx(), 0)
+    var gbytes_patch1 = code_buf.length() - 4
     emit_call_rt(code_buf, ctx, "rt_alloc")
     emit_mov_rr(code_buf, reg_r15(), reg_rax())
     emit_mov_rr(code_buf, reg_rdi(), reg_r15())
-    emit_mov_ri32(code_buf, reg_rcx(), globals_bytes)
+    emit_mov_ri32(code_buf, reg_rcx(), 0)
+    var gbytes_patch2 = code_buf.length() - 4
     emit_xor_rr(code_buf, reg_rax(), reg_rax())
     emit_rep_stosb(code_buf)
 
@@ -198,6 +200,9 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
     emit_call_iat(code_buf, ctx, "iat_ticks")
     emit_or_ri(code_buf, reg_rax(), 1)
     emit_mov_mr(code_buf, reg_r15(), 8, reg_rax())
+
+    // Pre-charger le pool de constantes float NaN-boxees dans R15 (1 fois au demarrage)
+    emit_call_rt(code_buf, ctx, "rt_init_floats")
 
     var main_env = {
         "locals": {},
@@ -242,6 +247,13 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
     // Epilogue : ExitProcess(0)
     emit_xor_rr(code_buf, reg_rcx(), reg_rcx())
     emit_call_iat(code_buf, ctx, "iat_exit")
+
+    // Patcher la taille finale de R15 (globales + constantes float) et emettre rt_init_floats
+    var final_globals_bytes = align_up(ctx["next_global_idx"] * 8, 16)
+    if final_globals_bytes < 64: final_globals_bytes = 64
+    patch_u32(code_buf, gbytes_patch1, final_globals_bytes)
+    patch_u32(code_buf, gbytes_patch2, final_globals_bytes)
+    emit_init_floats_helper(code_buf, ctx)
 
     // 6. Patcher les appels runtime differes (rt_patches)
     var rpi = 0

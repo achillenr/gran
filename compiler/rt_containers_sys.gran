@@ -68,7 +68,7 @@ fn emit_rt_containers_sys(buf, ctx):
 
     // rt_list_get(rcx = list, rdx = tagged_idx) -> rax = val ou null (bounds checked + idx negatif)
     ctx["rt_table"]["rt_list_get"] = buf.length()
-    emit_sar_ri(buf, reg_rdx(), 1)
+    emit_unbox_int(buf, reg_rdx(), reg_r10())
     emit_mov_rm(buf, reg_r8(), reg_rcx(), 16) // len
     emit_cmp_ri(buf, reg_rdx(), 0)
     var jge_lg_pos = emit_jcc_ph(buf, cond_jge())
@@ -90,7 +90,7 @@ fn emit_rt_containers_sys(buf, ctx):
     var f_ls = rt_begin(buf, ctx, "rt_list_set", [reg_rbx(), reg_rsi(), reg_rdi()], 32)
     emit_mov_rr(buf, reg_rbx(), reg_rcx())
     emit_mov_rr(buf, reg_rsi(), reg_rdx())
-    emit_sar_ri(buf, reg_rsi(), 1)
+    emit_unbox_int(buf, reg_rsi(), reg_r10())
     emit_mov_rr(buf, reg_rdi(), reg_r8())
     emit_mov_rm(buf, reg_rax(), reg_rbx(), 16) // len
     emit_cmp_ri(buf, reg_rsi(), 0)
@@ -114,19 +114,14 @@ fn emit_rt_containers_sys(buf, ctx):
     emit_mov_rr(buf, reg_rax(), reg_rdi())
     rt_end(buf, f_ls)
 
-    // rt_len(rcx = list/dict/str) -> rax = tagged int
+    // rt_len(rcx = list/dict/str) -> rax = NaN-boxed int
     ctx["rt_table"]["rt_len"] = buf.length()
-    emit_test_rr(buf, reg_rcx(), reg_rcx())
-    var jz_len_z = emit_jcc_ph(buf, cond_je())
-    emit_test_ri(buf, reg_rcx(), 7)
-    var jnz_len_z = emit_jcc_ph(buf, cond_jne())
+    var len_nh = emit_jcc_not_heap(buf, reg_rcx(), reg_r10())
     emit_mov_rm(buf, reg_rax(), reg_rcx(), 16)
-    emit_shl_ri(buf, reg_rax(), 1)
-    emit_or_ri(buf, reg_rax(), 1)
+    emit_box_int(buf, reg_rax(), reg_r10())
     emit_ret(buf)
-    patch_here(buf, jz_len_z)
-    patch_here(buf, jnz_len_z)
-    emit_mov_ri32(buf, reg_rax(), 1) // tagged 0
+    patch_jmps(buf, len_nh)
+    emit_load_int_zero(buf, reg_rax())
     emit_ret(buf)
 
     // rt_list_first(rcx = list) -> rax = val ou null
@@ -161,7 +156,7 @@ fn emit_rt_containers_sys(buf, ctx):
 
     // rt_list_remove(rcx = list, rdx = tagged_idx) -> rax = removed (ownership transfere)
     ctx["rt_table"]["rt_list_remove"] = buf.length()
-    emit_sar_ri(buf, reg_rdx(), 1)
+    emit_unbox_int(buf, reg_rdx(), reg_r10())
     emit_mov_rm(buf, reg_r8(), reg_rcx(), 16) // len
     emit_cmp_ri(buf, reg_rdx(), 0)
     var jge_lr_pos = emit_jcc_ph(buf, cond_jge())
@@ -195,7 +190,7 @@ fn emit_rt_containers_sys(buf, ctx):
     // start
     emit_test_rr(buf, reg_rdx(), reg_rdx())
     var jz_lsl_s0 = emit_jcc_ph(buf, cond_je())
-    emit_sar_ri(buf, reg_rdx(), 1)
+    emit_unbox_int(buf, reg_rdx(), reg_r10())
     emit_cmp_ri(buf, reg_rdx(), 0)
     var jge_lsl_sp = emit_jcc_ph(buf, cond_jge())
     emit_add_rr(buf, reg_rdx(), reg_r9())
@@ -216,7 +211,7 @@ fn emit_rt_containers_sys(buf, ctx):
     emit_mov_rr(buf, reg_r8(), reg_r9())
     var jmp_lsl_ec = emit_jmp_ph(buf)
     patch_here(buf, jnz_lsl_en)
-    emit_sar_ri(buf, reg_r8(), 1)
+    emit_unbox_int(buf, reg_r8(), reg_r10())
     emit_cmp_ri(buf, reg_r8(), 0)
     var jge_lsl_ep = emit_jcc_ph(buf, cond_jge())
     emit_add_rr(buf, reg_r8(), reg_r9())
@@ -338,15 +333,9 @@ fn emit_rt_containers_sys(buf, ctx):
     emit_mov_rr(buf, reg_rax(), reg_rbx())
     rt_end(buf, f_dn)
 
-    // rt_hash_key(rcx = tagged_key) -> rax = hash (> 0, 63-bit positif)
-    // ZERO heuristique de pointeur : test rcx, 7 exact !
+    // rt_hash_key(rcx = nanboxed_key) -> rax = hash (> 0, 63-bit positif)
     var f_hk = rt_begin(buf, ctx, "rt_hash_key", [reg_rsi()], 0)
-    // FNV-1a offset basis = 0xcbf29ce484222325, prime = 0x100000001b3
-    // On charge les constantes exactes en 2 moities ou octets directs
-    emit_test_rr(buf, reg_rcx(), reg_rcx())
-    var jz_hk_scal = emit_jcc_ph(buf, cond_je())
-    emit_test_ri(buf, reg_rcx(), 7)
-    var jnz_hk_scal = emit_jcc_ph(buf, cond_jne())
+    var hk_nh = emit_jcc_not_heap(buf, reg_rcx(), reg_r10())
     emit_cmp_mi(buf, reg_rcx(), 8, -2) // string ?
     var jne_hk_scal = emit_jcc_ph(buf, cond_jne())
 
@@ -386,17 +375,16 @@ fn emit_rt_containers_sys(buf, ctx):
     emit_jmp_to(buf, hk_loop)
 
     // Hash scalaire (int/bool/null/float/obj)
-    patch_here(buf, jz_hk_scal)
-    patch_here(buf, jnz_hk_scal)
+    patch_jmps(buf, hk_nh)
     patch_here(buf, jne_hk_scal)
-    // Normaliser bool true(6)->3, false(2)->1 pour que d[true] == d[1]
+    // Normaliser bool true(6)->int(1), false(2)->int(0) pour que d[true] == d[1]
     emit_cmp_ri(buf, reg_rcx(), 6)
     var jne_hk_b1 = emit_jcc_ph(buf, cond_jne())
-    emit_mov_ri32(buf, reg_rcx(), 3)
+    emit_mov_int_lit(buf, reg_rcx(), 1)
     patch_here(buf, jne_hk_b1)
     emit_cmp_ri(buf, reg_rcx(), 2)
     var jne_hk_b2 = emit_jcc_ph(buf, cond_jne())
-    emit_mov_ri32(buf, reg_rcx(), 1)
+    emit_load_int_zero(buf, reg_rcx())
     patch_here(buf, jne_hk_b2)
     buf.add(72)
     buf.add(184)
@@ -754,10 +742,7 @@ fn emit_rt_containers_sys(buf, ctx):
     // 28. DISPATCHERS POLYMORPHES : index_get/set, slice, contains, remove
     // -------------------------------------------------------------
     ctx["rt_table"]["rt_index_get"] = buf.length()
-    emit_test_rr(buf, reg_rcx(), reg_rcx())
-    var jz_ig_null = emit_jcc_ph(buf, cond_je())
-    emit_test_ri(buf, reg_rcx(), 7)
-    var jnz_ig_null = emit_jcc_ph(buf, cond_jne())
+    var ig_nh = emit_jcc_not_heap(buf, reg_rcx(), reg_r10())
     emit_mov_rm(buf, reg_rax(), reg_rcx(), 8)
     emit_cmp_ri(buf, reg_rax(), -3)
     var jne_ig_nd = emit_jcc_ph(buf, cond_jne())
@@ -770,17 +755,13 @@ fn emit_rt_containers_sys(buf, ctx):
     emit_cmp_ri(buf, reg_rax(), -5)
     var jne_ig_null2 = emit_jcc_ph(buf, cond_jne())
     emit_jmp_rt(buf, ctx, "rt_list_get")
-    patch_here(buf, jz_ig_null)
-    patch_here(buf, jnz_ig_null)
+    patch_jmps(buf, ig_nh)
     patch_here(buf, jne_ig_null2)
     emit_xor_rr(buf, reg_rax(), reg_rax())
     emit_ret(buf)
 
     ctx["rt_table"]["rt_index_set"] = buf.length()
-    emit_test_rr(buf, reg_rcx(), reg_rcx())
-    var jz_is_null = emit_jcc_ph(buf, cond_je())
-    emit_test_ri(buf, reg_rcx(), 7)
-    var jnz_is_null = emit_jcc_ph(buf, cond_jne())
+    var is_nh = emit_jcc_not_heap(buf, reg_rcx(), reg_r10())
     emit_mov_rm(buf, reg_rax(), reg_rcx(), 8)
     emit_cmp_ri(buf, reg_rax(), -3)
     var jne_is_nd = emit_jcc_ph(buf, cond_jne())
@@ -789,17 +770,13 @@ fn emit_rt_containers_sys(buf, ctx):
     emit_cmp_ri(buf, reg_rax(), -5)
     var jne_is_null2 = emit_jcc_ph(buf, cond_jne())
     emit_jmp_rt(buf, ctx, "rt_list_set")
-    patch_here(buf, jz_is_null)
-    patch_here(buf, jnz_is_null)
+    patch_jmps(buf, is_nh)
     patch_here(buf, jne_is_null2)
     emit_xor_rr(buf, reg_rax(), reg_rax())
     emit_ret(buf)
 
     ctx["rt_table"]["rt_slice_dispatch"] = buf.length()
-    emit_test_rr(buf, reg_rcx(), reg_rcx())
-    var jz_sl_null = emit_jcc_ph(buf, cond_je())
-    emit_test_ri(buf, reg_rcx(), 7)
-    var jnz_sl_null = emit_jcc_ph(buf, cond_jne())
+    var sl_nh = emit_jcc_not_heap(buf, reg_rcx(), reg_r10())
     emit_mov_rm(buf, reg_rax(), reg_rcx(), 8)
     emit_cmp_ri(buf, reg_rax(), -2)
     var jne_sl_ns = emit_jcc_ph(buf, cond_jne())
@@ -808,17 +785,13 @@ fn emit_rt_containers_sys(buf, ctx):
     emit_cmp_ri(buf, reg_rax(), -5)
     var jne_sl_null2 = emit_jcc_ph(buf, cond_jne())
     emit_jmp_rt(buf, ctx, "rt_list_slice")
-    patch_here(buf, jz_sl_null)
-    patch_here(buf, jnz_sl_null)
+    patch_jmps(buf, sl_nh)
     patch_here(buf, jne_sl_null2)
     emit_xor_rr(buf, reg_rax(), reg_rax())
     emit_ret(buf)
 
     ctx["rt_table"]["rt_contains_dispatch"] = buf.length()
-    emit_test_rr(buf, reg_rcx(), reg_rcx())
-    var jz_cd_f = emit_jcc_ph(buf, cond_je())
-    emit_test_ri(buf, reg_rcx(), 7)
-    var jnz_cd_f = emit_jcc_ph(buf, cond_jne())
+    var cd_nh = emit_jcc_not_heap(buf, reg_rcx(), reg_r10())
     emit_mov_rm(buf, reg_rax(), reg_rcx(), 8)
     emit_cmp_ri(buf, reg_rax(), -3)
     var jne_cd_nd = emit_jcc_ph(buf, cond_jne())
@@ -831,17 +804,13 @@ fn emit_rt_containers_sys(buf, ctx):
     emit_cmp_ri(buf, reg_rax(), -5)
     var jne_cd_f2 = emit_jcc_ph(buf, cond_jne())
     emit_jmp_rt(buf, ctx, "rt_list_contains")
-    patch_here(buf, jz_cd_f)
-    patch_here(buf, jnz_cd_f)
+    patch_jmps(buf, cd_nh)
     patch_here(buf, jne_cd_f2)
     emit_mov_ri32(buf, reg_rax(), 2)
     emit_ret(buf)
 
     ctx["rt_table"]["rt_remove_dispatch"] = buf.length()
-    emit_test_rr(buf, reg_rcx(), reg_rcx())
-    var jz_rd_n = emit_jcc_ph(buf, cond_je())
-    emit_test_ri(buf, reg_rcx(), 7)
-    var jnz_rd_n = emit_jcc_ph(buf, cond_jne())
+    var rd_nh = emit_jcc_not_heap(buf, reg_rcx(), reg_r10())
     emit_mov_rm(buf, reg_rax(), reg_rcx(), 8)
     emit_cmp_ri(buf, reg_rax(), -3)
     var jne_rd_nd = emit_jcc_ph(buf, cond_jne())
@@ -850,8 +819,7 @@ fn emit_rt_containers_sys(buf, ctx):
     emit_cmp_ri(buf, reg_rax(), -5)
     var jne_rd_n2 = emit_jcc_ph(buf, cond_jne())
     emit_jmp_rt(buf, ctx, "rt_list_remove")
-    patch_here(buf, jz_rd_n)
-    patch_here(buf, jnz_rd_n)
+    patch_jmps(buf, rd_nh)
     patch_here(buf, jne_rd_n2)
     emit_xor_rr(buf, reg_rax(), reg_rax())
     emit_ret(buf)
@@ -1042,9 +1010,9 @@ fn emit_rt_containers_sys(buf, ctx):
     var fwb_cp = buf.length()
     emit_cmp_rr(buf, reg_rcx(), reg_r14())
     var jge_fwb_cpd = emit_jcc_ph(buf, cond_jge())
-    // IMPORTANT : les elements de liste sont des entiers tagges -> sar rax, 1 !
+    // IMPORTANT : les elements de liste sont des entiers NaN-boxes -> unbox !
     emit_mov_rm_idx(buf, reg_rax(), reg_rdx(), reg_rcx(), 3, 0)
-    emit_sar_ri(buf, reg_rax(), 1)
+    emit_unbox_int(buf, reg_rax(), reg_r10())
     emit_mov_mb_r_idx(buf, reg_rdi(), reg_rcx(), 0, 0, reg_rax())
     emit_inc_r(buf, reg_rcx())
     emit_jmp_to(buf, fwb_cp)
@@ -1099,19 +1067,18 @@ fn emit_rt_containers_sys(buf, ctx):
     // 31. SYSTEME & GUI WIN32 2D (ABI aligne + ReleaseDC + PeekMessageA fixe)
     // -------------------------------------------------------------
     var f_slp = rt_begin(buf, ctx, "rt_sleep", [], 32)
-    emit_sar_ri(buf, reg_rcx(), 1)
+    emit_unbox_int(buf, reg_rcx(), reg_r10())
     emit_call_iat(buf, ctx, "iat_sleep")
     emit_xor_rr(buf, reg_rax(), reg_rax())
     rt_end(buf, f_slp)
 
     var f_tks = rt_begin(buf, ctx, "rt_get_ticks", [], 32)
     emit_call_iat(buf, ctx, "iat_ticks")
-    emit_shl_ri(buf, reg_rax(), 1)
-    emit_or_ri(buf, reg_rax(), 1)
+    emit_box_int(buf, reg_rax(), reg_r10())
     rt_end(buf, f_tks)
 
     var f_gk = rt_begin(buf, ctx, "rt_get_key", [], 32)
-    emit_sar_ri(buf, reg_rcx(), 1)
+    emit_unbox_int(buf, reg_rcx(), reg_r10())
     emit_call_iat(buf, ctx, "iat_asynckey")
     emit_test_ri(buf, reg_rax(), 32768)
     emit_setcc_al(buf, set_ne())
@@ -1137,9 +1104,9 @@ fn emit_rt_containers_sys(buf, ctx):
     var f_wc = rt_begin(buf, ctx, "rt_window_create", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 160)
     emit_lea_rm(buf, reg_rbx(), reg_rcx(), 24) // title cstr
     emit_mov_rr(buf, reg_rsi(), reg_rdx())
-    emit_sar_ri(buf, reg_rsi(), 1) // w
+    emit_unbox_int(buf, reg_rsi(), reg_r10()) // w
     emit_mov_rr(buf, reg_rdi(), reg_r8())
-    emit_sar_ri(buf, reg_rdi(), 1) // h
+    emit_unbox_int(buf, reg_rdi(), reg_r10()) // h
     emit_load_cstr(buf, ctx, reg_r14(), "GranWin") // class name
 
     // WNDCLASSA a [rsp+40] (72 bytes)
@@ -1178,17 +1145,16 @@ fn emit_rt_containers_sys(buf, ctx):
     emit_call_iat(buf, ctx, "iat_showwin")
     emit_mov_rr(buf, reg_rcx(), reg_rbx())
     emit_call_iat(buf, ctx, "iat_updatewin")
-    // Retourner hwnd en entier tagge (hwnd est un handle 32-bit/64-bit)
+    // Retourner hwnd en entier NaN-boxe
     emit_mov_rr(buf, reg_rax(), reg_rbx())
-    emit_shl_ri(buf, reg_rax(), 1)
-    emit_or_ri(buf, reg_rax(), 1)
+    emit_box_int(buf, reg_rax(), reg_r10())
     rt_end(buf, f_wc)
 
     // rt_window_poll(rcx = tagged_hwnd) -> tagged bool (6=ouvert, 2=ferme)
     // CORRIGE : MSG place a [rsp+40..87], [rsp+32] reserve au 5e arg wRemoveMsg !
     var f_wp = rt_begin(buf, ctx, "rt_window_poll", [reg_rbx()], 96)
     emit_mov_rr(buf, reg_rbx(), reg_rcx())
-    emit_sar_ri(buf, reg_rbx(), 1) // raw hwnd
+    emit_unbox_int(buf, reg_rbx(), reg_r10()) // raw hwnd
     var wp_loop = buf.length()
     emit_lea_rm(buf, reg_rcx(), reg_rsp(), 40) // lpMsg = [rsp+40]
     emit_xor_rr(buf, reg_rdx(), reg_rdx())
@@ -1222,8 +1188,8 @@ fn emit_rt_containers_sys(buf, ctx):
     // rt_window_clear(rcx = tagged_hwnd, rdx = tagged_rgb) - avec ReleaseDC !
     var f_wcl = rt_begin(buf, ctx, "rt_window_clear", [reg_rbx(), reg_rsi(), reg_rdi()], 64)
     emit_mov_rr(buf, reg_rbx(), reg_rcx())
-    emit_sar_ri(buf, reg_rbx(), 1) // raw hwnd
-    emit_sar_ri(buf, reg_rdx(), 1) // raw 0xRRGGBB
+    emit_unbox_int(buf, reg_rbx(), reg_r10()) // raw hwnd
+    emit_unbox_int(buf, reg_rdx(), reg_r10()) // raw 0xRRGGBB
     // Convertir 0xRRGGBB -> COLORREF 0x00BBGGRR
     emit_mov_rr(buf, reg_rax(), reg_rdx())
     emit_shr_ri(buf, reg_rax(), 16)
@@ -1261,7 +1227,7 @@ fn emit_rt_containers_sys(buf, ctx):
     emit_mov_rr(buf, reg_rsi(), reg_rdx())
     emit_mov_rr(buf, reg_rdi(), reg_r8())
     emit_call_rt(buf, ctx, "rt_to_int")
-    emit_sar_ri(buf, reg_rax(), 1)
+    emit_unbox_int(buf, reg_rax(), reg_r10())
     emit_cmp_ri(buf, reg_rax(), 0)
     var jge_rg_r0 = emit_jcc_ph(buf, cond_jge())
     emit_xor_rr(buf, reg_rax(), reg_rax())
@@ -1275,7 +1241,7 @@ fn emit_rt_containers_sys(buf, ctx):
 
     emit_mov_rr(buf, reg_rcx(), reg_rsi())
     emit_call_rt(buf, ctx, "rt_to_int")
-    emit_sar_ri(buf, reg_rax(), 1)
+    emit_unbox_int(buf, reg_rax(), reg_r10())
     emit_cmp_ri(buf, reg_rax(), 0)
     var jge_rg_g0 = emit_jcc_ph(buf, cond_jge())
     emit_xor_rr(buf, reg_rax(), reg_rax())
@@ -1289,7 +1255,7 @@ fn emit_rt_containers_sys(buf, ctx):
 
     emit_mov_rr(buf, reg_rcx(), reg_rdi())
     emit_call_rt(buf, ctx, "rt_to_int")
-    emit_sar_ri(buf, reg_rax(), 1)
+    emit_unbox_int(buf, reg_rax(), reg_r10())
     emit_cmp_ri(buf, reg_rax(), 0)
     var jge_rg_b0 = emit_jcc_ph(buf, cond_jge())
     emit_xor_rr(buf, reg_rax(), reg_rax())
@@ -1300,40 +1266,39 @@ fn emit_rt_containers_sys(buf, ctx):
     patch_here(buf, jle_rg_b1)
     emit_or_rr(buf, reg_rbx(), reg_rax())
     emit_mov_rr(buf, reg_rax(), reg_rbx())
-    emit_shl_ri(buf, reg_rax(), 1)
-    emit_or_ri(buf, reg_rax(), 1)
+    emit_box_int(buf, reg_rax(), reg_r10())
     rt_end(buf, f_rgb)
 
     // rt_draw_rect(rcx=hwnd, rdx=x, r8=y, r9=w, [rsp+40]=h, [rsp+48]=rgb) - avec ReleaseDC et support float/int !
     var f_dr2 = rt_begin(buf, ctx, "rt_draw_rect", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 80)
     var stack_delta = (4 * 8) + f_dr2["stack"]
     emit_mov_rr(buf, reg_rbx(), reg_rcx())
-    emit_sar_ri(buf, reg_rbx(), 1) // hwnd
+    emit_unbox_int(buf, reg_rbx(), reg_r10()) // hwnd
     emit_mov_mr(buf, reg_rsp(), 48, reg_rdx()) // x_val
     emit_mov_mr(buf, reg_rsp(), 56, reg_r8())  // y_val
     emit_mov_mr(buf, reg_rsp(), 64, reg_r9())  // w_val
 
     emit_mov_rm(buf, reg_rcx(), reg_rsp(), 48)
     emit_call_rt(buf, ctx, "rt_to_int")
-    emit_sar_ri(buf, reg_rax(), 1)
+    emit_unbox_int(buf, reg_rax(), reg_r10())
     emit_mov_m32r(buf, reg_rsp(), 32, reg_rax()) // left = x
     emit_mov_rr(buf, reg_r14(), reg_rax())       // r14 = x
 
     emit_mov_rm(buf, reg_rcx(), reg_rsp(), 64)
     emit_call_rt(buf, ctx, "rt_to_int")
-    emit_sar_ri(buf, reg_rax(), 1)
+    emit_unbox_int(buf, reg_rax(), reg_r10())
     emit_add_rr(buf, reg_rax(), reg_r14())
     emit_mov_m32r(buf, reg_rsp(), 40, reg_rax()) // right = x + w
 
     emit_mov_rm(buf, reg_rcx(), reg_rsp(), 56)
     emit_call_rt(buf, ctx, "rt_to_int")
-    emit_sar_ri(buf, reg_rax(), 1)
+    emit_unbox_int(buf, reg_rax(), reg_r10())
     emit_mov_m32r(buf, reg_rsp(), 36, reg_rax()) // top = y
     emit_mov_rr(buf, reg_r14(), reg_rax())       // r14 = y
 
     emit_mov_rm(buf, reg_rcx(), reg_rsp(), stack_delta + 40) // h_val
     emit_call_rt(buf, ctx, "rt_to_int")
-    emit_sar_ri(buf, reg_rax(), 1)
+    emit_unbox_int(buf, reg_rax(), reg_r10())
     emit_add_rr(buf, reg_rax(), reg_r14())
     emit_mov_m32r(buf, reg_rsp(), 44, reg_rax()) // bottom = y + h
 
@@ -1341,7 +1306,7 @@ fn emit_rt_containers_sys(buf, ctx):
     emit_mov_rm(buf, reg_rcx(), reg_rsp(), stack_delta + 48) // rgb_val
     emit_call_rt(buf, ctx, "rt_to_int")
     emit_mov_rr(buf, reg_rdx(), reg_rax())
-    emit_sar_ri(buf, reg_rdx(), 1)
+    emit_unbox_int(buf, reg_rdx(), reg_r10())
     emit_mov_rr(buf, reg_rax(), reg_rdx())
     emit_shr_ri(buf, reg_rax(), 16)
     emit_and_ri(buf, reg_rax(), 255)

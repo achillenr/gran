@@ -251,7 +251,7 @@ fn optimize_program(stmts):
 fn is_scalar_expr(expr, ctx):
     if expr == null: return true
     var k = expr["kind"]
-    if k == "LiteralNumber" or k == "LiteralBool" or k == "LiteralNull":
+    if k == "LiteralNumber" or k == "LiteralFloat" or k == "LiteralBool" or k == "LiteralNull":
         return true
     if k == "MemberExpr" and expr["target"]["kind"] == "Identifier":
         if ctx["enums"][expr["target"]["name"]] != null:

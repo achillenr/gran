@@ -18,8 +18,8 @@ Bienvenue dans la documentation officielle de **Gran v2.1**, un langage de progr
 
 | Type | Littéraux / Création | `typeof(v)` | Notes |
 | :--- | :--- | :--- | :--- |
-| `int` | `42`, `-10`, `5000000001` | `"int"` | Entier signé 63 bits (tag bit 0 = `1`) |
-| `float` | `3.14`, `-0.5`, `1.5e3`, `2.5e-2` | `"float"` | Flottant IEEE-754 64 bits (`double` SSE2) |
+| `int` | `42`, `-10`, `5000000001` | `"int"` | Entier signé 48 bits NaN-boxé (`±140 000 milliards`) |
+| `float` | `3.14`, `-0.5`, `1.5e3`, `2.5e-2` | `"float"` | Flottant IEEE-754 64 bits **unboxed** (NaN-boxing + SSE2, zéro `HeapAlloc`) |
 | `bool` | `true`, `false` | `"bool"` | Affichage `"true"` / `"false"` |
 | `null` | `null` | `"null"` | Référence nulle (`0`) |
 | `string` | `"texte"`, `'texte'` | `"string"` | Chaîne UTF-8 dynamique avec ARC |
@@ -149,7 +149,8 @@ compiler/
 ├── rt_core.gran                # Valeurs taggées, ARC, floats, chaînes, maths
 ├── rt_containers_sys.gran      # Listes, dicts dynamiques, I/O & GUI Win32
 ├── frontend.gran               # Lexer, parser & résolveur d'imports
-└── codegen.gran                # Générateur x86-64 Win64 & analyse sémantique
+├── optimizer.gran              # Constant folding, dead branch & élimination code mort
+└── codegen.gran                # Générateur x86-64 Win64, allocateur regs, SSE2 & TCO
 ```
 
 Chaîne d'auto-hébergement vérifiée en CI :

@@ -264,6 +264,18 @@ gran:
     err += check("stream_any", list_any(nums, is_even), true)
     err += check("stream_all", list_all(evens, is_even), true)
 
+    // 13. Stress NaN-boxing float (100k iterations, zero HeapAlloc, precision Leibniz pi)
+    var lx = 0.0
+    var lsign = 1.0
+    var lden = 1.0
+    var lk = 0
+    while lk < 100000:
+        lx += lsign / lden
+        lsign = -lsign
+        lden += 2.0
+        lk += 1
+    err += check_near("nanbox_leibniz_pi", lx * 4.0, 3.14159, 0.0001)
+
     if err == 0:
         print("[OK] TEST TYPES, FLOATS, STRUCTS, ENUMS & STREAM REUSSI")
         return 0

@@ -22,36 +22,41 @@ fn expr_is_borrowed(expr):
     return false
 
 fn emit_inline_retain_reg(buf, reg):
-    emit_test_ri(buf, reg, 7)
-    var jnz_skip = emit_jcc_ph(buf, cond_jne())
-    emit_test_rr(buf, reg, reg)
-    var jz_skip = emit_jcc_ph(buf, cond_je())
+    var skip_nh = emit_jcc_not_heap(buf, reg, reg_r10())
     emit_cmp_mi(buf, reg, 0, 0)
     var jle_skip = emit_jcc_ph(buf, cond_jle())
     emit_inc_m(buf, reg, 0)
-    patch_here(buf, jnz_skip)
-    patch_here(buf, jz_skip)
+    patch_jmps(buf, skip_nh)
     patch_here(buf, jle_skip)
 
 fn emit_inline_release_rcx(buf, ctx):
-    emit_test_ri(buf, reg_rcx(), 7)
-    var jnz_skip = emit_jcc_ph(buf, cond_jne())
-    emit_test_rr(buf, reg_rcx(), reg_rcx())
-    var jz_skip = emit_jcc_ph(buf, cond_je())
+    var skip_nh = emit_jcc_not_heap(buf, reg_rcx(), reg_r10())
     emit_call_rt(buf, ctx, "rt_release")
-    patch_here(buf, jnz_skip)
-    patch_here(buf, jz_skip)
+    patch_jmps(buf, skip_nh)
 
 fn emit_inline_release_rcx_keep_rax(buf, ctx):
-    emit_test_ri(buf, reg_rcx(), 7)
-    var jnz_skip = emit_jcc_ph(buf, cond_jne())
-    emit_test_rr(buf, reg_rcx(), reg_rcx())
-    var jz_skip = emit_jcc_ph(buf, cond_je())
+    var skip_nh = emit_jcc_not_heap(buf, reg_rcx(), reg_r10())
     emit_push16(buf, reg_rax())
     emit_call_rt(buf, ctx, "rt_release")
     emit_pop16(buf, reg_rax())
-    patch_here(buf, jnz_skip)
-    patch_here(buf, jz_skip)
+    patch_jmps(buf, skip_nh)
+
+fn get_float_const_slot(ctx, fstr):
+    var existing = ctx["float_const_map"][fstr]
+    if existing != null:
+        return existing
+    var gidx = ctx["next_global_idx"]
+    ctx["next_global_idx"] = gidx + 1
+    ctx["float_const_map"][fstr] = gidx
+    ctx["float_consts"].add([gidx, fstr])
+    return gidx
+
+fn emit_load_float_lit(buf, ctx, dst_reg, fstr):
+    if fstr == "0.0":
+        emit_load_dbl_bias(buf, dst_reg)
+        return
+    var fg = get_float_const_slot(ctx, fstr)
+    emit_mov_rm(buf, dst_reg, reg_r15(), fg * 8)
 
 fn emit_retain_if_borrowed(buf, expr, ctx):
     if expr_is_borrowed(expr) and not is_scalar_expr(expr, ctx):
@@ -213,17 +218,13 @@ fn emit_win64_call(buf, arg_exprs, target_fn_name, callee_expr, env, ctx):
             ctx["fn_patches"].add([call_pos, target_fn_name])
     else:
         emit_mov_rm(buf, reg_rax(), reg_rsp(), callee_slot_off)
-        emit_test_rr(buf, reg_rax(), reg_rax())
-        var jz_bad_fn = emit_jcc_ph(buf, cond_je())
-        emit_test_ri(buf, reg_rax(), 7)
-        var jnz_bad_fn = emit_jcc_ph(buf, cond_jne())
+        var bad_fn_nh = emit_jcc_not_heap(buf, reg_rax(), reg_r10())
         emit_cmp_mi(buf, reg_rax(), 8, -6)
         var jne_bad_fn = emit_jcc_ph(buf, cond_jne())
         emit_mov_rm(buf, reg_rax(), reg_rax(), 16) // code_ptr dans GranFn
         emit_call_r(buf, reg_rax())
         var jmp_fn_ok = emit_jmp_ph(buf)
-        patch_here(buf, jz_bad_fn)
-        patch_here(buf, jnz_bad_fn)
+        patch_jmps(buf, bad_fn_nh)
         patch_here(buf, jne_bad_fn)
         emit_xor_rr(buf, reg_rax(), reg_rax())
         patch_here(buf, jmp_fn_ok)
@@ -403,54 +404,83 @@ fn emit_binop_call(buf, op, ctx):
     elif op == ">": emit_call_rt(buf, ctx, "rt_gt")
     elif op == ">=": emit_call_rt(buf, ctx, "rt_gte")
 
-// Fast-path inline entier sur rcx op rdx -> rax (fallback runtime pour float/string/etc.)
+// Fast-path inline entier + SSE2 float (NaN-boxed, ZERO HeapAlloc !) sur rcx op rdx -> rax
 fn emit_binop_fast(buf, op, ctx):
-    if op == "+":
-        emit_mov_rr(buf, reg_r10(), reg_rcx())
-        emit_and_rr(buf, reg_r10(), reg_rdx())
-        emit_test_ri(buf, reg_r10(), 1)
-        var jz_slow = emit_jcc_ph(buf, cond_je())
-        emit_lea_rm_idx(buf, reg_rax(), reg_rcx(), reg_rdx(), 0, -1)
-        var jmp_d = emit_jmp_ph(buf)
-        patch_here(buf, jz_slow)
-        emit_call_rt(buf, ctx, "rt_add")
-        patch_here(buf, jmp_d)
-        return
-    if op == "-":
-        emit_mov_rr(buf, reg_r10(), reg_rcx())
-        emit_and_rr(buf, reg_r10(), reg_rdx())
-        emit_test_ri(buf, reg_r10(), 1)
-        var jz_slow2 = emit_jcc_ph(buf, cond_je())
+    if op == "+" or op == "-" or op == "*":
+        // 1. Fast-path deux entiers
+        var jne_ni = emit_jcc_not_both_int(buf, reg_rcx(), reg_rdx(), reg_r10())
+        emit_load_int_zero(buf, reg_r10())
         emit_mov_rr(buf, reg_rax(), reg_rcx())
-        emit_sub_rr(buf, reg_rax(), reg_rdx())
-        emit_inc_r(buf, reg_rax())
+        if op == "+":
+            emit_sub_rr(buf, reg_rax(), reg_r10())
+            emit_add_rr(buf, reg_rax(), reg_rdx())
+        elif op == "-":
+            emit_sub_rr(buf, reg_rax(), reg_rdx())
+            emit_add_rr(buf, reg_rax(), reg_r10())
+        else:
+            emit_sub_rr(buf, reg_rax(), reg_r10())
+            emit_mov_rr(buf, reg_r11(), reg_rdx())
+            emit_sub_rr(buf, reg_r11(), reg_r10())
+            emit_imul_rr(buf, reg_rax(), reg_r11())
+            emit_add_rr(buf, reg_rax(), reg_r10())
+        var jmp_d1 = emit_jmp_ph(buf)
+
+        // 2. Fast-path deux floats IEEE-754 SSE2 (ZERO call, ZERO HeapAlloc !)
+        patch_here(buf, jne_ni)
+        var jae_nf1 = emit_jcc_not_float(buf, reg_rcx(), reg_r10())
+        var jae_nf2 = emit_jcc_not_float(buf, reg_rdx(), reg_r10())
+        emit_load_dbl_bias(buf, reg_r11())
+        emit_mov_rr(buf, reg_rax(), reg_rcx())
+        emit_sub_rr(buf, reg_rax(), reg_r11())
+        emit_movq_xmm_r(buf, xmm0(), reg_rax())
+        emit_mov_rr(buf, reg_r10(), reg_rdx())
+        emit_sub_rr(buf, reg_r10(), reg_r11())
+        emit_movq_xmm_r(buf, xmm1(), reg_r10())
+        if op == "+": emit_addsd(buf, xmm0(), xmm1())
+        elif op == "-": emit_subsd(buf, xmm0(), xmm1())
+        else: emit_mulsd(buf, xmm0(), xmm1())
+        emit_movq_r_xmm(buf, reg_rax(), xmm0())
+        emit_add_rr(buf, reg_rax(), reg_r11())
         var jmp_d2 = emit_jmp_ph(buf)
-        patch_here(buf, jz_slow2)
-        emit_call_rt(buf, ctx, "rt_sub")
+
+        patch_here(buf, jae_nf1)
+        patch_here(buf, jae_nf2)
+        emit_binop_call(buf, op, ctx)
+        patch_here(buf, jmp_d1)
         patch_here(buf, jmp_d2)
         return
-    if op == "*":
-        emit_mov_rr(buf, reg_r10(), reg_rcx())
-        emit_and_rr(buf, reg_r10(), reg_rdx())
-        emit_test_ri(buf, reg_r10(), 1)
-        var jz_slow3 = emit_jcc_ph(buf, cond_je())
-        emit_mov_rr(buf, reg_rax(), reg_rcx())
-        emit_sar_ri(buf, reg_rax(), 1)
+
+    if op == "/":
+        // Fast-path deux floats SSE2 avec garde / 0.0 -> 0.0
+        var jae_df1 = emit_jcc_not_float(buf, reg_rcx(), reg_r10())
+        var jae_df2 = emit_jcc_not_float(buf, reg_rdx(), reg_r10())
+        emit_load_dbl_bias(buf, reg_r11())
         emit_mov_rr(buf, reg_r10(), reg_rdx())
-        emit_sar_ri(buf, reg_r10(), 1)
-        emit_imul_rr(buf, reg_rax(), reg_r10())
+        emit_sub_rr(buf, reg_r10(), reg_r11())
+        emit_mov_rr(buf, reg_rax(), reg_r10())
         emit_shl_ri(buf, reg_rax(), 1)
-        emit_or_ri(buf, reg_rax(), 1)
-        var jmp_d3 = emit_jmp_ph(buf)
-        patch_here(buf, jz_slow3)
-        emit_call_rt(buf, ctx, "rt_mul")
-        patch_here(buf, jmp_d3)
+        emit_test_rr(buf, reg_rax(), reg_rax())
+        var jz_df_zero = emit_jcc_ph(buf, cond_je())
+        emit_movq_xmm_r(buf, xmm1(), reg_r10())
+        emit_mov_rr(buf, reg_rax(), reg_rcx())
+        emit_sub_rr(buf, reg_rax(), reg_r11())
+        emit_movq_xmm_r(buf, xmm0(), reg_rax())
+        emit_divsd(buf, xmm0(), xmm1())
+        emit_movq_r_xmm(buf, reg_rax(), xmm0())
+        emit_add_rr(buf, reg_rax(), reg_r11())
+        var jmp_df1 = emit_jmp_ph(buf)
+        patch_here(buf, jz_df_zero)
+        emit_mov_rr(buf, reg_rax(), reg_r11()) // +0.0 NaN-boxe
+        var jmp_df2 = emit_jmp_ph(buf)
+        patch_here(buf, jae_df1)
+        patch_here(buf, jae_df2)
+        emit_call_rt(buf, ctx, "rt_div")
+        patch_here(buf, jmp_df1)
+        patch_here(buf, jmp_df2)
         return
+
     if op == "<" or op == "<=" or op == ">" or op == ">=" or op == "==" or op == "!=":
-        emit_mov_rr(buf, reg_r10(), reg_rcx())
-        emit_and_rr(buf, reg_r10(), reg_rdx())
-        emit_test_ri(buf, reg_r10(), 1)
-        var jz_slow4 = emit_jcc_ph(buf, cond_je())
+        var jne_cni = emit_jcc_not_both_int(buf, reg_rcx(), reg_rdx(), reg_r10())
         emit_cmp_rr(buf, reg_rcx(), reg_rdx())
         if op == "<": emit_setcc_al(buf, set_l())
         elif op == "<=": emit_setcc_al(buf, set_le())
@@ -462,7 +492,7 @@ fn emit_binop_fast(buf, op, ctx):
         emit_shl_ri(buf, reg_rax(), 2)
         emit_or_ri(buf, reg_rax(), 2)
         var jmp_d4 = emit_jmp_ph(buf)
-        patch_here(buf, jz_slow4)
+        patch_here(buf, jne_cni)
         emit_binop_call(buf, op, ctx)
         patch_here(buf, jmp_d4)
         return
@@ -484,31 +514,60 @@ fn emit_jump_if_false(buf, cond, env, ctx):
         if op == "<" or op == "<=" or op == ">" or op == ">=" or op == "==" or op == "!=":
             var left = cond["left"]
             var right = cond["right"]
-            // Cas 1 : operande droit = constante entiere compacte
+            // Cas 1 : operande droit = constante entiere
             if right["kind"] == "LiteralNumber":
                 var rv = gran_str_to_int(right["val"])
-                if rv >= -1000000000 and rv <= 1000000000:
-                    var rtag = (rv * 2) + 1
-                    var lreg = reg_rax()
-                    if left["kind"] == "Identifier" and env["reg_vars"][left["name"]] != null:
-                        lreg = env["reg_vars"][left["name"]]
-                    else:
-                        compile_expr(buf, left, env, ctx)
-                    emit_test_ri(buf, lreg, 1)
-                    var jz_cslow = emit_jcc_ph(buf, cond_je())
-                    emit_cmp_ri(buf, lreg, rtag)
-                    false_jmps.add(emit_jcc_ph(buf, cmp_inv_cond(op)))
-                    var jmp_ctrue = emit_jmp_ph(buf)
-                    patch_here(buf, jz_cslow)
-                    emit_mov_rr(buf, reg_rcx(), lreg)
-                    emit_mov_ri32(buf, reg_rdx(), rtag)
-                    emit_binop_call(buf, op, ctx)
-                    emit_cmp_ri(buf, reg_rax(), 6)
-                    false_jmps.add(emit_jcc_ph(buf, cond_jne()))
-                    patch_here(buf, jmp_ctrue)
-                    return false_jmps
+                var lreg = reg_rax()
+                if left["kind"] == "Identifier" and env["reg_vars"][left["name"]] != null:
+                    lreg = env["reg_vars"][left["name"]]
+                else:
+                    compile_expr(buf, left, env, ctx)
+                var jne_cslow = emit_jcc_not_int(buf, lreg, reg_r10())
+                emit_mov_int_lit(buf, reg_r11(), rv)
+                emit_cmp_rr(buf, lreg, reg_r11())
+                false_jmps.add(emit_jcc_ph(buf, cmp_inv_cond(op)))
+                var jmp_ctrue = emit_jmp_ph(buf)
+                patch_here(buf, jne_cslow)
+                emit_mov_rr(buf, reg_rcx(), lreg)
+                emit_mov_int_lit(buf, reg_rdx(), rv)
+                emit_binop_call(buf, op, ctx)
+                emit_cmp_ri(buf, reg_rax(), 6)
+                false_jmps.add(emit_jcc_ph(buf, cond_jne()))
+                patch_here(buf, jmp_ctrue)
+                return false_jmps
 
-            // Cas 2 : operande droit = variable locale (zero push!)
+            // Cas 2 : operande droit = constante float (zero push + SSE2 ucomisd inline !)
+            if right["kind"] == "LiteralFloat" and (op == "<" or op == "<=" or op == ">" or op == ">="):
+                var lreg_f = reg_rax()
+                if left["kind"] == "Identifier" and env["reg_vars"][left["name"]] != null:
+                    lreg_f = env["reg_vars"][left["name"]]
+                else:
+                    compile_expr(buf, left, env, ctx)
+                emit_load_float_lit(buf, ctx, reg_rdx(), right["val"])
+                var jae_fslow = emit_jcc_not_float(buf, lreg_f, reg_r10())
+                emit_load_dbl_bias(buf, reg_r11())
+                emit_mov_rr(buf, reg_r10(), lreg_f)
+                emit_sub_rr(buf, reg_r10(), reg_r11())
+                emit_movq_xmm_r(buf, xmm0(), reg_r10())
+                emit_mov_rr(buf, reg_r10(), reg_rdx())
+                emit_sub_rr(buf, reg_r10(), reg_r11())
+                emit_movq_xmm_r(buf, xmm1(), reg_r10())
+                emit_ucomisd(buf, xmm0(), xmm1())
+                false_jmps.add(emit_jcc_ph(buf, cond_jp())) // NaN -> faux
+                if op == "<":  false_jmps.add(emit_jcc_ph(buf, cond_jae()))
+                elif op == "<=": false_jmps.add(emit_jcc_ph(buf, cond_ja()))
+                elif op == ">":  false_jmps.add(emit_jcc_ph(buf, cond_jbe()))
+                else:            false_jmps.add(emit_jcc_ph(buf, cond_jb()))
+                var jmp_ftrue = emit_jmp_ph(buf)
+                patch_here(buf, jae_fslow)
+                emit_mov_rr(buf, reg_rcx(), lreg_f)
+                emit_binop_call(buf, op, ctx)
+                emit_cmp_ri(buf, reg_rax(), 6)
+                false_jmps.add(emit_jcc_ph(buf, cond_jne()))
+                patch_here(buf, jmp_ftrue)
+                return false_jmps
+
+            // Cas 3 : operande droit = variable locale (zero push!)
             if right["kind"] == "Identifier" and env["locals"][right["name"]] != null:
                 if left["kind"] == "Identifier" and env["reg_vars"][left["name"]] != null:
                     emit_mov_rr(buf, reg_rcx(), env["reg_vars"][left["name"]])
@@ -523,21 +582,18 @@ fn emit_jump_if_false(buf, cond, env, ctx):
                 emit_mov_rr(buf, reg_rdx(), reg_rax())
                 emit_pop16(buf, reg_rcx())
 
-            emit_mov_rr(buf, reg_r10(), reg_rcx())
-            emit_and_rr(buf, reg_r10(), reg_rdx())
-            emit_test_ri(buf, reg_r10(), 1)
-            var jz_cslow2 = emit_jcc_ph(buf, cond_je())
+            var jne_cslow2 = emit_jcc_not_both_int(buf, reg_rcx(), reg_rdx(), reg_r10())
             emit_cmp_rr(buf, reg_rcx(), reg_rdx())
             false_jmps.add(emit_jcc_ph(buf, cmp_inv_cond(op)))
             var jmp_ctrue2 = emit_jmp_ph(buf)
-            patch_here(buf, jz_cslow2)
+            patch_here(buf, jne_cslow2)
             emit_binop_call(buf, op, ctx)
             emit_cmp_ri(buf, reg_rax(), 6)
             false_jmps.add(emit_jcc_ph(buf, cond_jne()))
             patch_here(buf, jmp_ctrue2)
             return false_jmps
 
-    // Cas general : test rapide inline (bool 2/6, null 0, int tag 1) avant fallback rt_is_truthy
+    // Cas general : test rapide inline (bool 2/6, null 0, int != INT_ZERO) avant fallback rt_is_truthy
     compile_expr(buf, cond, env, ctx)
     emit_cmp_ri(buf, reg_rax(), 2)
     false_jmps.add(emit_jcc_ph(buf, cond_je()))
@@ -545,12 +601,12 @@ fn emit_jump_if_false(buf, cond, env, ctx):
     var je_tr1 = emit_jcc_ph(buf, cond_je())
     emit_test_rr(buf, reg_rax(), reg_rax())
     false_jmps.add(emit_jcc_ph(buf, cond_je()))
-    emit_test_ri(buf, reg_rax(), 1)
-    var jz_tr_slow = emit_jcc_ph(buf, cond_je())
-    emit_cmp_ri(buf, reg_rax(), 1) // 0 entier tagge -> faux
+    var jne_tr_slow = emit_jcc_not_int(buf, reg_rax(), reg_r10())
+    emit_load_int_zero(buf, reg_r10())
+    emit_cmp_rr(buf, reg_rax(), reg_r10())
     false_jmps.add(emit_jcc_ph(buf, cond_je()))
     var jmp_tr2 = emit_jmp_ph(buf)
-    patch_here(buf, jz_tr_slow)
+    patch_here(buf, jne_tr_slow)
     emit_mov_rr(buf, reg_rcx(), reg_rax())
     emit_call_rt(buf, ctx, "rt_is_truthy")
     emit_test_rr(buf, reg_rax(), reg_rax())
@@ -579,15 +635,11 @@ fn compile_expr(buf, expr, env, ctx):
 
     if k == "LiteralNumber":
         var val = gran_str_to_int(expr["val"])
-        var tagged = (val * 2) + 1
-        emit_mov_ri64(buf, reg_rax(), tagged)
+        emit_mov_int_lit(buf, reg_rax(), val)
         return
 
     if k == "LiteralFloat":
-        var fstr = expr["val"]
-        emit_load_cstr(buf, ctx, reg_rcx(), fstr)
-        emit_mov_ri32(buf, reg_rdx(), fstr.length())
-        emit_call_rt(buf, ctx, "rt_str_to_float")
+        emit_load_float_lit(buf, ctx, reg_rax(), expr["val"])
         return
 
     if k == "LiteralBool":
@@ -611,10 +663,7 @@ fn compile_expr(buf, expr, env, ctx):
     if k == "Identifier":
         var name = expr["name"]
         if name == "PI":
-            var pi_s = "3.141592653589793238"
-            emit_load_cstr(buf, ctx, reg_rcx(), pi_s)
-            emit_mov_ri32(buf, reg_rdx(), pi_s.length())
-            emit_call_rt(buf, ctx, "rt_str_to_float")
+            emit_load_float_lit(buf, ctx, reg_rax(), "3.141592653589793238")
             return
         var slot = env["locals"][name]
         if slot != null:
@@ -638,16 +687,23 @@ fn compile_expr(buf, expr, env, ctx):
     if k == "UnaryOp":
         compile_expr(buf, expr["operand"], env, ctx)
         if expr["op"] == "-":
-            emit_test_ri(buf, reg_rax(), 1)
-            var jz_nslow = emit_jcc_ph(buf, cond_je())
-            emit_mov_ri32(buf, reg_r10(), 2)
-            emit_sub_rr(buf, reg_r10(), reg_rax())
-            emit_mov_rr(buf, reg_rax(), reg_r10())
+            var jne_nslow = emit_jcc_not_int(buf, reg_rax(), reg_r10())
+            emit_load_int_zero(buf, reg_r10())
+            emit_sub_rr(buf, reg_rax(), reg_r10())
+            emit_neg_r(buf, reg_rax())
+            emit_add_rr(buf, reg_rax(), reg_r10())
             var jmp_nd = emit_jmp_ph(buf)
-            patch_here(buf, jz_nslow)
+            patch_here(buf, jne_nslow)
+            var jae_nfneg = emit_jcc_not_float(buf, reg_rax(), reg_r10())
+            // Negation directe d'un float NaN-boxe : inversion du bit de signe 63 (0 HeapAlloc, 0 call !)
+            emit_mov_r_u64_parts(buf, reg_r10(), -2147483648, 0)
+            emit_xor_rr(buf, reg_rax(), reg_r10())
+            var jmp_nd2 = emit_jmp_ph(buf)
+            patch_here(buf, jae_nfneg)
             emit_mov_rr(buf, reg_rcx(), reg_rax())
             emit_call_rt(buf, ctx, "rt_neg")
             patch_here(buf, jmp_nd)
+            patch_here(buf, jmp_nd2)
         elif expr["op"] == "not":
             emit_mov_rr(buf, reg_rcx(), reg_rax())
             emit_call_rt(buf, ctx, "rt_is_truthy")
@@ -686,31 +742,36 @@ fn compile_expr(buf, expr, env, ctx):
         // Specialisation zero-push : expr (+|-) imm_int
         if (op == "+" or op == "-") and right["kind"] == "LiteralNumber":
             var rv = gran_str_to_int(right["val"])
-            if rv >= -1000000000 and rv <= 1000000000:
+            if rv >= -2147483647 and rv <= 2147483647:
                 compile_expr(buf, left, env, ctx)
-                emit_test_ri(buf, reg_rax(), 1)
-                var jz_islow = emit_jcc_ph(buf, cond_je())
+                var jne_islow = emit_jcc_not_int(buf, reg_rax(), reg_r10())
                 if op == "+":
-                    emit_add_ri(buf, reg_rax(), rv * 2)
+                    emit_add_ri(buf, reg_rax(), rv)
                 else:
-                    emit_sub_ri(buf, reg_rax(), rv * 2)
+                    emit_sub_ri(buf, reg_rax(), rv)
                 var jmp_id = emit_jmp_ph(buf)
-                patch_here(buf, jz_islow)
+                patch_here(buf, jne_islow)
                 emit_mov_rr(buf, reg_rcx(), reg_rax())
-                emit_mov_ri32(buf, reg_rdx(), (rv * 2) + 1)
+                emit_mov_int_lit(buf, reg_rdx(), rv)
                 emit_binop_call(buf, op, ctx)
                 patch_here(buf, jmp_id)
                 return
 
-        // Specialisation zero-push : expr op local_var ou expr op imm_int
+        // Specialisation zero-push : expr op imm_int / imm_float / local_var
         if right["kind"] == "LiteralNumber":
             var rv2 = gran_str_to_int(right["val"])
-            if rv2 >= -1000000000 and rv2 <= 1000000000:
-                compile_expr(buf, left, env, ctx)
-                emit_mov_rr(buf, reg_rcx(), reg_rax())
-                emit_mov_ri32(buf, reg_rdx(), (rv2 * 2) + 1)
-                emit_binop_fast(buf, op, ctx)
-                return
+            compile_expr(buf, left, env, ctx)
+            emit_mov_rr(buf, reg_rcx(), reg_rax())
+            emit_mov_int_lit(buf, reg_rdx(), rv2)
+            emit_binop_fast(buf, op, ctx)
+            return
+
+        if right["kind"] == "LiteralFloat":
+            compile_expr(buf, left, env, ctx)
+            emit_mov_rr(buf, reg_rcx(), reg_rax())
+            emit_load_float_lit(buf, ctx, reg_rdx(), right["val"])
+            emit_binop_fast(buf, op, ctx)
+            return
 
         if right["kind"] == "Identifier" and env["locals"][right["name"]] != null:
             compile_expr(buf, left, env, ctx)
@@ -800,7 +861,7 @@ fn compile_expr(buf, expr, env, ctx):
                 emit_xor_rr(buf, reg_rax(), reg_rax())
                 return
             var ev = emap[fname]
-            emit_mov_ri64(buf, reg_rax(), (ev * 2) + 1)
+            emit_mov_int_lit(buf, reg_rax(), ev)
             return
         compile_expr(buf, target, env, ctx)
         emit_member_read_on_rax(buf, target, fname, ln, env, ctx)
@@ -864,10 +925,7 @@ fn compile_expr(buf, expr, env, ctx):
                 if total_args_d >= 3: emit_mov_rm(buf, reg_r8(), reg_rsp(), 16)
                 if total_args_d >= 4: emit_mov_rm(buf, reg_r9(), reg_rsp(), 24)
                 // Verifier si c'est un pointeur heap avec type_id <= -10
-                emit_test_rr(buf, reg_rcx(), reg_rcx())
-                var jz_b_fall = emit_jcc_ph(buf, cond_je())
-                emit_test_ri(buf, reg_rcx(), 7)
-                var jnz_b_fall = emit_jcc_ph(buf, cond_jne())
+                var b_fall_nh = emit_jcc_not_heap(buf, reg_rcx(), reg_r10())
                 emit_mov_rm(buf, reg_r10(), reg_rcx(), 8)
                 var mdid = 0
                 while mdid < mcands.length():
@@ -888,8 +946,7 @@ fn compile_expr(buf, expr, env, ctx):
                         end_dyn_jmps.add(emit_jmp_ph(buf))
                         patch_here(buf, jne_mdn)
                     mdid += 1
-                patch_here(buf, jz_b_fall)
-                patch_here(buf, jnz_b_fall)
+                patch_jmps(buf, b_fall_nh)
                 // Recharger rcx/rdx/r8 avant de liberer la frame temporaire puis appeler le builtin !
                 if method == "length" or method == "first" or method == "last" or method == "to_upper" or method == "to_lower" or method == "trim" or method == "keys" or method == "values":
                     emit_mov_rm(buf, reg_rcx(), reg_rsp(), 0)
@@ -1565,16 +1622,15 @@ fn compile_stmt(buf, stmt, env, ctx):
             // Ultra fast-path : var (+=|-=) imm_int (ZERO call, ZERO push, ZERO ARC !)
             if (op == "+" or op == "-") and vexpr["kind"] == "LiteralNumber":
                 var cv = gran_str_to_int(vexpr["val"])
-                if cv >= -1000000000 and cv <= 1000000000:
+                if cv >= -2147483647 and cv <= 2147483647:
                     if lreg != null:
-                        emit_test_ri(buf, lreg, 1)
-                        var jz_cas1 = emit_jcc_ph(buf, cond_je())
-                        if op == "+": emit_add_ri(buf, lreg, cv * 2)
-                        else: emit_sub_ri(buf, lreg, cv * 2)
+                        var jne_cas1 = emit_jcc_not_int(buf, lreg, reg_r10())
+                        if op == "+": emit_add_ri(buf, lreg, cv)
+                        else: emit_sub_ri(buf, lreg, cv)
                         var jmp_cad1 = emit_jmp_ph(buf)
-                        patch_here(buf, jz_cas1)
+                        patch_here(buf, jne_cas1)
                         emit_mov_rr(buf, reg_rcx(), lreg)
-                        emit_mov_ri32(buf, reg_rdx(), (cv * 2) + 1)
+                        emit_mov_int_lit(buf, reg_rdx(), cv)
                         emit_binop_call(buf, op, ctx)
                         emit_mov_rr(buf, reg_rcx(), lreg)
                         emit_mov_rr(buf, lreg, reg_rax())
@@ -1582,15 +1638,14 @@ fn compile_stmt(buf, stmt, env, ctx):
                         patch_here(buf, jmp_cad1)
                     else:
                         emit_mov_rm(buf, reg_rax(), reg_rbp(), -slot)
-                        emit_test_ri(buf, reg_rax(), 1)
-                        var jz_cas2 = emit_jcc_ph(buf, cond_je())
-                        if op == "+": emit_add_ri(buf, reg_rax(), cv * 2)
-                        else: emit_sub_ri(buf, reg_rax(), cv * 2)
+                        var jne_cas2 = emit_jcc_not_int(buf, reg_rax(), reg_r10())
+                        if op == "+": emit_add_ri(buf, reg_rax(), cv)
+                        else: emit_sub_ri(buf, reg_rax(), cv)
                         emit_mov_mr(buf, reg_rbp(), -slot, reg_rax())
                         var jmp_cad2 = emit_jmp_ph(buf)
-                        patch_here(buf, jz_cas2)
+                        patch_here(buf, jne_cas2)
                         emit_mov_rr(buf, reg_rcx(), reg_rax())
-                        emit_mov_ri32(buf, reg_rdx(), (cv * 2) + 1)
+                        emit_mov_int_lit(buf, reg_rdx(), cv)
                         emit_binop_call(buf, op, ctx)
                         emit_mov_rm(buf, reg_rcx(), reg_rbp(), -slot)
                         emit_inline_release_rcx_keep_rax(buf, ctx)
@@ -1598,33 +1653,73 @@ fn compile_stmt(buf, stmt, env, ctx):
                         patch_here(buf, jmp_cad2)
                     return
 
-            // Ultra fast-path : var (+=|-=) local_var (ZERO call, ZERO push, ZERO ARC !)
+            // Ultra fast-path : var (+=|-=|*=) float_lit (SSE2 inline, ZERO call, ZERO HeapAlloc, ZERO ARC !)
+            if (op == "+" or op == "-" or op == "*") and vexpr["kind"] == "LiteralFloat":
+                emit_load_local(buf, env, name, reg_rcx())
+                emit_load_float_lit(buf, ctx, reg_rdx(), vexpr["val"])
+                var jae_cf1 = emit_jcc_not_float(buf, reg_rcx(), reg_r10())
+                emit_load_dbl_bias(buf, reg_r11())
+                emit_mov_rr(buf, reg_rax(), reg_rcx())
+                emit_sub_rr(buf, reg_rax(), reg_r11())
+                emit_movq_xmm_r(buf, xmm0(), reg_rax())
+                emit_mov_rr(buf, reg_r10(), reg_rdx())
+                emit_sub_rr(buf, reg_r10(), reg_r11())
+                emit_movq_xmm_r(buf, xmm1(), reg_r10())
+                if op == "+": emit_addsd(buf, xmm0(), xmm1())
+                elif op == "-": emit_subsd(buf, xmm0(), xmm1())
+                else: emit_mulsd(buf, xmm0(), xmm1())
+                emit_movq_r_xmm(buf, reg_rax(), xmm0())
+                emit_add_rr(buf, reg_rax(), reg_r11())
+                emit_store_local(buf, env, name, reg_rax())
+                var jmp_cfd = emit_jmp_ph(buf)
+                patch_here(buf, jae_cf1)
+                emit_binop_call(buf, op, ctx)
+                emit_load_local(buf, env, name, reg_rcx())
+                emit_inline_release_rcx_keep_rax(buf, ctx)
+                emit_store_local(buf, env, name, reg_rax())
+                patch_here(buf, jmp_cfd)
+                return
+
+            // Ultra fast-path : var (+=|-=) local_var (int ou float SSE2 inline, ZERO call, ZERO ARC !)
             if (op == "+" or op == "-") and vexpr["kind"] == "Identifier" and env["locals"][vexpr["name"]] != null:
                 var vname2 = vexpr["name"]
                 emit_load_local(buf, env, name, reg_rcx())
                 emit_load_local(buf, env, vname2, reg_rdx())
-                emit_mov_rr(buf, reg_r10(), reg_rcx())
-                emit_and_rr(buf, reg_r10(), reg_rdx())
-                emit_test_ri(buf, reg_r10(), 1)
-                var jz_cas3 = emit_jcc_ph(buf, cond_je())
+                var jne_cas3 = emit_jcc_not_both_int(buf, reg_rcx(), reg_rdx(), reg_r10())
+                emit_load_int_zero(buf, reg_r10())
+                emit_mov_rr(buf, reg_rax(), reg_rcx())
                 if op == "+":
-                    if lreg != null:
-                        emit_lea_rm_idx(buf, lreg, reg_rcx(), reg_rdx(), 0, -1)
-                    else:
-                        emit_lea_rm_idx(buf, reg_rax(), reg_rcx(), reg_rdx(), 0, -1)
-                        emit_mov_mr(buf, reg_rbp(), -slot, reg_rax())
+                    emit_sub_rr(buf, reg_rax(), reg_r10())
+                    emit_add_rr(buf, reg_rax(), reg_rdx())
                 else:
-                    emit_mov_rr(buf, reg_rax(), reg_rcx())
                     emit_sub_rr(buf, reg_rax(), reg_rdx())
-                    emit_inc_r(buf, reg_rax())
-                    emit_store_local(buf, env, name, reg_rax())
+                    emit_add_rr(buf, reg_rax(), reg_r10())
+                emit_store_local(buf, env, name, reg_rax())
                 var jmp_cad3 = emit_jmp_ph(buf)
-                patch_here(buf, jz_cas3)
+                patch_here(buf, jne_cas3)
+                var jae_cfv1 = emit_jcc_not_float(buf, reg_rcx(), reg_r10())
+                var jae_cfv2 = emit_jcc_not_float(buf, reg_rdx(), reg_r10())
+                emit_load_dbl_bias(buf, reg_r11())
+                emit_mov_rr(buf, reg_rax(), reg_rcx())
+                emit_sub_rr(buf, reg_rax(), reg_r11())
+                emit_movq_xmm_r(buf, xmm0(), reg_rax())
+                emit_mov_rr(buf, reg_r10(), reg_rdx())
+                emit_sub_rr(buf, reg_r10(), reg_r11())
+                emit_movq_xmm_r(buf, xmm1(), reg_r10())
+                if op == "+": emit_addsd(buf, xmm0(), xmm1())
+                else: emit_subsd(buf, xmm0(), xmm1())
+                emit_movq_r_xmm(buf, reg_rax(), xmm0())
+                emit_add_rr(buf, reg_rax(), reg_r11())
+                emit_store_local(buf, env, name, reg_rax())
+                var jmp_cad4 = emit_jmp_ph(buf)
+                patch_here(buf, jae_cfv1)
+                patch_here(buf, jae_cfv2)
                 emit_binop_call(buf, op, ctx)
                 emit_load_local(buf, env, name, reg_rcx())
                 emit_inline_release_rcx_keep_rax(buf, ctx)
                 emit_store_local(buf, env, name, reg_rax())
                 patch_here(buf, jmp_cad3)
+                patch_here(buf, jmp_cad4)
                 return
 
             emit_load_local(buf, env, name, reg_rax())
@@ -1756,10 +1851,7 @@ fn compile_stmt(buf, stmt, env, ctx):
         compile_expr(buf, stmt["iter"], env, ctx)
         emit_retain_if_borrowed(buf, stmt["iter"], ctx)
         // Si c'est un dict (-3), iterer sur ses cles via rt_dict_keys !
-        emit_test_rr(buf, reg_rax(), reg_rax())
-        var jz_fi_store = emit_jcc_ph(buf, cond_je())
-        emit_test_ri(buf, reg_rax(), 7)
-        var jnz_fi_store = emit_jcc_ph(buf, cond_jne())
+        var fi_nh = emit_jcc_not_heap(buf, reg_rax(), reg_r10())
         emit_cmp_mi(buf, reg_rax(), 8, -3)
         var jne_fi_store = emit_jcc_ph(buf, cond_jne())
         emit_push16(buf, reg_rax())
@@ -1769,8 +1861,7 @@ fn compile_stmt(buf, stmt, env, ctx):
         emit_push16(buf, reg_rax())
         emit_call_rt(buf, ctx, "rt_release")
         emit_pop16(buf, reg_rax())
-        patch_here(buf, jz_fi_store)
-        patch_here(buf, jnz_fi_store)
+        patch_jmps(buf, fi_nh)
         patch_here(buf, jne_fi_store)
 
         emit_mov_mr(buf, reg_rbp(), -slot_iter, reg_rax())
@@ -1786,7 +1877,7 @@ fn compile_stmt(buf, stmt, env, ctx):
         var loop_start = buf.length()
         emit_mov_rm(buf, reg_rcx(), reg_rbp(), -slot_iter)
         emit_call_rt(buf, ctx, "rt_len")
-        emit_sar_ri(buf, reg_rax(), 1) // raw len
+        emit_unbox_int(buf, reg_rax(), reg_r10()) // raw len
         emit_mov_rm(buf, reg_rdx(), reg_rbp(), -slot_idx)
         emit_cmp_rr(buf, reg_rdx(), reg_rax())
         var exit_patch = emit_jcc_ph(buf, cond_jge())
@@ -1794,8 +1885,7 @@ fn compile_stmt(buf, stmt, env, ctx):
         // var_name = iter[idx] (avec retain + release precedent inline)
         emit_mov_rm(buf, reg_rcx(), reg_rbp(), -slot_iter)
         emit_mov_rm(buf, reg_rdx(), reg_rbp(), -slot_idx)
-        emit_shl_ri(buf, reg_rdx(), 1)
-        emit_or_ri(buf, reg_rdx(), 1) // tagged idx
+        emit_box_int(buf, reg_rdx(), reg_r10()) // NaN-boxed idx
         emit_call_rt(buf, ctx, "rt_index_get")
         emit_inline_retain_reg(buf, reg_rax())
         emit_load_local(buf, env, var_name, reg_rcx())
@@ -1842,7 +1932,7 @@ fn compile_stmt(buf, stmt, env, ctx):
                 compile_expr(buf, stmt["expr"], env, ctx)
                 emit_mov_rr(buf, reg_rcx(), reg_rax())
                 emit_call_rt(buf, ctx, "rt_to_int")
-                emit_sar_ri(buf, reg_rax(), 1) // raw exit code
+                emit_unbox_int(buf, reg_rax(), reg_r10()) // raw exit code
                 emit_push16(buf, reg_rax())
                 emit_cleanup_scopes_from(buf, 0, env, ctx)
                 emit_pop16(buf, reg_rcx())
@@ -2049,3 +2139,20 @@ fn emit_entity_type_name_helper(buf, ctx):
         patch_here(buf, end_jmps[ej])
         ej += 1
     rt_end(buf, f_etn)
+
+// --- [5] INITIALISATION DU POOL DE CONSTANTES FLOAT (rt_init_floats) ---
+
+fn emit_init_floats_helper(buf, ctx):
+    var f_if = rt_begin(buf, ctx, "rt_init_floats", [], 32)
+    var fconsts = ctx["float_consts"]
+    var i = 0
+    while i < fconsts.length():
+        var item = fconsts[i]
+        var gidx = item[0]
+        var fstr = item[1]
+        emit_load_cstr(buf, ctx, reg_rcx(), fstr)
+        emit_mov_ri32(buf, reg_rdx(), fstr.length())
+        emit_call_rt(buf, ctx, "rt_str_to_float")
+        emit_mov_mr(buf, reg_r15(), gidx * 8, reg_rax())
+        i += 1
+    rt_end(buf, f_if)

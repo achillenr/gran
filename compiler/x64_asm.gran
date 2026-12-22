@@ -680,3 +680,104 @@ fn emit_fsin(buf):
 fn emit_fcos(buf):
     buf.add(217)
     buf.add(255) // D9 FF
+
+// --- [8] HELPERS NAN-BOXING (JSC 64-BIT : UNBOXED FLOATS + RAW HEAP PTRS) ---
+// Encodage 64 bits :
+//   null         = 0x0000_0000_0000_0000 (0)
+//   false        = 0x0000_0000_0000_0002 (2)
+//   true         = 0x0000_0000_0000_0006 (6)
+//   heap ptr     = 0x0000_0000_0000_0008 .. 0x0000_7FFF_FFFF_FFF8 (brut non-tagge!)
+//   float (f64)  = raw_double_bits + 0x0001_0000_0000_0000 (top16 dans 0x0001..0xFFFE)
+//   int (i48)    = 0xFFFF_8000_0000_0000 + n               (top16 == 0xFFFF)
+
+fn emit_mov_r_u64_parts(buf, dst, hi32, lo32):
+    emit_rex_rb(buf, 1, 0, dst)
+    buf.add(184 + (dst % 8)) // movabs r64, imm64
+    write_u32(buf, lo32)
+    write_u32(buf, hi32)
+
+fn emit_load_int_zero(buf, dst):
+    emit_mov_r_u64_parts(buf, dst, -32768, 0) // 0xFFFF_8000_0000_0000
+
+fn emit_load_dbl_bias(buf, dst):
+    emit_mov_r_u64_parts(buf, dst, 65536, 0) // 0x0001_0000_0000_0000
+
+fn emit_mov_int_lit(buf, dst, val):
+    if val >= 0 and val <= 2147483647:
+        emit_mov_r_u64_parts(buf, dst, -32768, val)
+        return
+    if val >= -2147483648 and val < 0:
+        emit_mov_r_u64_parts(buf, dst, -32769, val)
+        return
+    var p32 = 4294967296
+    var lo = val % p32
+    if lo < 0:
+        lo += p32
+    var hi_delta = floor((val - lo) / p32)
+    emit_mov_r_u64_parts(buf, dst, -32768 + hi_delta, lo)
+
+fn emit_box_int(buf, reg, scratch):
+    emit_load_int_zero(buf, scratch)
+    emit_add_rr(buf, reg, scratch)
+
+fn emit_unbox_int(buf, reg, scratch):
+    emit_load_int_zero(buf, scratch)
+    emit_sub_rr(buf, reg, scratch)
+
+fn emit_box_float(buf, reg, scratch):
+    emit_load_dbl_bias(buf, scratch)
+    emit_add_rr(buf, reg, scratch)
+
+fn emit_unbox_float(buf, reg, scratch):
+    emit_load_dbl_bias(buf, scratch)
+    emit_sub_rr(buf, reg, scratch)
+
+fn emit_jcc_not_int(buf, reg, scratch):
+    emit_mov_rr(buf, scratch, reg)
+    emit_sar_ri(buf, scratch, 48)
+    emit_cmp_ri(buf, scratch, -1)
+    return emit_jcc_ph(buf, cond_jne())
+
+fn emit_jcc_is_int(buf, reg, scratch):
+    emit_mov_rr(buf, scratch, reg)
+    emit_sar_ri(buf, scratch, 48)
+    emit_cmp_ri(buf, scratch, -1)
+    return emit_jcc_ph(buf, cond_je())
+
+fn emit_jcc_not_both_int(buf, r1, r2, scratch):
+    emit_mov_rr(buf, scratch, r1)
+    emit_and_rr(buf, scratch, r2)
+    emit_sar_ri(buf, scratch, 48)
+    emit_cmp_ri(buf, scratch, -1)
+    return emit_jcc_ph(buf, cond_jne())
+
+fn emit_jcc_not_float(buf, reg, scratch):
+    emit_mov_rr(buf, scratch, reg)
+    emit_shr_ri(buf, scratch, 48)
+    emit_dec_r(buf, scratch)
+    emit_cmp_ri(buf, scratch, 65534)
+    return emit_jcc_ph(buf, cond_jae())
+
+fn emit_jcc_is_float(buf, reg, scratch):
+    emit_mov_rr(buf, scratch, reg)
+    emit_shr_ri(buf, scratch, 48)
+    emit_dec_r(buf, scratch)
+    emit_cmp_ri(buf, scratch, 65534)
+    return emit_jcc_ph(buf, cond_jb())
+
+fn emit_jcc_not_heap(buf, reg, scratch):
+    var jmps = []
+    emit_mov_rr(buf, scratch, reg)
+    emit_shr_ri(buf, scratch, 48)
+    jmps.add(emit_jcc_ph(buf, cond_jne()))
+    emit_test_ri(buf, reg, 7)
+    jmps.add(emit_jcc_ph(buf, cond_jne()))
+    emit_test_rr(buf, reg, reg)
+    jmps.add(emit_jcc_ph(buf, cond_je()))
+    return jmps
+
+fn patch_jmps(buf, jmps):
+    var i = 0
+    while i < jmps.length():
+        patch_here(buf, jmps[i])
+        i += 1
