@@ -251,14 +251,21 @@ def run_gran_script(script_path: Path, script_args: List[str]) -> int:
 
 
 def bootstrap_compilers(repo_root: Path) -> None:
-    """Build gran.exe (Stage-0 C backend) and gran_direct.exe (native PE32+ x86-64)."""
+    """Build build/gran.exe (Stage-0 C backend) and build/gran_direct.exe (native PE32+ x86-64)."""
     orig_cwd = os.getcwd()
     try:
         os.chdir(repo_root)
-        rc = run_gran_script(repo_root / "gran_compiler.gran", ["gran_compiler.gran", "-o", "gran.exe"])
+        build_dir = repo_root / "build"
+        build_dir.mkdir(exist_ok=True)
+        stage0_src = repo_root / "compiler" / "gran_compiler.gran"
+        direct_src = repo_root / "compiler" / "gran_direct_compiler.gran"
+        gran_exe = build_dir / "gran.exe"
+        direct_exe = build_dir / "gran_direct.exe"
+
+        rc = run_gran_script(stage0_src, [str(stage0_src), "-o", str(gran_exe)])
         if rc != 0:
             raise RuntimeError(f"Stage-0 bootstrap of gran.exe failed (exit {rc})")
-        res = subprocess.run([str(repo_root / "gran.exe"), "gran_direct_compiler.gran", "-o", "gran_direct.exe"])
+        res = subprocess.run([str(gran_exe), str(direct_src), "-o", str(direct_exe)])
         if res.returncode != 0:
             raise RuntimeError(f"Compilation of gran_direct.exe failed (exit {res.returncode})")
     finally:

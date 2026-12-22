@@ -1,15 +1,15 @@
 # Gran
 
-Langage de programmation compilé orienté entités, à syntaxe par indentation, disposant d'un compilateur écrit en Gran (`gran_direct_compiler.gran`) qui émet directement des exécutables Windows x86-64 natifs (PE32+) sans passer par GCC, NASM ni la LibC.
+Langage de programmation compilé orienté entités, à syntaxe par indentation, doté d'un compilateur écrit en Gran (`compiler/gran_direct_compiler.gran`) qui émet directement des exécutables Windows x86-64 natifs (PE32+) sans GCC, sans NASM et sans LibC.
 
 ## Caractéristiques principales
 
-- **Émission binaire PE32+ directe** : construction des en-têtes DOS/COFF/PE32+ (`AMD64`), génération d'instructions machine x86-64 (convention d'appel Win64), résolution des sauts relatifs (backpatching) et table d'imports dynamique (`kernel32.dll`, `user32.dll`, `gdi32.dll`, `winmm.dll`).
-- **Exécutables autonomes** : les binaires produits par `gran_direct.exe` ne dépendent d'aucun runtime externe.
+- **Émission binaire PE32+ directe** : construction des en-têtes DOS/COFF/PE32+ (`AMD64`), génération d'instructions machine x86-64 (convention Win64), résolution des sauts relatifs (backpatching) et table d'imports dynamique (`kernel32.dll`, `user32.dll`, `gdi32.dll`, `winmm.dll`).
+- **Exécutables autonomes** : les binaires produits par `build/gran_direct.exe` ne dépendent d'aucun runtime externe.
 - **Gestion mémoire ARC** : comptage de références automatique (`rt_retain` / `rt_release`) sur le tas Win32 (`HeapAlloc`) pour les chaînes dynamiques, listes, dictionnaires FNV-1a et entités.
-- **Système de modules & stdlib** : imports récursifs (`import "module.gran"`) avec déduplication des cycles et modules standards (`stdlib/strings.gran`, `stdlib/stream.gran`).
-- **Primitives système et graphique 2D** : lecture/écriture de fichiers texte et binaires, arguments CLI (`args`), création de fenêtres Win32, dessin de rectangles et lecture clavier temps réel.
-- **Bootstrap reproductible depuis les sources** : le module `gran/bootstrap.py` permet de reconstruire la chaîne complète (`gran.exe` stage-0 puis `gran_direct.exe`) sans aucun binaire précompilé dans le dépôt.
+- **Système de modules & stdlib** : imports récursifs (`import "module.gran"`) avec déduplication des cycles et bibliothèque standard (`stdlib/`).
+- **Primitives système & 2D** : I/O fichiers texte/binaire, arguments CLI (`args`), fenêtres Win32, dessin de rectangles et lecture clavier temps réel.
+- **Bootstrap reproductible** : `gran/bootstrap.py` reconstruit toute la chaîne (`build/gran.exe` stage-0 puis `build/gran_direct.exe`) depuis un dépôt 100 % sources.
 
 ## Exemple
 
@@ -27,89 +27,57 @@ gran:
     h.take_damage(25)
 ```
 
-Pour la référence complète de la syntaxe, du runtime et de l'architecture interne, voir [DOCS.md](DOCS.md).
+Référence complète du langage et de l'architecture interne : [docs/LANGUAGE.md](docs/LANGUAGE.md).
 
-## Structure du dépôt
+## Architecture
 
 ```text
 gran/
-├── gran_direct_compiler.gran   # Compilateur natif x86-64 PE32+ (v2.0)
-├── gran_compiler.gran          # Compilateur bootstrap stage-0 (backend C)
+├── compiler/
+│   ├── gran_direct_compiler.gran   # Compilateur natif x86-64 PE32+ (v2.0)
+│   └── gran_compiler.gran          # Compilateur bootstrap stage-0 (backend C)
 ├── gran/
-│   ├── bootstrap.py            # Interpréteur stage-0 Python pour le bootstrap initial
-│   ├── cli.py                  # Interface CLI (bootstrap, compile, run, repl)
-│   ├── lexer.py / parser.py    # Analyseur lexical et syntaxique Python
-│   └── runtime.c / runtime.h   # Runtime C utilisé par le compilateur stage-0
-├── stdlib/                     # Modules standards (strings, stream)
-├── examples/                   # Programmes d'exemple (bases, modules, Pong, Space Shooter)
-├── tests/                      # Suite de tests natifs écrits en Gran
-├── legacy/                     # Anciens prototypes modulaires PE/x64
-├── DOCS.md                     # Documentation détaillée du langage
+│   ├── bootstrap.py                # Interpréteur stage-0 Python (bootstrap initial)
+│   ├── cli.py                      # Point d'entrée CLI unifié (bootstrap, compile, run, repl)
+│   ├── lexer.py / parser.py        # Analyseur lexical et syntaxique Python
+│   └── runtime.c / runtime.h       # Runtime C du compilateur stage-0
+├── stdlib/                         # Bibliothèque standard (strings, stream)
+├── examples/                       # Exemples de programmes Gran
+├── tests/                          # Suite de 11 tests natifs x86-64 + runner (run_tests.py)
+├── docs/LANGUAGE.md                # Spécification du langage
+├── pyproject.toml
 └── Makefile
 ```
 
 ## Prérequis
 
 - Windows x86-64
-- Python 3.10+ (uniquement pour la CLI et le bootstrap initial)
-- MinGW-w64 (`gcc`) pour construire `gran.exe` et `gran_direct.exe` lors de l'étape unique de bootstrap *(une fois `gran_direct.exe` construit, la compilation de programmes `.gran` ne requiert plus GCC)*
+- Python 3.10+ (CLI et bootstrap initial)
+- MinGW-w64 (`gcc`) uniquement pour l'étape initiale `bootstrap` *(une fois `build/gran_direct.exe` généré, la compilation de programmes `.gran` est autonome)*
 
-## Démarrage rapide
+## Commandes
 
-### 1. Construire les compilateurs depuis les sources
+Toutes les opérations passent par le `Makefile` (ou par le module CLI `python -m gran.cli`) :
 
-```powershell
-python -m gran.cli bootstrap
-```
+| Action | Via `Makefile` | Commande directe |
+| :--- | :--- | :--- |
+| Afficher l'aide | `make help` | `python -m gran.cli --help` |
+| Construire les compilateurs | `make bootstrap` | `python -m gran.cli bootstrap` |
+| Compiler un fichier `.gran` | `make compile FILE=examples/hello_v2.gran OUT=build/hello.exe` | `python -m gran.cli compile examples/hello_v2.gran -o build/hello.exe` |
+| Compiler et exécuter | `make run` *(ou `FILE=...`)* | `python -m gran.cli run examples/hello_v2.gran` |
+| Lancer le REPL | `make repl` | `python -m gran.cli repl` |
+| Exécuter les tests natifs | `make test` | `python tests/run_tests.py` |
+| Nettoyer les artefacts | `make clean` | — |
 
-Cette commande exécute `gran_compiler.gran` via le bootstrapper Python pour générer `gran.exe`, puis compile `gran_direct_compiler.gran` en `gran_direct.exe`.
-
-### 2. Compiler et exécuter un programme
-
-```powershell
-# Compiler vers un .exe autonome (sans GCC ni NASM)
-python -m gran.cli compile examples/08_system_and_math_demo.gran -o demo.exe
-.\demo.exe
-
-# Compiler et exécuter directement
-python -m gran.cli run examples/08_system_and_math_demo.gran
-
-# Utiliser le compilateur natif directement (sans Python)
-.\gran_direct.exe examples/space_shooter.gran -o space_shooter.exe
-
-# Lancer la console interactive (REPL)
-python -m gran.cli repl
-```
-
-*(Note : les anciens exemples `01_basics.gran` à `07_nasm_demo.gran` utilisent la syntaxe v1/Streams du compilateur stage-0 `gran.exe` ; `08_system_and_math_demo.gran`, `space_shooter.gran` et l'ensemble de `tests/` ciblent le compilateur direct v2.0 `gran_direct.exe`.)*
-
-### 3. Lancer la suite de tests
+Installation optionnelle de la commande globale `gran` :
 
 ```powershell
-make test
+pip install -e .
+gran bootstrap
+gran run examples/hello_v2.gran
 ```
 
-Ou sous PowerShell :
-
-```powershell
-foreach ($t in @(
-    "tests/test_core.gran",
-    "tests/test_foundations.gran",
-    "tests/test_selfhost_primitives.gran",
-    "tests/test_lists_and_methods.gran",
-    "tests/test_dict.gran",
-    "tests/test_entities.gran",
-    "tests/test_oop_methods.gran",
-    "tests/test_dynamic_strings.gran",
-    "tests/test_arc_lifecycle.gran",
-    "tests/test_import_module.gran",
-    "tests/test_import_stdlib.gran"
-)) {
-    $exe = $t -replace '\.gran$', '.exe'
-    .\gran_direct.exe $t -o $exe
-    & ".\$exe"
-}
-```
+*(Note : `examples/hello_v2.gran`, `examples/space_shooter.gran` et l'ensemble de `tests/` ciblent le compilateur direct v2.0 `build/gran_direct.exe` ; les anciens exemples `01_basics.gran` à `08_system_and_math_demo.gran` illustrent le backend C stage-0 `build/gran.exe`.)*
 
 ## Licence
 

@@ -226,13 +226,13 @@ make clean
 ```
 
 ### Organisation des Dossiers
-- `gran_direct_compiler.gran` / `gran_direct.exe` : compilateur direct PE32+ x86-64 actif (v2.0).
-- `gran_compiler.gran` / `gran.exe` : compilateur bootstrap stage-0 (utilisé pour recompiler `gran_direct.exe`).
-- `gran/` : CLI Python (`cli.py`), lexer/parser/diagnostics Python et runtime C historique.
+- `compiler/gran_direct_compiler.gran` → `build/gran_direct.exe` : compilateur direct PE32+ x86-64 actif (v2.0).
+- `compiler/gran_compiler.gran` → `build/gran.exe` : compilateur bootstrap stage-0 (utilisé pour recompiler `gran_direct.exe`).
+- `gran/` : CLI Python (`cli.py`), bootstrap stage-0 (`bootstrap.py`), lexer/parser Python et runtime C (`runtime.c`).
 - `stdlib/` : modules standards Gran (`stream.gran`, `strings.gran`).
 - `examples/` : programmes d'exemple (`.gran`).
-- `tests/` : suite de tests 100 % Gran pur (`test_core.gran` et tests spécialisés `.gran`) compilés et exécutés directement par `gran_direct.exe`.
-- `legacy/` : anciens prototypes modulaires (`pe_builder.gran`, `x64_emitter.gran`, `memory.gran`, `runtime_core.gran`, etc.).
+- `tests/` : suite de tests 100 % Gran pur (`run_tests.py` + `tests/*.gran`) compilés et exécutés directement par `build/gran_direct.exe`.
+- `docs/` : documentation détaillée du langage.
 
 ---
 

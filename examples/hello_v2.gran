@@ -1,0 +1,37 @@
+// Exemple Gran v2.0 — Compilé directement en exécutable natif Windows x86-64 (PE32+)
+
+entity Hero:
+    var name
+    var hp
+    var xp
+
+    fn take_damage(self, dmg):
+        self.hp -= dmg
+        print(self.name, "subit", dmg, "degats -> HP restants :", self.hp)
+
+    fn gain_xp(self, amount):
+        self.xp += amount
+
+fn factorial(n):
+    if n <= 1:
+        return 1
+    return n * factorial(n - 1)
+
+gran:
+    print("=== Gran v2.0 - Native x86-64 PE32+ ===")
+
+    var h = Hero("Arthur", 100, 0)
+    h.take_damage(25)
+    h.gain_xp(150)
+    print("Hero :", h.name, "| HP :", h.hp, "| XP :", h.xp)
+
+    var scores = [10, 20, 30]
+    scores.add(40)
+    print("Scores :", scores.first(), "..", scores.last(), "| total items :", scores.length())
+
+    var stats = { "level": 3, "gold": 250 }
+    stats["gold"] += 50
+    print("Level :", stats["level"], "| Gold :", stats["gold"])
+
+    print("factorial(6) =", factorial(6))
+    return 0

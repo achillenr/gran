@@ -8,14 +8,20 @@ class CompilerError(Exception):
     """Erreur levée lors de la compilation native directe."""
     pass
 
+def _find_direct_compiler() -> Path:
+    repo_root = Path(__file__).resolve().parent.parent
+    for candidate in (repo_root / "build" / "gran_direct.exe", repo_root / "gran_direct.exe"):
+        if candidate.exists():
+            return candidate
+    raise CompilerError(
+        "Compilateur natif introuvable (build/gran_direct.exe).\n"
+        "Exécutez d'abord : make bootstrap  (ou python -m gran.cli bootstrap)"
+    )
+
+
 def compile_source_to_exe(source: str, output_exe_path: str, source_path: str = None, backend: str = "direct", keep_c: bool = False) -> str:
     """Compile un code source Gran en exécutable PE32+ x86-64 pur machine via gran_direct.exe."""
-    direct_compiler = Path(__file__).resolve().parent.parent / "gran_direct.exe"
-    if not direct_compiler.exists():
-        raise CompilerError(
-            f"Compilateur natif introuvable : {direct_compiler}\n"
-            "Exécutez d'abord : python -m gran.cli bootstrap"
-        )
+    direct_compiler = _find_direct_compiler()
 
     temp_src = None
     if not source_path:
