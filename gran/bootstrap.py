@@ -144,7 +144,11 @@ class BootstrapInterpreter:
             else:
                 raise RuntimeError(f"Unsupported assignment target: {type(node.target).__name__}")
         elif isinstance(node, ast.PrintStmt):
-            print(" ".join(_gran_str(self._eval(e, env)) for e in node.expressions))
+            text = " ".join(_gran_str(self._eval(e, env)) for e in node.expressions)
+            try:
+                print(text)
+            except UnicodeEncodeError:
+                print(text.encode("ascii", errors="replace").decode("ascii"))
         elif isinstance(node, ast.ExprStmt):
             self._eval(node.expr, env)
         elif isinstance(node, ast.IfStmt):
