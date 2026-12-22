@@ -31,6 +31,9 @@ fn direct_tokenize(source, errors):
     var tokens = []
     var len = source.length()
     var pos = 0
+    // Ignorer un eventuel BOM UTF-8 (EF BB BF) en debut de fichier
+    if len >= 3 and ord(source[0]) == 239 and ord(source[1]) == 187 and ord(source[2]) == 191:
+        pos = 3
     var line = 1
     var paren_depth = 0
     var indent_stack = [0]

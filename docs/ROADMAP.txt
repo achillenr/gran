@@ -1,0 +1,77 @@
+===================================================================
+GRAN - FEUILLE DE ROUTE DES FUTURES AMELIORATIONS
+===================================================================
+
+-------------------------------------------------------------------
+1. APPORTS INSPIRES DE RUST (SECURITE, TYPAGE & ERGONOMIE)
+-------------------------------------------------------------------
+
+[ ] Typage statique optionnel (graduel)
+    - Syntaxe cible : `fn fib(n: int) -> int:` ou `struct Vec2 { x: float, y: float }`
+    - Conserver la souplesse dynamique pour prototyper rapidement.
+    - Des qu'un type est annote, verifier les erreurs a la compilation et
+      generer du code machine sans verifications dynamiques.
+
+[ ] Option / Result + match exhaustif + operateur ?
+    - Alternative plus propre et plus rapide que `null` silencieux ou `try/catch`.
+    - Prolonge l'idiome deja amorce avec `struct Resultat` dans `examples/math_utils.gran`.
+
+[ ] Immutabilite par defaut + defer
+    - Variables immuables par defaut (`let` / `let mut`, ou `const` encourage).
+    - Bloc `defer` (a la Zig / Go) pour garantir la fermeture des fichiers,
+      fenetres et processus en fin de portee.
+
+[ ] Traits / Interfaces legeres
+    - Definir des contrats (`trait Printable`, `trait Comparable`) pour un
+      polymorphisme verifie a la compilation.
+
+-------------------------------------------------------------------
+2. APPORTS INSPIRES DE C (CONTROLE MEMOIRE, BAS NIVEAU & FFI)
+-------------------------------------------------------------------
+
+[ ] Types valeur sur la pile (unboxed structs) & buffers types
+    - Supprimer les `HeapAlloc` Win32 systematiques pour les `struct` et `float`.
+    - Permettre des `struct` contigus en memoire sur la pile.
+    - Ajouter des buffers types contigus (`bytes` / `u8[]`, `i64[]`, `f64[]`)
+      indispensables pour le jeu video, l'audio, les fichiers binaires et le reseau.
+
+[ ] Operateurs bit-a-bit (`&`, `|`, `^`, `~`, `<<`, `>>`)
+    - Essentiels pour la programmation systeme, la cryptographie, les parsers
+      binaires et le compilateur Gran lui-meme.
+
+[ ] FFI natif (`extern "dll" fn ...`)
+    - Aujourd'hui les fonctions Windows importees sont fixees dans `compiler/pe_builder.gran`.
+    - Une syntaxe `extern "kernel32.dll" fn ...` permettrait d'appeler n'importe
+      quelle API Windows ou bibliotheque C/Rust (`.dll`) directement sans modifier
+      le compilateur.
+
+-------------------------------------------------------------------
+3. CAPACITES SHELL & SCRIPTING SYSTEME (CLI AUTONOME)
+-------------------------------------------------------------------
+
+Objectif : pouvoir remplacer des scripts Bash / PowerShell par des outils CLI
+compiles en `.exe` natif autonome (demarrage ~2 ms, zero VM, un seul fichier).
+
+Deja disponible en v2.1 :
+  - `args[]`, `file_exists`, `file_read`, `file_write`, `file_write_bytes`,
+    `file_remove`, `print`, codes de sortie (`return 0` / `return 1`),
+    `split` / `trim` / `replace` / `contains`, `sleep`, `get_ticks`.
+
+A ajouter dans `gran_direct` (imports `kernel32.dll` dans `compiler/pe_builder.gran`) :
+
+[ ] Execution de commandes externes & capture de sortie
+    - `exec(cmd)` / `shell(cmd)` avec capture `stdout` / `stderr` + code de retour
+    - APIs Win32 : `CreateProcessA`, `CreatePipe`, `WaitForSingleObject`, `GetExitCodeProcess`
+
+[ ] Lecture de l'entree standard (stdin)
+    - `input()` / `stdin_read()`
+    - APIs Win32 : `GetStdHandle(-10)`, `ReadFile`
+
+[ ] Variables d'environnement
+    - `env_get(nom)`, `env_set(nom, valeur)`
+    - APIs Win32 : `GetEnvironmentVariableA`, `SetEnvironmentVariableA`
+
+[ ] Gestion des dossiers & chemins
+    - `cwd()`, `chdir(path)`, `mkdir(path)`, `list_dir(path)`
+    - APIs Win32 : `GetCurrentDirectoryA`, `SetCurrentDirectoryA`,
+      `CreateDirectoryA`, `FindFirstFileA` / `FindNextFileA`

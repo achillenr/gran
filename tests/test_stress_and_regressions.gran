@@ -14,6 +14,11 @@ fn bump_idx():
     bump_count += 1
     return 1
 
+fn sum_tail(n, acc):
+    if n <= 0:
+        return acc
+    return sum_tail(n - 1, acc + n)
+
 gran:
     var err = 0
 
@@ -132,6 +137,13 @@ gran:
     err += check("file_del_exists_before", file_exists(tmp_f), true)
     err += check("file_del_call", file_remove(tmp_f), true)
     err += check("file_del_exists_after", file_exists(tmp_f), false)
+
+    // 10. Optimiseur (constant folding, dead branch elimination, TCO 100k appels)
+    var folded = (2 + 3) * 4 - 6
+    err += check("const_fold", folded, 14)
+    if false:
+        err += 100
+    err += check("tco_100k", sum_tail(100000, 0), 5000050000)
 
     if err == 0:
         print("[OK] TEST STRESS & NON-REGRESSION REUSSI")

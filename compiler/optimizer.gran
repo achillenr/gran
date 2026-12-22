@@ -1,0 +1,265 @@
+// ===================================================================
+// COMPILER/OPTIMIZER.GRAN - Passe d'optimisation AST / IR (v2.2)
+// - Constant Folding (arithmetique, comparaisons, logique, unaires, chaines)
+// - Dead Branch Elimination (if true / if false / while false)
+// - Elimination du code mort apres return / break / continue
+// - Analyse statique des expressions scalaires (skip ARC)
+// ===================================================================
+
+fn opt_can_fold_int(v):
+    return v >= -1000000000 and v <= 1000000000
+
+fn opt_expr(expr):
+    if expr == null:
+        return null
+    var k = expr["kind"]
+    var ln = expr["line"]
+
+    if k == "UnaryOp":
+        var sub = opt_expr(expr["operand"])
+        expr["operand"] = sub
+        var op = expr["op"]
+        if op == "-" and sub["kind"] == "LiteralNumber":
+            var v = gran_str_to_int(sub["val"])
+            if opt_can_fold_int(v):
+                return { "kind": "LiteralNumber", "val": str(-v), "line": ln }
+        if op == "not" and sub["kind"] == "LiteralBool":
+            return { "kind": "LiteralBool", "val": not sub["val"], "line": ln }
+        return expr
+
+    if k == "BinaryOp":
+        var left = opt_expr(expr["left"])
+        var right = opt_expr(expr["right"])
+        expr["left"] = left
+        expr["right"] = right
+        var op = expr["op"]
+
+        // Constant folding entier <-> entier
+        if left["kind"] == "LiteralNumber" and right["kind"] == "LiteralNumber":
+            var a = gran_str_to_int(left["val"])
+            var b = gran_str_to_int(right["val"])
+            if opt_can_fold_int(a) and opt_can_fold_int(b):
+                if op == "+":
+                    return { "kind": "LiteralNumber", "val": str(a + b), "line": ln }
+                if op == "-":
+                    return { "kind": "LiteralNumber", "val": str(a - b), "line": ln }
+                if op == "*":
+                    if a >= -30000 and a <= 30000 and b >= -30000 and b <= 30000:
+                        return { "kind": "LiteralNumber", "val": str(a * b), "line": ln }
+                if op == "/" and b != 0:
+                    // Division tronquee vers zero identique en Stage-0 (C double) et Stage-2 (int63)
+                    if a >= 0 and b > 0:
+                        return { "kind": "LiteralNumber", "val": str(floor(a / b)), "line": ln }
+                if op == "%" and b != 0:
+                    if a >= 0 and b > 0:
+                        return { "kind": "LiteralNumber", "val": str(a % b), "line": ln }
+                if op == "==": return { "kind": "LiteralBool", "val": a == b, "line": ln }
+                if op == "!=": return { "kind": "LiteralBool", "val": a != b, "line": ln }
+                if op == "<":  return { "kind": "LiteralBool", "val": a < b, "line": ln }
+                if op == "<=": return { "kind": "LiteralBool", "val": a <= b, "line": ln }
+                if op == ">":  return { "kind": "LiteralBool", "val": a > b, "line": ln }
+                if op == ">=": return { "kind": "LiteralBool", "val": a >= b, "line": ln }
+
+        // Constant folding chaines
+        if op == "+" and left["kind"] == "LiteralString" and right["kind"] == "LiteralString":
+            return { "kind": "LiteralString", "val": left["val"] + right["val"], "line": ln }
+
+        // Constant folding booleens
+        if left["kind"] == "LiteralBool" and right["kind"] == "LiteralBool":
+            if op == "and": return { "kind": "LiteralBool", "val": left["val"] and right["val"], "line": ln }
+            if op == "or":  return { "kind": "LiteralBool", "val": left["val"] or right["val"], "line": ln }
+            if op == "==":  return { "kind": "LiteralBool", "val": left["val"] == right["val"], "line": ln }
+            if op == "!=":  return { "kind": "LiteralBool", "val": left["val"] != right["val"], "line": ln }
+        return expr
+
+    if k == "CallExpr":
+        expr["callee"] = opt_expr(expr["callee"])
+        var cargs = expr["args"]
+        var i = 0
+        while i < cargs.length():
+            var a = cargs[i]
+            if a["kind"] == "NamedArg":
+                a["val"] = opt_expr(a["val"])
+            else:
+                cargs[i] = opt_expr(a)
+            i += 1
+        return expr
+
+    if k == "MethodCall":
+        expr["target"] = opt_expr(expr["target"])
+        var margs = expr["args"]
+        var mi = 0
+        while mi < margs.length():
+            margs[mi] = opt_expr(margs[mi])
+            mi += 1
+        return expr
+
+    if k == "ListLiteral":
+        var items = expr["items"]
+        var li = 0
+        while li < items.length():
+            items[li] = opt_expr(items[li])
+            li += 1
+        return expr
+
+    if k == "DictLiteral":
+        var entries = expr["entries"]
+        var di = 0
+        while di < entries.length():
+            entries[di]["key"] = opt_expr(entries[di]["key"])
+            entries[di]["val"] = opt_expr(entries[di]["val"])
+            di += 1
+        return expr
+
+    if k == "IndexExpr":
+        expr["target"] = opt_expr(expr["target"])
+        expr["index"] = opt_expr(expr["index"])
+        return expr
+
+    if k == "SliceExpr":
+        expr["target"] = opt_expr(expr["target"])
+        expr["start"] = opt_expr(expr["start"])
+        expr["end"] = opt_expr(expr["end"])
+        return expr
+
+    if k == "MemberExpr":
+        expr["target"] = opt_expr(expr["target"])
+        return expr
+
+    return expr
+
+fn block_has_decl(stmts):
+    var i = 0
+    while i < stmts.length():
+        var k = stmts[i]["kind"]
+        if k == "VarDecl" or k == "ConstDecl":
+            return true
+        i += 1
+    return false
+
+fn opt_stmt_list(stmts):
+    var out = []
+    var i = 0
+    while i < stmts.length():
+        var st = stmts[i]
+        var k = st["kind"]
+
+        if k == "VarDecl" or k == "ConstDecl":
+            st["init"] = opt_expr(st["init"])
+            out.add(st)
+        elif k == "AssignStmt":
+            st["val"] = opt_expr(st["val"])
+            out.add(st)
+        elif k == "CompoundAssignStmt":
+            st["target"] = opt_expr(st["target"])
+            st["val"] = opt_expr(st["val"])
+            out.add(st)
+        elif k == "IndexAssignStmt":
+            st["target"] = opt_expr(st["target"])
+            st["index"] = opt_expr(st["index"])
+            st["val"] = opt_expr(st["val"])
+            out.add(st)
+        elif k == "MemberAssignStmt":
+            st["target"] = opt_expr(st["target"])
+            st["val"] = opt_expr(st["val"])
+            out.add(st)
+        elif k == "ExprStmt":
+            st["expr"] = opt_expr(st["expr"])
+            out.add(st)
+        elif k == "PrintStmt":
+            var pargs = st["args"]
+            var pi = 0
+            while pi < pargs.length():
+                pargs[pi] = opt_expr(pargs[pi])
+                pi += 1
+            out.add(st)
+        elif k == "ReturnStmt":
+            st["expr"] = opt_expr(st["expr"])
+            out.add(st)
+            break // Elimination du code inaccessible apres return
+        elif k == "BreakStmt" or k == "ContinueStmt":
+            out.add(st)
+            break // Elimination du code inaccessible apres break / continue
+        elif k == "IfStmt":
+            st["cond"] = opt_expr(st["cond"])
+            st["then"] = opt_stmt_list(st["then"])
+            if st["else"] != null:
+                st["else"] = opt_stmt_list(st["else"])
+            // Dead branch elimination (preserve la portee si la branche contient VarDecl/ConstDecl)
+            if st["cond"]["kind"] == "LiteralBool":
+                if st["cond"]["val"] == true:
+                    if not block_has_decl(st["then"]):
+                        var tb = st["then"]
+                        var ti = 0
+                        while ti < tb.length():
+                            out.add(tb[ti])
+                            ti += 1
+                    else:
+                        st["else"] = null
+                        out.add(st)
+                else:
+                    if st["else"] != null:
+                        if not block_has_decl(st["else"]):
+                            var eb = st["else"]
+                            var ei = 0
+                            while ei < eb.length():
+                                out.add(eb[ei])
+                                ei += 1
+                        else:
+                            out.add(st)
+            else:
+                out.add(st)
+        elif k == "WhileStmt":
+            st["cond"] = opt_expr(st["cond"])
+            st["body"] = opt_stmt_list(st["body"])
+            if st["cond"]["kind"] == "LiteralBool" and st["cond"]["val"] == false:
+                i += 1
+                continue
+            out.add(st)
+        elif k == "ForInStmt":
+            st["iter"] = opt_expr(st["iter"])
+            st["body"] = opt_stmt_list(st["body"])
+            out.add(st)
+        elif k == "FnDecl":
+            st["body"] = opt_stmt_list(st["body"])
+            out.add(st)
+        elif k == "GranMain":
+            st["body"] = opt_stmt_list(st["body"])
+            out.add(st)
+        elif k == "EntityDecl":
+            var defs = st["defaults"]
+            var di = 0
+            while di < defs.length():
+                defs[di] = opt_expr(defs[di])
+                di += 1
+            var meths = st["methods"]
+            if meths != null:
+                var mi = 0
+                while mi < meths.length():
+                    meths[mi]["body"] = opt_stmt_list(meths[mi]["body"])
+                    mi += 1
+            out.add(st)
+        else:
+            out.add(st)
+        i += 1
+    return out
+
+fn optimize_program(stmts):
+    return opt_stmt_list(stmts)
+
+// Indique si une expression produit GARANTIE une valeur scalaire (jamais sur le tas)
+fn is_scalar_expr(expr, ctx):
+    if expr == null: return true
+    var k = expr["kind"]
+    if k == "LiteralNumber" or k == "LiteralBool" or k == "LiteralNull":
+        return true
+    if k == "MemberExpr" and expr["target"]["kind"] == "Identifier":
+        if ctx["enums"][expr["target"]["name"]] != null:
+            return true
+    if k == "UnaryOp" and expr["op"] == "not":
+        return true
+    if k == "BinaryOp":
+        var op = expr["op"]
+        if op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">=" or op == "and" or op == "or":
+            return true
+    return false
