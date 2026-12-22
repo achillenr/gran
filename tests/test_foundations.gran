@@ -1,0 +1,89 @@
+// ===================================================================
+// TEST_FOUNDATIONS.GRAN - Validation des fondations ABI & Compilateur
+// 1) >16 variables locales (disp32 + frame dynamique)
+// 2) >4 paramètres sur fonctions et méthodes (Win64 stack args)
+// 3) Variables/constantes globales accessibles dans fn
+// 4) Littéral null et return <code> dans gran:
+// ===================================================================
+
+const G_BASE = 100
+var g_count = 10
+var g_label = "Gran"
+
+entity Accum:
+    var total
+
+    fn add5(self, a, b, c, d, e):
+        self.total += a + b + c + d + e
+        return self.total
+
+fn check(label, actual, expected):
+    if actual == expected:
+        return 0
+    print("[ECHEC]", label, "attendu:", expected, "obtenu:", actual)
+    return 1
+
+fn sum6(a, b, c, d, e, f):
+    return a + b + c + d + e + f
+
+fn sum8(a, b, c, d, e, f, g, h):
+    return a + b + c + d + e + f + g + h
+
+fn bump_global(delta):
+    g_count += delta
+    return G_BASE + g_count
+
+fn global_greeting():
+    return g_label + "_v2"
+
+fn test_many_locals():
+    var v01 = 1
+    var v02 = 2
+    var v03 = 3
+    var v04 = 4
+    var v05 = 5
+    var v06 = 6
+    var v07 = 7
+    var v08 = 8
+    var v09 = 9
+    var v10 = 10
+    var v11 = 11
+    var v12 = 12
+    var v13 = 13
+    var v14 = 14
+    var v15 = 15
+    var v16 = 16
+    var v17 = 17
+    var v18 = 18
+    var v19 = 19
+    var v20 = 20
+    var v21 = 21
+    var v22 = 22
+    var v23 = 23
+    var v24 = 24
+    return v01 + v02 + v03 + v04 + v05 + v06 + v07 + v08 + v09 + v10 + v11 + v12 + v13 + v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24
+
+gran:
+    var err = 0
+    err += check("24_locals", test_many_locals(), 300)
+    err += check("sum6", sum6(1, 2, 3, 4, 5, 6), 21)
+    err += check("sum8", sum8(10, 20, 30, 40, 50, 60, 70, 80), 360)
+
+    var acc = Accum(5)
+    err += check("method_6_args", acc.add5(1, 2, 3, 4, 5), 20)
+
+    err += check("global_read_bump", bump_global(15), 125)
+    err += check("global_mutated", g_count, 25)
+    var gg = global_greeting()
+    err += check("global_str", gg == "Gran_v2", 1)
+
+    var empty_ptr = null
+    err += check("null_eq", empty_ptr == null, 1)
+    err += check("null_neq", acc != null, 1)
+
+    if err == 0:
+        print("[OK] TEST FOUNDATIONS REUSSI")
+        return 0
+    else:
+        print("[ECHEC] Nombre d'erreurs :", err)
+        return 1

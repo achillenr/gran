@@ -1,0 +1,36 @@
+// Démonstration des fonctionnalités du langage Gran (.gran)
+// Typage dynamique avec var, pas de point-virgule, compilé en .exe natif !
+
+var nom = "Gran Warrior"
+var niveau = 1
+var hp = 100
+var bouclier = 30
+
+// Concaténation et calculs arithmétiques
+var pv_totaux = hp + bouclier
+print("--- BIENVENUE DANS GRAN ---")
+print("Nom du joueur : " + nom)
+print("Points de vie : " + hp)
+print("Bouclier : " + bouclier)
+print("PV Totaux : " + pv_totaux)
+
+// Comparaisons et logique
+var est_en_vie = pv_totaux > 0
+print("Est vivant ? :", est_en_vie)
+
+// Réassignation
+hp = hp - 45
+print("Après une attaque, points de vie restants :", hp)
+
+// --- DÉMONSTRATION DES STREAMS ---
+// Listes dynamiques avec fonctions de stream chaînables façon Java
+var armes = [10, 25, 5, 50, 15, 80]
+print("Inventaire des dégâts :", armes)
+
+// Filtrer les armes puissantes (> 20) et doubler leur puissance
+var armes_puissantes = armes.filter(d => d > 20).map(d => d * 2)
+print("Armes puissantes après boost (x2) :", armes_puissantes)
+
+// Réduction (somme totale des dégâts)
+var degats_totaux = armes.reduce((acc, d) => acc + d, 0)
+print("Total cumulé des dégâts :", degats_totaux)

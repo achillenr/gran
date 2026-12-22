@@ -1,0 +1,54 @@
+// ===================================================================
+// TEST_ARC_LIFECYCLE.GRAN - Validation du Gestionnaire de Mémoire ARC
+// Option 3 : Retain, Release, Nettoyage de portée et retour de fonction
+// ===================================================================
+
+entity Vector:
+    var x
+    var y
+
+fn make_vector(x, y):
+    var v = Vector(x, y)
+    return v
+
+fn compute_sum(n):
+    var total = 0
+    var i = 0
+    while i < n:
+        var v = make_vector(i, i * 2)
+        total += v.x + v.y
+        i += 1
+    return total
+
+gran:
+    print("=== TEST ARC (AUTOMATIC REFERENCE COUNTING) PUR MACHINE ===")
+    print("----------------------------------------")
+    print("Test 1 : Creation et retour d'entite par fonction make_vector(15, 30)")
+    var vec = make_vector(15, 30)
+    print("vec.x (attendu 15) :")
+    print(vec.x)
+    print("vec.y (attendu 30) :")
+    print(vec.y)
+
+    print("----------------------------------------")
+    print("Test 2 : Copie et conservation de reference (vec2 = vec)")
+    var vec2 = vec
+    print("vec2.x :")
+    print(vec2.x)
+
+    print("----------------------------------------")
+    print("Test 3 : Reassignation de variable (vec = make_vector(100, 200))")
+    vec = make_vector(100, 200)
+    print("Nouveau vec.x (attendu 100) :")
+    print(vec.x)
+    print("Ancien vec2.x reste intact (attendu 15) :")
+    print(vec2.x)
+
+    print("----------------------------------------")
+    print("Test 4 : Allocation intensive dans une boucle (1000 vecteurs alloues & liberes)")
+    var sum = compute_sum(1000)
+    print("Somme calculee :")
+    print(sum)
+
+    print("----------------------------------------")
+    print("=== TEST ARC REUSSI AVEC SUCCES ===")

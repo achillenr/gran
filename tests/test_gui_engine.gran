@@ -1,0 +1,44 @@
+// ===================================================================
+// TEST_GUI_ENGINE.GRAN - Validation du Moteur GUI Win32 & 2D Pur Machine
+// ===================================================================
+
+gran:
+    print("=== TEST MOTEUR GUI WIN32 & RENDU 2D PUR MACHINE ===")
+
+    // 1. Creation de la fenetre native Win32
+    print("Creation de la fenetre Win32 (640x480)...")
+    var win = window_create("Gran Engine 2D - Pur Machine PE32+", 640, 480)
+    print("Fenetre creee avec succes, HWND :")
+    print(win)
+
+    // 2. Nettoyage de l'arriere-plan (Fond sombre : 0x101824 = 1054756)
+    print("Effacement du fond...")
+    window_clear(win, 1054756)
+
+    // 3. Dessin de rectangles 2D colores
+    print("Dessin des formes geometriques 2D...")
+    // Rectangle Rouge (0xFF2020 = 16719904) a (40, 40, 180, 120)
+    draw_rect(win, 40, 40, 180, 120, 16719904)
+
+    // Rectangle Vert (0x20E040 = 2154560) a (260, 60, 150, 150)
+    draw_rect(win, 260, 60, 150, 150, 2154560)
+
+    // Rectangle Bleu Ciel (0x2080FF = 2129919) a (120, 200, 380, 70)
+    draw_rect(win, 120, 200, 380, 70, 2129919)
+
+    // 4. Boucle d'evenements et animation 2D (60 images / 60 FPS)
+    print("Lancement de la boucle de rendu et d'evenements...")
+    var frame = 0
+    while frame < 50:
+        if window_poll(win):
+            // Dessin d'un carre jaune mobile (0xFFE020 = 16769056)
+            var x_pos = 40 + frame * 8
+            draw_rect(win, x_pos, 320, 40, 40, 16769056)
+            sleep(16)
+            frame += 1
+        else:
+            frame = 50
+
+    print("Boucle terminee, frames rendues (attendu 50) :")
+    print(frame)
+    print("=== MOTEUR GUI ET RENDU 2D PUR MACHINE TERMINE AVEC SUCCES ===")

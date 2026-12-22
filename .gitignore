@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.exe
+*.obj
+*.asm
+_gran_build.c
+tests/_tmp_*
+.venv/
+venv/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

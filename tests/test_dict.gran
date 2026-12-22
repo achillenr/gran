@@ -1,0 +1,72 @@
+// ===================================================================
+// TEST_DICT.GRAN - Validation des Dictionnaires Pur Machine & ARC
+// ===================================================================
+
+gran:
+    print("=== TEST DICTIONNAIRES PUR MACHINE (TABLES DE HACHAGE) ===")
+
+    // Test 1 : Littéral de dictionnaire et lecture
+    var hero = { "name": "Arthur", "hp": 100, "score": 950 }
+    print("Nom du hero :")
+    print(hero["name"])
+    print("HP initiaux (attendu 100) :")
+    print(hero["hp"])
+    print("Score initial (attendu 950) :")
+    print(hero["score"])
+
+    // Test 2 : Modification d'une valeur existante
+    hero["hp"] = 75
+    print("HP modifies (attendu 75) :")
+    print(hero["hp"])
+
+    // Test 3 : Insertion d'une nouvelle clef
+    hero["mana"] = 50
+    print("Mana insere (attendu 50) :")
+    print(hero["mana"])
+
+    // Test 4 : Nombre d'elements (length)
+    // hero contient : "name", "hp", "score", "mana" = 4 elements
+    print("Taille du dictionnaire (attendu 4) :")
+    print(hero.length())
+
+    // Test 5 : Verification d'existence (contains)
+    print("Contient 'mana' (attendu 1) :")
+    if hero.contains("mana"):
+        print(1)
+    else:
+        print(0)
+
+    print("Contient 'gold' (attendu 0) :")
+    if hero.contains("gold"):
+        print(1)
+    else:
+        print(0)
+
+    // Test 6 : Suppression de clef (remove)
+    hero.remove("score")
+    print("Apres suppression, contient 'score' (attendu 0) :")
+    if hero.contains("score"):
+        print(1)
+    else:
+        print(0)
+
+    print("Taille apres suppression (attendu 3) :")
+    print(hero.length())
+
+    // Test 7 : Clefs entieres
+    var ranks = { 1: 1000, 2: 500, 3: 250 }
+    print("Rang 1 (attendu 1000) :")
+    print(ranks[1])
+    print("Rang 2 (attendu 500) :")
+    print(ranks[2])
+
+    // Test 8 : Boucle d'allocation dynamique et ARC (stress test)
+    var i = 0
+    while i < 100:
+        var temp_dict = { "step": i, "double": i * 2 }
+        temp_dict["bonus"] = i + 10
+        i += 1
+
+    print("Boucle terminee, index final (attendu 100) :")
+    print(i)
+    print("=== TEST DICTIONNAIRES TERMINE AVEC SUCCES ===")

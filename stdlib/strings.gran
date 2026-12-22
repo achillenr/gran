@@ -1,0 +1,55 @@
+// ===================================================================
+// STDLIB/STRINGS.GRAN - Fonctions de Manipulation de Chaînes en Gran Pur
+// 100% Gran Pur - ZÉRO C - ZÉRO LIBC
+// ===================================================================
+
+fn str_len(s):
+    return s.length()
+
+fn str_contains(s, sub):
+    var slen = s.length()
+    var sublen = sub.length()
+    if sublen == 0: return true
+    if sublen > slen: return false
+    var i = 0
+    var max_i = slen - sublen
+    while i <= max_i:
+        var match = true
+        var j = 0
+        while j < sublen:
+            if s[i + j] != sub[j]:
+                match = false
+                break
+            j += 1
+        if match:
+            return true
+        i += 1
+    return false
+
+fn str_starts_with(s, prefix):
+    var plen = prefix.length()
+    if plen > s.length(): return false
+    var i = 0
+    while i < plen:
+        if s[i] != prefix[i]: return false
+        i += 1
+    return true
+
+fn str_ends_with(s, suffix):
+    var slen = s.length()
+    var suflen = suffix.length()
+    if suflen > slen: return false
+    var offset = slen - suflen
+    var i = 0
+    while i < suflen:
+        if s[offset + i] != suffix[i]: return false
+        i += 1
+    return true
+
+fn str_repeat(s, count):
+    var res = ""
+    var i = 0
+    while i < count:
+        res += s
+        i += 1
+    return res

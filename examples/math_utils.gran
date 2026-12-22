@@ -1,0 +1,16 @@
+// Module d'utilitaires mathematiques et de combat pour Gran
+
+entity Sort:
+    var nom = "Boule de feu"
+    var mana_cout = 20
+    var puissance = 50
+
+fn division_securisee(a, b):
+    if b == 0:
+        throw "Erreur: Division par zero impossible dans division_securisee"
+    return a / b
+
+fn lancer_sort(sort, mana_dispo):
+    if mana_dispo < sort.mana_cout:
+        throw "Mana insuffisant pour lancer " + sort.nom
+    return sort.puissance

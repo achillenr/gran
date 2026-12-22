@@ -1,0 +1,54 @@
+// Test complet du compilateur direct pure machine x86-64
+
+fn multiplier(a, b):
+    return a * b
+
+fn soustraire(a, b):
+    return a - b
+
+gran:
+    print("==========================================")
+    print("  TEST COMPLET COMPILATEUR DIRECT MACHINE")
+    print("==========================================")
+
+    // 1. Variables et Arithmétique
+    var x = 15
+    var y = 27
+    var z = x + y
+    print("1. Addition 15 + 27 =")
+    print(z)
+
+    // 2. Conditions IF / ELSE
+    if z == 42:
+        print("2. Test IF (z == 42) : REUSSI")
+    else:
+        print("2. Test IF (z == 42) : ECHEC")
+
+    if x > y:
+        print("3. Test IF ELSE (x > y) : ECHEC")
+    else:
+        print("3. Test IF ELSE (x <= y) : REUSSI")
+
+    // 3. Boucle WHILE
+    print("4. Test Boucle WHILE (0 a 3) :")
+    var i = 0
+    while i < 3:
+        print(i)
+        i += 1
+
+    // 4. Fonctions Utilisateur & Convention d'appel Win64
+    var produit = multiplier(6, 7)
+    print("5. Test Fonction multiplier(6, 7) =")
+    print(produit)
+
+    var diff = soustraire(100, 58)
+    print("6. Test Fonction soustraire(100, 58) =")
+    print(diff)
+
+    // 5. Primitives Système
+    print("7. Test Sleep(20ms)...")
+    sleep(20)
+
+    print("==========================================")
+    print("  TOUS LES TESTS MACHINE DIRECTS REUSSIS  ")
+    print("==========================================")

@@ -1,0 +1,43 @@
+// Demonstration de la Phase 2 : Modules multi-fichiers et Gestion des exceptions
+
+import "math_utils.gran"
+
+gran:
+    print("=== TEST DES MODULES ET EXCEPTIONS EN GRAN ===")
+
+    // 1. Utilisation de l'entite importee depuis math_utils.gran
+    var pyro = Sort(nom: "Inferno", mana_cout: 35, puissance: 120)
+    print("Sort importe:", pyro.nom, "| Cout:", pyro.mana_cout, "mana | Puissance:", pyro.puissance)
+
+    // 2. Test du bloc try / catch avec appel reussi
+    try:
+        var res = division_securisee(100, 4)
+        print("Division 100 / 4 =", res)
+    catch err:
+        print("Erreur:", err)
+
+    // 3. Test de capture d'une exception levee par une fonction importee
+    try:
+        print("Tentative de division par 0...")
+        var bad = division_securisee(50, 0)
+        print("Ne s'affiche jamais:", bad)
+    catch err:
+        print("Succes de capture:", err)
+
+    // 4. Test de gestion du mana avec throw et interpolation de chaines
+    var mana_joueur = 25
+    try:
+        print("Tentative de lancement avec", mana_joueur, "mana...")
+        var degats = lancer_sort(pyro, mana_joueur)
+        print("Degats infliges:", degats)
+    catch err:
+        print("Exception attrapée:", err)
+
+    // 5. Syntaxe alternative avec accolades
+    try {
+        throw "Exception levee manuellement avec syntaxe { }"
+    } catch (e) {
+        print("Capture bloc { }:", e)
+    }
+
+    print("=== FIN DU PROGRAMME SANS CRASH ===")

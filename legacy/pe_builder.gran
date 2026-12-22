@@ -1,0 +1,848 @@
+// ===================================================================
+// PE_BUILDER.GRAN - Constructeur d'exécutables Windows PE32+ (x86-64)
+// Écrit entièrement en langage Gran (.gran)
+//
+// Ce module génère directement un fichier binaire .exe Windows 64-bit
+// sans passer par GCC, sans NASM, 100% natif et autonome !
+// ===================================================================
+
+// --- [1] UTILITAIRES D'ÉCRITURE BINAIRE LITTLE-ENDIAN ---
+
+fn write_u8(buf, val):
+    buf.add(val % 256)
+
+fn write_u16(buf, val):
+    buf.add(val % 256)
+    buf.add(floor(val / 256) % 256)
+
+fn write_u32(buf, val):
+    buf.add(val % 256)
+    buf.add(floor(val / 256) % 256)
+    buf.add(floor(val / 65536) % 256)
+    buf.add(floor(val / 16777216) % 256)
+
+fn write_u64(buf, low32, high32):
+    write_u32(buf, low32)
+    write_u32(buf, high32)
+
+fn write_str(buf, s):
+    var i = 0
+    var l = s.length()
+    while i < l:
+        buf.add(ord(s[i]))
+        i += 1
+
+fn write_str_z(buf, s):
+    write_str(buf, s)
+    buf.add(0)
+
+fn pad_to(buf, target_size):
+    while buf.length() < target_size:
+        buf.add(0)
+
+// --- [2] CONSTRUCTEUR DE L'EXÉCUTABLE PE32+ ---
+
+fn build_pe_standalone(output_filename, message_text):
+    var buf = []
+
+    // Constantes d'architecture PE32+
+    var FILE_ALIGNMENT = 512      // 0x200
+    var SECTION_ALIGNMENT = 4096  // 0x1000
+    var IMAGE_BASE_LOW = 4194304  // 0x00400000
+    var IMAGE_BASE_HIGH = 0
+
+    // RVA des sections
+    var TEXT_RVA = 4096           // 0x1000
+    var IDATA_RVA = 8192          // 0x2000
+
+    // RVA des tables d'imports dans .idata
+    var IAT_RVA = IDATA_RVA + 64         // 0x2040
+    var ILT_RVA = IDATA_RVA + 112        // 0x2070
+    var DLL_NAME_RVA = IDATA_RVA + 160   // 0x20A0
+    var HINT_EXIT_RVA = IDATA_RVA + 256  // 0x2100
+    var HINT_STD_RVA = IDATA_RVA + 272   // 0x2110
+    var HINT_WRITE_RVA = IDATA_RVA + 288 // 0x2120
+
+    // IAT entry offsets:
+    // IAT[0] = ExitProcess  (RVA: 0x2040)
+    // IAT[1] = GetStdHandle (RVA: 0x2048)
+    // IAT[2] = WriteFile    (RVA: 0x2050)
+    var IAT_EXIT_RVA = IAT_RVA
+    var IAT_STD_RVA = IAT_RVA + 8
+    var IAT_WRITE_RVA = IAT_RVA + 16
+
+    // ==============================================================
+    // 1. EN-TÊTE DOS (DOS Header - 64 octets)
+    // ==============================================================
+    buf.add(77) // 'M'
+    buf.add(90) // 'Z'
+    write_u16(buf, 144)   // e_cblp
+    write_u16(buf, 3)     // e_cp
+    write_u16(buf, 0)     // e_crlc
+    write_u16(buf, 4)     // e_cparhdr
+    write_u16(buf, 0)     // e_minalloc
+    write_u16(buf, 65535) // e_maxalloc (0xFFFF)
+    write_u16(buf, 0)     // e_ss
+    write_u16(buf, 184)   // e_sp
+    write_u16(buf, 0)     // e_csum
+    write_u16(buf, 0)     // e_ip
+    write_u16(buf, 0)     // e_cs
+    write_u16(buf, 64)    // e_lfarlc
+    write_u16(buf, 0)     // e_ovno
+
+    // e_res[4] (8 octets de zéros)
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+
+    write_u16(buf, 0)     // e_oemid
+    write_u16(buf, 0)     // e_oeminfo
+
+    // e_res2[10] (20 octets de zéros)
+    var r = 0
+    while r < 5:
+        write_u32(buf, 0)
+        r += 1
+
+    // Offset 0x3C: e_lfanew -> pointeur vers PE Header (offset 128 = 0x80)
+    write_u32(buf, 128)
+
+    // ==============================================================
+    // 2. DOS STUB (64 octets, de 0x40 à 0x7F)
+    // ==============================================================
+    var dos_stub = [
+        14, 31, 186, 14, 0, 180, 9, 205, 33, 184, 1, 76, 205, 33, 84, 104,
+        105, 115, 32, 112, 114, 111, 103, 114, 97, 109, 32, 99, 97, 110, 110, 111,
+        116, 32, 98, 101, 32, 114, 117, 110, 32, 105, 110, 32, 68, 79, 83, 32,
+        109, 111, 100, 101, 46, 13, 13, 10, 36, 0, 0, 0, 0, 0, 0, 0
+    ]
+    var s_i = 0
+    while s_i < dos_stub.length():
+        buf.add(dos_stub[s_i])
+        s_i += 1
+
+    // ==============================================================
+    // 3. EN-TÊTE PE & COFF HEADER (Offset 128 = 0x80)
+    // ==============================================================
+    // Signature PE\0\0
+    buf.add(80) // 'P'
+    buf.add(69) // 'E'
+    buf.add(0)
+    buf.add(0)
+
+    // COFF File Header (20 octets)
+    write_u16(buf, 34404) // Machine = 0x8664 (AMD64 / x86-64)
+    write_u16(buf, 2)     // NumberOfSections = 2 (.text, .idata)
+    write_u32(buf, 0)     // TimeDateStamp
+    write_u32(buf, 0)     // PointerToSymbolTable
+    write_u32(buf, 0)     // NumberOfSymbols
+    write_u16(buf, 240)   // SizeOfOptionalHeader = 0xF0 (240 octets)
+    write_u16(buf, 34)    // Characteristics = 0x0022 (EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE)
+
+    // ==============================================================
+    // 4. EN-TÊTE OPTIONNEL PE32+ (64-bit - 240 octets)
+    // ==============================================================
+    // Standard fields (24 octets)
+    write_u16(buf, 523)   // Magic = 0x020B (PE32+)
+    write_u8(buf, 1)      // MajorLinkerVersion
+    write_u8(buf, 0)      // MinorLinkerVersion
+    write_u32(buf, FILE_ALIGNMENT) // SizeOfCode
+    write_u32(buf, FILE_ALIGNMENT) // SizeOfInitializedData
+    write_u32(buf, 0)     // SizeOfUninitializedData
+    write_u32(buf, TEXT_RVA) // AddressOfEntryPoint (0x1000)
+    write_u32(buf, TEXT_RVA) // BaseOfCode (0x1000)
+
+    // Windows NT-specific fields (88 octets)
+    write_u64(buf, IMAGE_BASE_LOW, IMAGE_BASE_HIGH) // ImageBase = 0x00400000
+    write_u32(buf, SECTION_ALIGNMENT) // SectionAlignment = 0x1000
+    write_u32(buf, FILE_ALIGNMENT)    // FileAlignment = 0x200
+    write_u16(buf, 6)     // MajorOperatingSystemVersion
+    write_u16(buf, 0)     // MinorOperatingSystemVersion
+    write_u16(buf, 0)     // MajorImageVersion
+    write_u16(buf, 0)     // MinorImageVersion
+    write_u16(buf, 6)     // MajorSubsystemVersion
+    write_u16(buf, 0)     // MinorSubsystemVersion
+    write_u32(buf, 0)     // Win32VersionValue
+    write_u32(buf, 12288) // SizeOfImage = 0x3000 (3 pages de 4096)
+    write_u32(buf, FILE_ALIGNMENT) // SizeOfHeaders = 0x200 (512)
+    write_u32(buf, 0)     // CheckSum
+    write_u16(buf, 3)     // Subsystem = 3 (IMAGE_SUBSYSTEM_WINDOWS_CUI Console)
+    write_u16(buf, 0)     // DllCharacteristics
+    write_u64(buf, 1048576, 0) // SizeOfStackReserve = 1MB
+    write_u64(buf, 4096, 0)    // SizeOfStackCommit = 4KB
+    write_u64(buf, 1048576, 0) // SizeOfHeapReserve = 1MB
+    write_u64(buf, 4096, 0)    // SizeOfHeapCommit = 4KB
+    write_u32(buf, 0)     // LoaderFlags
+    write_u32(buf, 16)    // NumberOfRvaAndSizes = 16
+
+    // Répertoires de données (Data Directories - 16 entrées de 8 octets = 128 octets)
+    // [0] Export Table
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    // [1] Import Table -> Pointe vers .idata (RVA 0x2000, taille 40 octets)
+    write_u32(buf, IDATA_RVA)
+    write_u32(buf, 40)
+    // [2] Resource Table
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    // [3] Exception Table
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    // [4] Certificate Table
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    // [5] Base Relocation Table
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    // [6] Debug Table
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    // [7] Architecture
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    // [8] Global Ptr
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    // [9] TLS Table
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    // [10] Load Config Table
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    // [11] Bound Import Table
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    // [12] IAT Table -> Pointe vers IAT dans .idata (RVA 0x2040, taille 32 octets)
+    write_u32(buf, IAT_RVA)
+    write_u32(buf, 32)
+    // [13] Delay Import Table
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    // [14] CLR Runtime Header
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    // [15] Reserved
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+
+    // ==============================================================
+    // 5. SECTION HEADERS (2 sections * 40 octets = 80 octets)
+    // ==============================================================
+
+    // Section 1: .text (Code)
+    write_str(buf, ".text")
+    buf.add(0)
+    buf.add(0)
+    buf.add(0)
+    write_u32(buf, FILE_ALIGNMENT) // VirtualSize
+    write_u32(buf, TEXT_RVA)      // VirtualAddress (0x1000)
+    write_u32(buf, FILE_ALIGNMENT) // SizeOfRawData (0x200 = 512)
+    write_u32(buf, FILE_ALIGNMENT) // PointerToRawData (0x200 = 512)
+    write_u32(buf, 0)              // PointerToRelocations
+    write_u32(buf, 0)              // PointerToLinenumbers
+    write_u16(buf, 0)              // NumberOfRelocations
+    write_u16(buf, 0)              // NumberOfLinenumbers
+    write_u32(buf, 1610612768)     // Characteristics = 0x60000020 (Code, Execute, Read)
+
+    // Section 2: .idata (Imports)
+    write_str(buf, ".idata")
+    buf.add(0)
+    buf.add(0)
+    write_u32(buf, FILE_ALIGNMENT)     // VirtualSize
+    write_u32(buf, IDATA_RVA)         // VirtualAddress (0x2000)
+    write_u32(buf, FILE_ALIGNMENT)     // SizeOfRawData (0x200 = 512)
+    write_u32(buf, FILE_ALIGNMENT * 2) // PointerToRawData (0x400 = 1024)
+    write_u32(buf, 0)                  // PointerToRelocations
+    write_u32(buf, 0)                  // PointerToLinenumbers
+    write_u16(buf, 0)                  // NumberOfRelocations
+    write_u16(buf, 0)                  // NumberOfLinenumbers
+    write_u32(buf, 3221225536)         // Characteristics = 0xC0000040 (Initialized Data, Read, Write)
+
+    // Alignement de l'en-tête jusqu'à 512 octets (0x200)
+    pad_to(buf, FILE_ALIGNMENT)
+
+    // ==============================================================
+    // 6. DONNÉES DE LA SECTION .TEXT (Offset fichier 0x200 = 512)
+    // ==============================================================
+    var text_start = buf.length()
+    var msg_len = message_text.length()
+
+    // Construction du code machine x86-64 :
+    // Instructions d'entrée :
+    // sub rsp, 40                  -> 48 83 EC 28
+    buf.add(72)
+    buf.add(131)
+    buf.add(236)
+    buf.add(40)
+
+    // 1. GetStdHandle(STD_OUTPUT_HANDLE = -11 = 0xFFFFFFF5)
+    // mov ecx, -11                 -> B9 F5 FF FF FF
+    buf.add(185)
+    buf.add(245)
+    buf.add(255)
+    buf.add(255)
+    buf.add(255)
+
+    // call [rip + disp_GetStdHandle] -> FF 15 [disp32]
+    // L'instruction fait 6 octets.
+    // Prochaine RIP = TEXT_RVA + (buf.length() - text_start) + 6
+    // Cible = IAT_STD_RVA (0x2048)
+    var cur_rva_1 = TEXT_RVA + (buf.length() - text_start)
+    var disp_std = IAT_STD_RVA - (cur_rva_1 + 6)
+    buf.add(255)
+    buf.add(21)
+    write_u32(buf, disp_std)
+
+    // Sauvegarder le handle stdout (RAX) dans r12 :
+    // mov r12, rax                 -> 49 89 C4
+    buf.add(73)
+    buf.add(137)
+    buf.add(196)
+
+    // 2. WriteFile(hFile, lpBuffer, nNumberOfBytesToWrite, lpNumberOfBytesWritten, lpOverlapped)
+    // mov rcx, r12 (hFile)         -> 4C 89 E1
+    buf.add(76)
+    buf.add(137)
+    buf.add(225)
+
+    // lea rdx, [rip + disp_msg]    -> 48 8D 15 [disp32]
+    // Le message sera placé juste après notre code !
+    // Estimons la position du message :
+    // Reste du code avant le message :
+    //   lea rdx (7 octets)
+    //   mov r8d, len (5 octets)
+    //   lea r9, [rsp+32] (5 octets)
+    //   mov qword [rsp+32], 0 (9 octets)
+    //   call WriteFile (6 octets)
+    //   xor ecx, ecx (2 octets)
+    //   call ExitProcess (6 octets)
+    // Total instructions restantes = 40 octets.
+    var code_before_msg = 40
+    var cur_rva_2 = TEXT_RVA + (buf.length() - text_start)
+    var msg_rva = cur_rva_2 + code_before_msg
+    var disp_msg = msg_rva - (cur_rva_2 + 7)
+
+    buf.add(72)
+    buf.add(141)
+    buf.add(21)
+    write_u32(buf, disp_msg)
+
+    // mov r8d, msg_len             -> 41 B8 [u32]
+    buf.add(65)
+    buf.add(184)
+    write_u32(buf, msg_len)
+
+    // lea r9, [rsp + 32]           -> 4C 8D 4C 24 20
+    buf.add(76)
+    buf.add(141)
+    buf.add(76)
+    buf.add(36)
+    buf.add(32)
+
+    // mov qword [rsp + 32], 0      -> 48 C7 44 24 20 00 00 00 00
+    buf.add(72)
+    buf.add(199)
+    buf.add(68)
+    buf.add(36)
+    buf.add(32)
+    write_u32(buf, 0)
+
+    // call [rip + disp_WriteFile]  -> FF 15 [disp32]
+    var cur_rva_3 = TEXT_RVA + (buf.length() - text_start)
+    var disp_write = IAT_WRITE_RVA - (cur_rva_3 + 6)
+    buf.add(255)
+    buf.add(21)
+    write_u32(buf, disp_write)
+
+    // 3. ExitProcess(0)
+    // xor ecx, ecx                 -> 31 C9
+    buf.add(49)
+    buf.add(201)
+
+    // call [rip + disp_ExitProcess]-> FF 15 [disp32]
+    var cur_rva_4 = TEXT_RVA + (buf.length() - text_start)
+    var disp_exit = IAT_EXIT_RVA - (cur_rva_4 + 6)
+    buf.add(255)
+    buf.add(21)
+    write_u32(buf, disp_exit)
+
+    // Ici se trouve le message textuel ! (à msg_rva)
+    write_str(buf, message_text)
+
+    // Alignement de la section .text à 512 octets (offset fichier 0x400)
+    pad_to(buf, text_start + FILE_ALIGNMENT)
+
+    // ==============================================================
+    // 7. DONNÉES DE LA SECTION .IDATA (Offset fichier 0x400 = 1024)
+    // ==============================================================
+    var idata_start = buf.length()
+
+    // [0x00] Import Directory Table (40 octets)
+    // Descripteur 0: kernel32.dll (20 octets)
+    write_u32(buf, ILT_RVA)       // OriginalFirstThunk (ILT) = 0x2070
+    write_u32(buf, 0)             // TimeDateStamp = 0
+    write_u32(buf, 0)             // ForwarderChain = 0
+    write_u32(buf, DLL_NAME_RVA)  // Name RVA = 0x20A0 ("kernel32.dll")
+    write_u32(buf, IAT_RVA)       // FirstThunk (IAT) = 0x2040
+
+    // Descripteur 1: Null Terminator (20 octets de zéros)
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+
+    // [0x28 à 0x3F]: Remplissage jusqu'à IAT_RVA (offset local 64 = 0x40)
+    pad_to(buf, idata_start + 64)
+
+    // [0x40]: Import Address Table (IAT - 4 entrées de 8 octets = 32 octets)
+    write_u64(buf, HINT_EXIT_RVA, 0)  // IAT[0] -> ExitProcess (0x2100)
+    write_u64(buf, HINT_STD_RVA, 0)   // IAT[1] -> GetStdHandle (0x2110)
+    write_u64(buf, HINT_WRITE_RVA, 0) // IAT[2] -> WriteFile (0x2120)
+    write_u64(buf, 0, 0)              // IAT[3] -> Null
+
+    // [0x60 à 0x6F]: Remplissage jusqu'à ILT_RVA (offset local 112 = 0x70)
+    pad_to(buf, idata_start + 112)
+
+    // [0x70]: Import Lookup Table (ILT - 4 entrées de 8 octets = 32 octets)
+    write_u64(buf, HINT_EXIT_RVA, 0)  // ILT[0] -> ExitProcess (0x2100)
+    write_u64(buf, HINT_STD_RVA, 0)   // ILT[1] -> GetStdHandle (0x2110)
+    write_u64(buf, HINT_WRITE_RVA, 0) // ILT[2] -> WriteFile (0x2120)
+    write_u64(buf, 0, 0)              // ILT[3] -> Null
+
+    // [0x90 à 0x9F]: Remplissage jusqu'à DLL_NAME_RVA (offset local 160 = 0xA0)
+    pad_to(buf, idata_start + 160)
+
+    // [0xA0]: Nom de la DLL ("kernel32.dll\0")
+    write_str_z(buf, "kernel32.dll")
+
+    // [0xB0 à 0xFF]: Remplissage jusqu'à HINT_EXIT_RVA (offset local 256 = 0x100)
+    pad_to(buf, idata_start + 256)
+
+    // [0x100]: Hint/Name ExitProcess (Hint: 0x0000, "ExitProcess\0")
+    write_u16(buf, 0)
+    write_str_z(buf, "ExitProcess")
+
+    // Remplissage jusqu'à HINT_STD_RVA (offset local 272 = 0x110)
+    pad_to(buf, idata_start + 272)
+
+    // [0x110]: Hint/Name GetStdHandle (Hint: 0x0000, "GetStdHandle\0")
+    write_u16(buf, 0)
+    write_str_z(buf, "GetStdHandle")
+
+    // Remplissage jusqu'à HINT_WRITE_RVA (offset local 288 = 0x120)
+    pad_to(buf, idata_start + 288)
+
+    // [0x120]: Hint/Name WriteFile (Hint: 0x0000, "WriteFile\0")
+    write_u16(buf, 0)
+    write_str_z(buf, "WriteFile")
+
+    // Alignement de la section .idata à 512 octets (offset fichier 0x600 = 1536)
+    pad_to(buf, idata_start + FILE_ALIGNMENT)
+
+    // ==============================================================
+    // 8. ÉCRITURE DIRECTE DU FICHIER .EXE SUR LE DISQUE
+    // ==============================================================
+    var success = file_write_bytes(output_filename, buf)
+    return success
+
+// --- [2.1] CONSTRUCTEUR MULTI-DLL (kernel32.dll + user32.dll) ---
+
+fn build_pe_multidll(output_filename, message_text, msgbox_text):
+    var buf = []
+
+    var FILE_ALIGNMENT = 512
+    var SECTION_ALIGNMENT = 4096
+    var IMAGE_BASE_LOW = 4194304
+    var IMAGE_BASE_HIGH = 0
+
+    var TEXT_RVA = 4096
+    var IDATA_RVA = 8192
+
+    var ILT_K32_RVA = IDATA_RVA + 80
+    var IAT_K32_RVA = IDATA_RVA + 120
+    var ILT_U32_RVA = IDATA_RVA + 160
+    var IAT_U32_RVA = IDATA_RVA + 184
+    var DLL_K32_RVA = IDATA_RVA + 224
+    var DLL_U32_RVA = IDATA_RVA + 240
+
+    var HINT_EXIT_RVA = IDATA_RVA + 256
+    var HINT_STD_RVA = IDATA_RVA + 272
+    var HINT_WRITE_RVA = IDATA_RVA + 288
+    var HINT_SLEEP_RVA = IDATA_RVA + 304
+    var HINT_MSGBOX_RVA = IDATA_RVA + 320
+    var HINT_ASYNCKEY_RVA = IDATA_RVA + 336
+
+    var IAT_EXIT_RVA = IAT_K32_RVA
+    var IAT_STD_RVA = IAT_K32_RVA + 8
+    var IAT_WRITE_RVA = IAT_K32_RVA + 16
+    var IAT_SLEEP_RVA = IAT_K32_RVA + 24
+    var IAT_MSGBOX_RVA = IAT_U32_RVA
+    var IAT_ASYNCKEY_RVA = IAT_U32_RVA + 8
+
+    // 1. DOS Header (64 octets)
+    buf.add(77)
+    buf.add(90)
+    write_u16(buf, 144)
+    write_u16(buf, 3)
+    write_u16(buf, 0)
+    write_u16(buf, 4)
+    write_u16(buf, 0)
+    write_u16(buf, 65535)
+    write_u16(buf, 0)
+    write_u16(buf, 184)
+    write_u16(buf, 0)
+    write_u16(buf, 0)
+    write_u16(buf, 0)
+    write_u16(buf, 64)
+    write_u16(buf, 0)
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    write_u16(buf, 0)
+    write_u16(buf, 0)
+    var r = 0
+    while r < 5:
+        write_u32(buf, 0)
+        r += 1
+    write_u32(buf, 128)
+
+    // 2. DOS Stub (64 octets)
+    var stub = [
+        14, 31, 186, 14, 0, 180, 9, 205, 33, 184, 1, 76, 205, 33, 84, 104,
+        105, 115, 32, 112, 114, 111, 103, 114, 97, 109, 32, 99, 97, 110, 110, 111,
+        116, 32, 98, 101, 32, 114, 117, 110, 32, 105, 110, 32, 68, 79, 83, 32,
+        109, 111, 100, 101, 46, 13, 13, 10, 36, 0, 0, 0, 0, 0, 0, 0
+    ]
+    var si = 0
+    while si < stub.length():
+        buf.add(stub[si])
+        si += 1
+
+    // 3. PE Header (24 octets)
+    buf.add(80)
+    buf.add(69)
+    buf.add(0)
+    buf.add(0)
+    write_u16(buf, 34404)
+    write_u16(buf, 2)
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    write_u16(buf, 240)
+    write_u16(buf, 34)
+
+    // 4. Optional Header PE32+ (240 octets)
+    write_u16(buf, 523)
+    write_u8(buf, 1)
+    write_u8(buf, 0)
+    write_u32(buf, FILE_ALIGNMENT)
+    write_u32(buf, FILE_ALIGNMENT)
+    write_u32(buf, 0)
+    write_u32(buf, TEXT_RVA)
+    write_u32(buf, TEXT_RVA)
+    write_u64(buf, IMAGE_BASE_LOW, IMAGE_BASE_HIGH)
+    write_u32(buf, SECTION_ALIGNMENT)
+    write_u32(buf, FILE_ALIGNMENT)
+    write_u16(buf, 6)
+    write_u16(buf, 0)
+    write_u16(buf, 0)
+    write_u16(buf, 0)
+    write_u16(buf, 6)
+    write_u16(buf, 0)
+    write_u32(buf, 0)
+    write_u32(buf, 12288)
+    write_u32(buf, FILE_ALIGNMENT)
+    write_u32(buf, 0)
+    write_u16(buf, 3)
+    write_u16(buf, 0)
+    write_u64(buf, 1048576, 0)
+    write_u64(buf, 4096, 0)
+    write_u64(buf, 1048576, 0)
+    write_u64(buf, 4096, 0)
+    write_u32(buf, 0)
+    write_u32(buf, 16)
+
+    // Data Directories
+    var d = 0
+    while d < 16:
+        if d == 1:
+            write_u32(buf, IDATA_RVA)
+            write_u32(buf, 60)
+        elif d == 12:
+            write_u32(buf, IAT_K32_RVA)
+            write_u32(buf, 64)
+        else:
+            write_u32(buf, 0)
+            write_u32(buf, 0)
+        d += 1
+
+    // 5. Section Headers
+    // .text
+    write_str(buf, ".text")
+    buf.add(0)
+    buf.add(0)
+    buf.add(0)
+    write_u32(buf, FILE_ALIGNMENT)
+    write_u32(buf, TEXT_RVA)
+    write_u32(buf, FILE_ALIGNMENT)
+    write_u32(buf, FILE_ALIGNMENT)
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    write_u16(buf, 0)
+    write_u16(buf, 0)
+    write_u32(buf, 1610612768)
+
+    // .idata
+    write_str(buf, ".idata")
+    buf.add(0)
+    buf.add(0)
+    write_u32(buf, FILE_ALIGNMENT)
+    write_u32(buf, IDATA_RVA)
+    write_u32(buf, FILE_ALIGNMENT)
+    write_u32(buf, FILE_ALIGNMENT * 2)
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    write_u16(buf, 0)
+    write_u16(buf, 0)
+    write_u32(buf, 3221225536)
+
+    pad_to(buf, FILE_ALIGNMENT)
+
+    // 6. Section .text code
+    var text_start = buf.length()
+
+    // sub rsp, 40
+    buf.add(72)
+    buf.add(131)
+    buf.add(236)
+    buf.add(40)
+
+    // 1) GetStdHandle(-11)
+    buf.add(185)
+    buf.add(245)
+    buf.add(255)
+    buf.add(255)
+    buf.add(255)
+
+    var cur_rva_1 = TEXT_RVA + (buf.length() - text_start)
+    var disp_std = IAT_STD_RVA - (cur_rva_1 + 6)
+    buf.add(255)
+    buf.add(21)
+    write_u32(buf, disp_std)
+
+    // mov r12, rax
+    buf.add(73)
+    buf.add(137)
+    buf.add(196)
+
+    // 2) WriteFile
+    buf.add(76)
+    buf.add(137)
+    buf.add(225)
+
+    var lea_pos_msg = buf.length()
+    buf.add(72)
+    buf.add(141)
+    buf.add(21)
+    write_u32(buf, 0)
+
+    buf.add(65)
+    buf.add(184)
+    write_u32(buf, message_text.length())
+
+    buf.add(76)
+    buf.add(141)
+    buf.add(76)
+    buf.add(36)
+    buf.add(32)
+
+    buf.add(72)
+    buf.add(199)
+    buf.add(68)
+    buf.add(36)
+    buf.add(32)
+    write_u32(buf, 0)
+
+    var cur_rva_3 = TEXT_RVA + (buf.length() - text_start)
+    var disp_write = IAT_WRITE_RVA - (cur_rva_3 + 6)
+    buf.add(255)
+    buf.add(21)
+    write_u32(buf, disp_write)
+
+    // 3) MessageBoxA(NULL, msgbox_text, title, MB_OK)
+    buf.add(49)
+    buf.add(201) // xor ecx, ecx
+
+    var lea_pos_box = buf.length()
+    buf.add(72)
+    buf.add(141)
+    buf.add(21)
+    write_u32(buf, 0) // lea rdx, [box_msg]
+
+    var lea_pos_title = buf.length()
+    buf.add(76)
+    buf.add(141)
+    buf.add(5)
+    write_u32(buf, 0) // lea r8, [title]
+
+    buf.add(69)
+    buf.add(49)
+    buf.add(201) // xor r9d, r9d
+
+    var cur_rva_mb = TEXT_RVA + (buf.length() - text_start)
+    var disp_mb = IAT_MSGBOX_RVA - (cur_rva_mb + 6)
+    buf.add(255)
+    buf.add(21)
+    write_u32(buf, disp_mb)
+
+    // 4) ExitProcess(0)
+    buf.add(49)
+    buf.add(201)
+
+    var cur_rva_exit = TEXT_RVA + (buf.length() - text_start)
+    var disp_exit = IAT_EXIT_RVA - (cur_rva_exit + 6)
+    buf.add(255)
+    buf.add(21)
+    write_u32(buf, disp_exit)
+
+    // Chaînes littérales
+    var title_str = "Gran Pure Machine x86-64"
+
+    var msg_rva = TEXT_RVA + (buf.length() - text_start)
+    write_str(buf, message_text)
+
+    var box_rva = TEXT_RVA + (buf.length() - text_start)
+    write_str_z(buf, msgbox_text)
+
+    var title_rva = TEXT_RVA + (buf.length() - text_start)
+    write_str_z(buf, title_str)
+
+    // Patcher les lea
+    var disp_m = msg_rva - (TEXT_RVA + lea_pos_msg - text_start + 7)
+    buf[lea_pos_msg + 3] = disp_m % 256
+    buf[lea_pos_msg + 4] = floor(disp_m / 256) % 256
+    buf[lea_pos_msg + 5] = floor(disp_m / 65536) % 256
+    buf[lea_pos_msg + 6] = floor(disp_m / 16777216) % 256
+
+    var disp_b = box_rva - (TEXT_RVA + lea_pos_box - text_start + 7)
+    buf[lea_pos_box + 3] = disp_b % 256
+    buf[lea_pos_box + 4] = floor(disp_b / 256) % 256
+    buf[lea_pos_box + 5] = floor(disp_b / 65536) % 256
+    buf[lea_pos_box + 6] = floor(disp_b / 16777216) % 256
+
+    var disp_t = title_rva - (TEXT_RVA + lea_pos_title - text_start + 7)
+    buf[lea_pos_title + 3] = disp_t % 256
+    buf[lea_pos_title + 4] = floor(disp_t / 256) % 256
+    buf[lea_pos_title + 5] = floor(disp_t / 65536) % 256
+    buf[lea_pos_title + 6] = floor(disp_t / 16777216) % 256
+
+    pad_to(buf, text_start + FILE_ALIGNMENT)
+
+    // 7. Section .idata multi-DLL
+    var idata_start = buf.length()
+
+    // Import Directory Table (3 descripteurs de 20 octets)
+    write_u32(buf, ILT_K32_RVA)
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    write_u32(buf, DLL_K32_RVA)
+    write_u32(buf, IAT_K32_RVA)
+
+    write_u32(buf, ILT_U32_RVA)
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    write_u32(buf, DLL_U32_RVA)
+    write_u32(buf, IAT_U32_RVA)
+
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+
+    pad_to(buf, idata_start + 80)
+
+    // ILT_K32
+    write_u64(buf, HINT_EXIT_RVA, 0)
+    write_u64(buf, HINT_STD_RVA, 0)
+    write_u64(buf, HINT_WRITE_RVA, 0)
+    write_u64(buf, HINT_SLEEP_RVA, 0)
+    write_u64(buf, 0, 0)
+
+    pad_to(buf, idata_start + 120)
+
+    // IAT_K32
+    write_u64(buf, HINT_EXIT_RVA, 0)
+    write_u64(buf, HINT_STD_RVA, 0)
+    write_u64(buf, HINT_WRITE_RVA, 0)
+    write_u64(buf, HINT_SLEEP_RVA, 0)
+    write_u64(buf, 0, 0)
+
+    pad_to(buf, idata_start + 160)
+
+    // ILT_U32
+    write_u64(buf, HINT_MSGBOX_RVA, 0)
+    write_u64(buf, HINT_ASYNCKEY_RVA, 0)
+    write_u64(buf, 0, 0)
+
+    pad_to(buf, idata_start + 184)
+
+    // IAT_U32
+    write_u64(buf, HINT_MSGBOX_RVA, 0)
+    write_u64(buf, HINT_ASYNCKEY_RVA, 0)
+    write_u64(buf, 0, 0)
+
+    pad_to(buf, idata_start + 224)
+    write_str_z(buf, "kernel32.dll")
+
+    pad_to(buf, idata_start + 240)
+    write_str_z(buf, "user32.dll")
+
+    pad_to(buf, idata_start + 256)
+    write_u16(buf, 0)
+    write_str_z(buf, "ExitProcess")
+
+    pad_to(buf, idata_start + 272)
+    write_u16(buf, 0)
+    write_str_z(buf, "GetStdHandle")
+
+    pad_to(buf, idata_start + 288)
+    write_u16(buf, 0)
+    write_str_z(buf, "WriteFile")
+
+    pad_to(buf, idata_start + 304)
+    write_u16(buf, 0)
+    write_str_z(buf, "Sleep")
+
+    pad_to(buf, idata_start + 320)
+    write_u16(buf, 0)
+    write_str_z(buf, "MessageBoxA")
+
+    pad_to(buf, idata_start + 336)
+    write_u16(buf, 0)
+    write_str_z(buf, "GetAsyncKeyState")
+
+    pad_to(buf, idata_start + FILE_ALIGNMENT)
+
+    return file_write_bytes(output_filename, buf)
+
+
+// --- [3] POINT D'ENTRÉE DU GÉNÉRATEUR PE ---
+
+gran:
+    print("╔════════════════════════════════════════════════════════╗")
+    print("║     Constructeur PE Windows Direct (x86-64 Natif)      ║")
+    print("║          100% Gran Pur - Zéro GCC - Zéro NASM          ║")
+    print("╚════════════════════════════════════════════════════════╝")
+
+    var target_exe = "minimal_pure_gran.exe"
+    var msg = "========================================\r\n  SALUT DEPUIS UN EXE PUR CODE EN GRAN !\r\n  Zero GCC, Zero NASM, Pure Machine PE32+\r\n========================================\r\n"
+
+    print("[1/2] Generation des octets machine x86-64 et de la structure PE...")
+    var ok = build_pe_standalone(target_exe, msg)
+
+    if ok:
+        print("[2/2] Fichier executable ecrit avec succes :", target_exe)
+        print("\nPour tester l'executable genere directement par Gran :")
+        print("  .\\" + target_exe)
+    else:
+        print("\n[ERREUR] Impossible d'ecrire le fichier binaire :", target_exe)

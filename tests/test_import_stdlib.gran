@@ -1,0 +1,16 @@
+// ===================================================================
+// TEST_IMPORT_STDLIB.GRAN - Validation de l'import depuis stdlib/
+// ===================================================================
+
+import "stdlib/stream.gran"
+
+gran:
+    print("=== TEST IMPORT STDLIB PUR MACHINE ===")
+    var list = [10, 20, 30, 40]
+    print("Taille de list (attendu 4) :")
+    print(list.length())
+    print("Premier element :")
+    print(list.first())
+    print("Dernier element :")
+    print(list.last())
+    print("=== TEST STDLIB REUSSI ===")

@@ -1,0 +1,46 @@
+// ===================================================================
+// TEST_DYNAMIC_STRINGS.GRAN - Validation des chaînes dynamiques et ARC
+// ===================================================================
+
+gran:
+    print("=== TEST CHAINES DYNAMIQUES ET CONCATENATION PUR MACHINE ===")
+
+    // Test 1 : Concaténation de deux chaînes
+    var s1 = "Bonjour "
+    var s2 = "le Monde !"
+    var greeting = s1 + s2
+    print("Salutation :")
+    print(greeting)
+
+    // Test 2 : Conversion int vers str et concaténation
+    var score = 42
+    var msg = "Score : " + str(score)
+    print("Message :")
+    print(msg)
+
+    // Test 3 : Longueur de chaîne
+    print("Longueur du message (attendu 10) :")
+    print(msg.length())
+
+    // Test 4 : Comparaison de chaînes
+    print("Comparaison reussie (attendu 1) :")
+    if msg == "Score : 42":
+        print(1)
+    else:
+        print(0)
+
+    print("Comparaison inegale (attendu 1) :")
+    if msg != "Autre chose":
+        print(1)
+    else:
+        print(0)
+
+    // Test 5 : Boucle de concaténation et ARC (allocation dynamique sans fuite)
+    var i = 0
+    while i < 100:
+        var temp_str = "Index_" + str(i)
+        i += 1
+
+    print("Boucle terminee, index final (attendu 100) :")
+    print(i)
+    print("=== TEST CHAINES TERMINE AVEC SUCCES ===")

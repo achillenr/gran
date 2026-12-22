@@ -1,0 +1,49 @@
+
+entity Rafael:
+    var nom
+    var age
+    var poids
+    var taille
+
+gran:
+    var joueur1 = Rafael("Rafael", 30, 80, 1.80)
+    print(joueur1)
+
+    // Test d'accès aux listes conforme à la demande de l'utilisateur
+    var nom[] = [1, 2, 3, "test", true]
+    print("nom[0] =", nom[0])
+    nom[1] = "ok"
+    print("nom[1] =", nom[1])
+    print("Liste entiere :", nom)
+
+    // Méthodes de listes
+    nom.add("bonus")
+    print("First :", nom.first())
+    print("Last :", nom.last())
+    print("Length :", nom.length())
+
+    // Insertion avec décalage vers la droite
+    nom.insert(1, "insere_ici")
+    print("Apres insert(1, 'insere_ici') :", nom)
+
+    // Suppression avec décalage vers la gauche
+    nom.remove(0)
+    print("Apres remove(0) :", nom)
+
+    // Arguments nommés
+    var joueur2 = Rafael(nom: "Rafael Pro", age: 31, poids: 82, taille: 1.80)
+    print("Constructeur nommé :", joueur2)
+
+    // Phase 1 : Interpolation de chaîne
+    print("Interpolation : {joueur2.nom} a {joueur2.age} ans et pese {joueur2.poids} kg")
+
+    // Phase 1 : Tranches (Slicing)
+    var sous_liste = nom[1:3]
+    print("Tranche nom[1:3] :", sous_liste)
+
+    // Phase 1 : Dictionnaire (Map) & Opérateurs Composés
+    var inventaire = {"potions": 3, "or": 150}
+    inventaire["or"] += 50
+    inventaire["potions"]++
+    print("Inventaire :", inventaire)
+    print("Or actuel :", inventaire["or"], "Potions :", inventaire["potions"])

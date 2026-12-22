@@ -1,0 +1,1192 @@
+// ===================================================================
+// GRAN COMPILER (Self-Hosted) - Version 1.0
+// Entièrement écrit en langage Gran (.gran)
+//
+// Ce programme est un compilateur complet capable de lire un fichier
+// source Gran (.gran), de le tokeniser, d'analyser sa syntaxe (AST),
+// et de générer un exécutable Windows natif autonome (.exe).
+// ===================================================================
+
+// --- [1] UTILITAIRES DU LEXER ---
+
+fn is_digit(c):
+    return c >= "0" and c <= "9"
+
+fn is_alpha(c):
+    return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or c == "_"
+
+fn is_alnum(c):
+    return is_alpha(c) or is_digit(c)
+
+fn is_keyword(w):
+    var kw = [
+        "var", "const", "fn", "entity", "if", "elif", "else", "while",
+        "for", "in", "return", "break", "continue", "print",
+        "true", "false", "null", "and", "or", "not"
+    ]
+    var i = 0
+    while i < kw.length():
+        if kw[i] == w:
+            return true
+        i += 1
+    return false
+
+// --- [2] TOKENISATION (LEXER) ---
+
+fn tokenize(source):
+    var tokens = []
+    var len = source.length()
+    var pos = 0
+    var line = 1
+    var paren_depth = 0
+
+    var indent_stack = [0]
+
+    while pos < len:
+        var c = source[pos]
+
+        // Gestion des sauts de ligne et de l'indentation
+        if c == "\n":
+            line += 1
+            pos += 1
+
+            if paren_depth == 0:
+                // Compter les espaces d'indentation de la nouvelle ligne
+                var spaces = 0
+                while pos < len and (source[pos] == " " or source[pos] == "\t"):
+                    if source[pos] == "\t":
+                        spaces += 4
+                    else:
+                        spaces += 1
+                    pos += 1
+
+                // Ignorer les lignes vides ou de commentaires
+                if pos < len and source[pos] != "\n" and source[pos] != "\r":
+                    if pos + 1 < len and source[pos] == "/" and source[pos + 1] == "/":
+                        // Ligne de commentaire, ne pas émettre d'indent
+                        var dummy = 0
+                    else:
+                        var current_indent = indent_stack.last()
+                        if spaces > current_indent:
+                            indent_stack.add(spaces)
+                            tokens.add({ "type": "INDENT", "val": str(spaces), "line": line })
+                        else:
+                            while spaces < indent_stack.last():
+                                indent_stack.remove(indent_stack.length() - 1)
+                                tokens.add({ "type": "DEDENT", "val": "", "line": line })
+
+                tokens.add({ "type": "NEWLINE", "val": "\n", "line": line })
+
+        elif c == " " or c == "\t" or c == "\r":
+            pos += 1
+
+        // Commentaires // ...
+        elif c == "/" and pos + 1 < len and source[pos + 1] == "/":
+            while pos < len and source[pos] != "\n":
+                pos += 1
+
+        // Identifiants et mots-clés
+        elif is_alpha(c):
+            var start = pos
+            while pos < len and is_alnum(source[pos]):
+                pos += 1
+            var word = source[start:pos]
+
+            // Cas spécial "gran:"
+            if word == "gran" and pos < len and source[pos] == ":":
+                pos += 1
+                tokens.add({ "type": "GRAN_MAIN", "val": "gran:", "line": line })
+            elif is_keyword(word):
+                tokens.add({ "type": word.to_upper(), "val": word, "line": line })
+            else:
+                tokens.add({ "type": "IDENT", "val": word, "line": line })
+
+        // Nombres
+        elif is_digit(c):
+            var start = pos
+            while pos < len and is_digit(source[pos]):
+                pos += 1
+            if pos < len and source[pos] == "." and pos + 1 < len and is_digit(source[pos + 1]):
+                pos += 1
+                while pos < len and is_digit(source[pos]):
+                    pos += 1
+            var num_str = source[start:pos]
+            tokens.add({ "type": "NUMBER", "val": num_str, "line": line })
+
+        // Chaînes de caractères "..."
+        elif c == "\"":
+            pos += 1
+            var start = pos
+            var str_val = ""
+            while pos < len and source[pos] != "\"":
+                if source[pos] == "\\" and pos + 1 < len:
+                    var next_c = source[pos + 1]
+                    if next_c == "n":
+                        str_val += "\n"
+                        pos += 2
+                    elif next_c == "t":
+                        str_val += "\t"
+                        pos += 2
+                    elif next_c == "r":
+                        str_val += "\r"
+                        pos += 2
+                    elif next_c == "\"":
+                        str_val += "\""
+                        pos += 2
+                    elif next_c == "\\":
+                        str_val += "\\"
+                        pos += 2
+                    else:
+                        str_val += "\\" + next_c
+                        pos += 2
+                else:
+                    str_val += source[pos]
+                    pos += 1
+            if pos < len and source[pos] == "\"":
+                pos += 1
+            tokens.add({ "type": "STRING", "val": str_val, "line": line })
+
+        // Opérateurs composés et symboles
+        elif c == "=" and pos + 1 < len and source[pos + 1] == "=":
+            tokens.add({ "type": "EQ", "val": "==", "line": line })
+            pos += 2
+        elif c == "!" and pos + 1 < len and source[pos + 1] == "=":
+            tokens.add({ "type": "NEQ", "val": "!=", "line": line })
+            pos += 2
+        elif c == "<" and pos + 1 < len and source[pos + 1] == "=":
+            tokens.add({ "type": "LTE", "val": "<=", "line": line })
+            pos += 2
+        elif c == ">" and pos + 1 < len and source[pos + 1] == "=":
+            tokens.add({ "type": "GTE", "val": ">=", "line": line })
+            pos += 2
+        elif c == "+" and pos + 1 < len and source[pos + 1] == "=":
+            tokens.add({ "type": "PLUS_EQ", "val": "+=", "line": line })
+            pos += 2
+        elif c == "-" and pos + 1 < len and source[pos + 1] == "=":
+            tokens.add({ "type": "MINUS_EQ", "val": "-=", "line": line })
+            pos += 2
+        elif c == "*" and pos + 1 < len and source[pos + 1] == "=":
+            tokens.add({ "type": "STAR_EQ", "val": "*=", "line": line })
+            pos += 2
+        elif c == "/" and pos + 1 < len and source[pos + 1] == "=":
+            tokens.add({ "type": "SLASH_EQ", "val": "/=", "line": line })
+            pos += 2
+        elif c == "+" and pos + 1 < len and source[pos + 1] == "+":
+            tokens.add({ "type": "PLUS_PLUS", "val": "++", "line": line })
+            pos += 2
+        elif c == "-" and pos + 1 < len and source[pos + 1] == "-":
+            tokens.add({ "type": "MINUS_MINUS", "val": "--", "line": line })
+            pos += 2
+        elif c == "=" and pos + 1 < len and source[pos + 1] == ">":
+            tokens.add({ "type": "ARROW", "val": "=>", "line": line })
+            pos += 2
+
+        // Symboles simples
+        elif c == "+":
+            tokens.add({ "type": "PLUS", "val": "+", "line": line })
+            pos += 1
+        elif c == "-":
+            tokens.add({ "type": "MINUS", "val": "-", "line": line })
+            pos += 1
+        elif c == "*":
+            tokens.add({ "type": "STAR", "val": "*", "line": line })
+            pos += 1
+        elif c == "/":
+            tokens.add({ "type": "SLASH", "val": "/", "line": line })
+            pos += 1
+        elif c == "%":
+            tokens.add({ "type": "PERCENT", "val": "%", "line": line })
+            pos += 1
+        elif c == "=":
+            tokens.add({ "type": "ASSIGN", "val": "=", "line": line })
+            pos += 1
+        elif c == "<":
+            tokens.add({ "type": "LT", "val": "<", "line": line })
+            pos += 1
+        elif c == ">":
+            tokens.add({ "type": "GT", "val": ">", "line": line })
+            pos += 1
+        elif c == "(":
+            paren_depth += 1
+            tokens.add({ "type": "LPAREN", "val": "(", "line": line })
+            pos += 1
+        elif c == ")":
+            if paren_depth > 0: paren_depth -= 1
+            tokens.add({ "type": "RPAREN", "val": ")", "line": line })
+            pos += 1
+        elif c == "[":
+            paren_depth += 1
+            tokens.add({ "type": "LBRACKET", "val": "[", "line": line })
+            pos += 1
+        elif c == "]":
+            if paren_depth > 0: paren_depth -= 1
+            tokens.add({ "type": "RBRACKET", "val": "]", "line": line })
+            pos += 1
+        elif c == "{":
+            paren_depth += 1
+            tokens.add({ "type": "LBRACE", "val": "{", "line": line })
+            pos += 1
+        elif c == "}":
+            if paren_depth > 0: paren_depth -= 1
+            tokens.add({ "type": "RBRACE", "val": "}", "line": line })
+            pos += 1
+        elif c == ":":
+            tokens.add({ "type": "COLON", "val": ":", "line": line })
+            pos += 1
+        elif c == ",":
+            tokens.add({ "type": "COMMA", "val": ",", "line": line })
+            pos += 1
+        elif c == ".":
+            tokens.add({ "type": "DOT", "val": ".", "line": line })
+            pos += 1
+        else:
+            pos += 1
+
+    // Dépiler les indentations restantes
+    while indent_stack.length() > 1:
+        indent_stack.remove(indent_stack.length() - 1)
+        tokens.add({ "type": "DEDENT", "val": "", "line": line })
+
+    tokens.add({ "type": "EOF", "val": "", "line": line })
+    return tokens
+
+// --- [3] ANALYSEUR SYNTAXIQUE (PARSER) ---
+
+// Le parser utilise un état global encapsulé dans un dictionnaire
+fn make_parser(tokens):
+    return {
+        "tokens": tokens,
+        "pos": 0,
+        "len": tokens.length()
+    }
+
+fn p_current(p):
+    if p["pos"] >= p["len"]:
+        return { "type": "EOF", "val": "", "line": 0 }
+    return p["tokens"][p["pos"]]
+
+fn p_advance(p):
+    var t = p_current(p)
+    p["pos"] = p["pos"] + 1
+    return t
+
+fn p_check(p, type_name):
+    return p_current(p)["type"] == type_name
+
+fn p_match(p, type_name):
+    if p_check(p, type_name):
+        p_advance(p)
+        return true
+    return false
+
+fn p_skip_newlines(p):
+    while p_check(p, "NEWLINE"):
+        p_advance(p)
+
+// Expressions
+fn parse_primary(p):
+    p_skip_newlines(p)
+    var t = p_current(p)
+
+    if t["type"] == "NUMBER":
+        p_advance(p)
+        return { "kind": "LiteralNumber", "val": t["val"] }
+
+    if t["type"] == "STRING":
+        p_advance(p)
+        return { "kind": "LiteralString", "val": t["val"] }
+
+    if t["type"] == "TRUE":
+        p_advance(p)
+        return { "kind": "LiteralBool", "val": true }
+
+    if t["type"] == "FALSE":
+        p_advance(p)
+        return { "kind": "LiteralBool", "val": false }
+
+    if t["type"] == "NULL":
+        p_advance(p)
+        return { "kind": "LiteralNull" }
+
+    if t["type"] == "IDENT":
+        p_advance(p)
+        return { "kind": "Identifier", "name": t["val"] }
+
+    if t["type"] == "LPAREN":
+        p_advance(p)
+        var expr = parse_expression(p)
+        p_match(p, "RPAREN")
+        return expr
+
+    // Listes littérales [a, b, c]
+    if t["type"] == "LBRACKET":
+        p_advance(p)
+        var items = []
+        p_skip_newlines(p)
+        if not p_check(p, "RBRACKET"):
+            items.add(parse_expression(p))
+            while p_match(p, "COMMA"):
+                p_skip_newlines(p)
+                if p_check(p, "RBRACKET"):
+                    break
+                items.add(parse_expression(p))
+        p_skip_newlines(p)
+        p_match(p, "RBRACKET")
+        return { "kind": "ListLiteral", "items": items }
+
+    // Dictionnaires littéraux { "k": v, ... }
+    if t["type"] == "LBRACE":
+        p_advance(p)
+        var keys = []
+        var vals = []
+        p_skip_newlines(p)
+        if not p_check(p, "RBRACE"):
+            var k = parse_expression(p)
+            p_match(p, "COLON")
+            var v = parse_expression(p)
+            keys.add(k)
+            vals.add(v)
+            while p_match(p, "COMMA"):
+                p_skip_newlines(p)
+                if p_check(p, "RBRACE"):
+                    break
+                var nk = parse_expression(p)
+                p_match(p, "COLON")
+                var nv = parse_expression(p)
+                keys.add(nk)
+                vals.add(nv)
+        p_skip_newlines(p)
+        p_match(p, "RBRACE")
+        return { "kind": "MapLiteral", "keys": keys, "vals": vals }
+
+    p_advance(p)
+    return { "kind": "LiteralNull" }
+
+fn parse_call_and_access(p):
+    var expr = parse_primary(p)
+
+    while true:
+        if p_match(p, "LPAREN"):
+            var call_args = []
+            if not p_check(p, "RPAREN"):
+                call_args.add(parse_expression(p))
+                while p_match(p, "COMMA"):
+                    call_args.add(parse_expression(p))
+            p_match(p, "RPAREN")
+            expr = { "kind": "CallExpr", "callee": expr, "args": call_args }
+
+        elif p_match(p, "DOT"):
+            var member = p_advance(p)["val"]
+            expr = { "kind": "MemberAccess", "object": expr, "member": member }
+
+        elif p_match(p, "LBRACKET"):
+            // Peut être indexation [idx] ou tranche [start:end]
+            if p_match(p, "COLON"):
+                var end_expr = parse_expression(p)
+                p_match(p, "RBRACKET")
+                expr = { "kind": "SliceExpr", "object": expr, "start": null, "end": end_expr }
+            else:
+                var idx = parse_expression(p)
+                if p_match(p, "COLON"):
+                    var end_expr = null
+                    if not p_check(p, "RBRACKET"):
+                        end_expr = parse_expression(p)
+                    p_match(p, "RBRACKET")
+                    expr = { "kind": "SliceExpr", "object": expr, "start": idx, "end": end_expr }
+                else:
+                    p_match(p, "RBRACKET")
+                    expr = { "kind": "IndexAccess", "object": expr, "index": idx }
+        else:
+            break
+
+    return expr
+
+fn parse_unary(p):
+    if p_match(p, "MINUS"):
+        return { "kind": "UnaryOp", "op": "-", "operand": parse_unary(p) }
+    if p_match(p, "NOT"):
+        return { "kind": "UnaryOp", "op": "not", "operand": parse_unary(p) }
+    return parse_call_and_access(p)
+
+fn parse_factor(p):
+    var left = parse_unary(p)
+    while p_check(p, "STAR") or p_check(p, "SLASH") or p_check(p, "PERCENT"):
+        var op = p_advance(p)["val"]
+        var right = parse_unary(p)
+        left = { "kind": "BinaryOp", "op": op, "left": left, "right": right }
+    return left
+
+fn parse_term(p):
+    var left = parse_factor(p)
+    while p_check(p, "PLUS") or p_check(p, "MINUS"):
+        var op = p_advance(p)["val"]
+        var right = parse_factor(p)
+        left = { "kind": "BinaryOp", "op": op, "left": left, "right": right }
+    return left
+
+fn parse_comparison(p):
+    var left = parse_term(p)
+    while p_check(p, "LT") or p_check(p, "LTE") or p_check(p, "GT") or p_check(p, "GTE"):
+        var op = p_advance(p)["val"]
+        var right = parse_term(p)
+        left = { "kind": "BinaryOp", "op": op, "left": left, "right": right }
+    return left
+
+fn parse_equality(p):
+    var left = parse_comparison(p)
+    while p_check(p, "EQ") or p_check(p, "NEQ"):
+        var op = p_advance(p)["val"]
+        var right = parse_comparison(p)
+        left = { "kind": "BinaryOp", "op": op, "left": left, "right": right }
+    return left
+
+fn parse_logical_and(p):
+    var left = parse_equality(p)
+    while p_match(p, "AND"):
+        var right = parse_equality(p)
+        left = { "kind": "BinaryOp", "op": "and", "left": left, "right": right }
+    return left
+
+fn parse_logical_or(p):
+    var left = parse_logical_and(p)
+    while p_match(p, "OR"):
+        var right = parse_logical_and(p)
+        left = { "kind": "BinaryOp", "op": "or", "left": left, "right": right }
+    return left
+
+fn parse_expression(p):
+    return parse_logical_or(p)
+
+// Bloc d'instructions
+fn parse_block(p):
+    var stmts = []
+    p_skip_newlines(p)
+    if p_match(p, "INDENT"):
+        p_skip_newlines(p)
+        while not p_check(p, "DEDENT") and not p_check(p, "EOF"):
+            var s = parse_statement(p)
+            if s != null:
+                stmts.add(s)
+            p_skip_newlines(p)
+        p_match(p, "DEDENT")
+    elif p_match(p, "LBRACE"):
+        p_skip_newlines(p)
+        while not p_check(p, "RBRACE") and not p_check(p, "EOF"):
+            var s = parse_statement(p)
+            if s != null:
+                stmts.add(s)
+            p_skip_newlines(p)
+        p_match(p, "RBRACE")
+    else:
+        var single = parse_statement(p)
+        if single != null:
+            stmts.add(single)
+    return stmts
+
+fn parse_if_stmt(p):
+    var cond = parse_expression(p)
+    p_match(p, "COLON")
+    var then_body = parse_block(p)
+    var else_body = null
+    p_skip_newlines(p)
+    if p_match(p, "ELIF"):
+        else_body = [parse_if_stmt(p)]
+    elif p_match(p, "ELSE"):
+        p_skip_newlines(p)
+        if p_match(p, "IF"):
+            else_body = [parse_if_stmt(p)]
+        else:
+            p_match(p, "COLON")
+            else_body = parse_block(p)
+    return { "kind": "IfStmt", "cond": cond, "then": then_body, "else": else_body }
+
+fn parse_statement(p):
+    p_skip_newlines(p)
+    var t = p_current(p)
+
+    // Déclaration var
+    if p_match(p, "VAR"):
+        var name = p_advance(p)["val"]
+        var is_list = false
+        if p_match(p, "LBRACKET"):
+            p_match(p, "RBRACKET")
+            is_list = true
+        var init = null
+        if p_match(p, "ASSIGN"):
+            init = parse_expression(p)
+        return { "kind": "VarDecl", "name": name, "init": init, "is_list": is_list }
+
+    // Déclaration const
+    if p_match(p, "CONST"):
+        var name = p_advance(p)["val"]
+        p_match(p, "ASSIGN")
+        var val = parse_expression(p)
+        return { "kind": "ConstDecl", "name": name, "val": val }
+
+    // print(...)
+    if p_match(p, "PRINT"):
+        var print_args = []
+        if p_match(p, "LPAREN"):
+            if not p_check(p, "RPAREN"):
+                print_args.add(parse_expression(p))
+                while p_match(p, "COMMA"):
+                    print_args.add(parse_expression(p))
+            p_match(p, "RPAREN")
+        else:
+            print_args.add(parse_expression(p))
+            while p_match(p, "COMMA"):
+                print_args.add(parse_expression(p))
+        return { "kind": "PrintStmt", "args": print_args }
+
+    // if cond: ... elif ... else: ...
+    if p_match(p, "IF"):
+        return parse_if_stmt(p)
+
+    // while cond: ...
+    if p_match(p, "WHILE"):
+        var cond = parse_expression(p)
+        p_match(p, "COLON")
+        var body = parse_block(p)
+        return { "kind": "WhileStmt", "cond": cond, "body": body }
+
+    // for item in coll: ...
+    if p_match(p, "FOR"):
+        var var_name = p_advance(p)["val"]
+        p_match(p, "IN")
+        var coll = parse_expression(p)
+        p_match(p, "COLON")
+        var body = parse_block(p)
+        return { "kind": "ForInStmt", "var_name": var_name, "coll": coll, "body": body }
+
+    // fn name(p1, p2): ...
+    if p_match(p, "FN"):
+        var fn_name = p_advance(p)["val"]
+        p_match(p, "LPAREN")
+        var params = []
+        if not p_check(p, "RPAREN"):
+            params.add(p_advance(p)["val"])
+            while p_match(p, "COMMA"):
+                params.add(p_advance(p)["val"])
+        p_match(p, "RPAREN")
+        p_match(p, "COLON")
+        var body = parse_block(p)
+        return { "kind": "FnDecl", "name": fn_name, "params": params, "body": body }
+
+    // return expr
+    if p_match(p, "RETURN"):
+        var expr = null
+        if not p_check(p, "NEWLINE") and not p_check(p, "DEDENT") and not p_check(p, "EOF"):
+            expr = parse_expression(p)
+        return { "kind": "ReturnStmt", "expr": expr }
+
+    // break / continue
+    if p_match(p, "BREAK"):
+        return { "kind": "BreakStmt" }
+    if p_match(p, "CONTINUE"):
+        return { "kind": "ContinueStmt" }
+
+    // gran:
+    if p_match(p, "GRAN_MAIN"):
+        var body = parse_block(p)
+        return { "kind": "GranMain", "body": body }
+
+    // Expression ou Assignation
+    var expr = parse_expression(p)
+
+    // Assignation simple : x = val, x[i] = val, x.m = val
+    if p_match(p, "ASSIGN"):
+        var val = parse_expression(p)
+        return { "kind": "AssignStmt", "target": expr, "val": val }
+
+    // Assignation composée : x += val, etc.
+    if p_match(p, "PLUS_EQ"):
+        var val = parse_expression(p)
+        return { "kind": "AssignStmt", "target": expr, "val": { "kind": "BinaryOp", "op": "+", "left": expr, "right": val } }
+    if p_match(p, "MINUS_EQ"):
+        var val = parse_expression(p)
+        return { "kind": "AssignStmt", "target": expr, "val": { "kind": "BinaryOp", "op": "-", "left": expr, "right": val } }
+    if p_match(p, "STAR_EQ"):
+        var val = parse_expression(p)
+        return { "kind": "AssignStmt", "target": expr, "val": { "kind": "BinaryOp", "op": "*", "left": expr, "right": val } }
+    if p_match(p, "SLASH_EQ"):
+        var val = parse_expression(p)
+        return { "kind": "AssignStmt", "target": expr, "val": { "kind": "BinaryOp", "op": "/", "left": expr, "right": val } }
+
+    if p_match(p, "PLUS_PLUS"):
+        return { "kind": "AssignStmt", "target": expr, "val": { "kind": "BinaryOp", "op": "+", "left": expr, "right": { "kind": "LiteralNumber", "val": "1" } } }
+    if p_match(p, "MINUS_MINUS"):
+        return { "kind": "AssignStmt", "target": expr, "val": { "kind": "BinaryOp", "op": "-", "left": expr, "right": { "kind": "LiteralNumber", "val": "1" } } }
+
+    return { "kind": "ExprStmt", "expr": expr }
+
+fn parse_program(tokens):
+    var p = make_parser(tokens)
+    var stmts = []
+    p_skip_newlines(p)
+    while not p_check(p, "EOF"):
+        var s = parse_statement(p)
+        if s != null:
+            stmts.add(s)
+        p_skip_newlines(p)
+    return stmts
+
+// --- [4] GÉNÉRATEUR DE CODE C ---
+
+fn c_escape(s):
+    var res = ""
+    var i = 0
+    var l = s.length()
+    while i < l:
+        var ch = s[i]
+        if ch == "\"":
+            res += "\\\""
+        elif ch == "\\":
+            res += "\\\\"
+        elif ch == "\n":
+            res += "\\n"
+        elif ch == "\t":
+            res += "\\t"
+        elif ch == "\r":
+            res += "\\r"
+        else:
+            res += ch
+        i += 1
+    return res
+
+fn gen_expr(e):
+    var k = e["kind"]
+
+    if k == "LiteralNumber":
+        return "gran_val_number(" + e["val"] + ")"
+
+    if k == "LiteralString":
+        return "gran_val_string(\"" + c_escape(e["val"]) + "\")"
+
+    if k == "LiteralBool":
+        if e["val"] == true:
+            return "gran_val_bool(true)"
+        return "gran_val_bool(false)"
+
+    if k == "LiteralNull":
+        return "gran_val_null()"
+
+    if k == "Identifier":
+        var name = e["name"]
+        if name == "PI":
+            return "gran_val_number(3.14159265358979323846)"
+        if name == "args":
+            return "gran_get_args()"
+        return "_g_" + name
+
+    if k == "BinaryOp":
+        var op = e["op"]
+        var l = gen_expr(e["left"])
+        var r = gen_expr(e["right"])
+        if op == "+": return "gran_add(" + l + ", " + r + ")"
+        if op == "-": return "gran_sub(" + l + ", " + r + ")"
+        if op == "*": return "gran_mul(" + l + ", " + r + ")"
+        if op == "/": return "gran_div(" + l + ", " + r + ")"
+        if op == "%": return "gran_mod(" + l + ", " + r + ")"
+        if op == "==": return "gran_eq(" + l + ", " + r + ")"
+        if op == "!=": return "gran_neq(" + l + ", " + r + ")"
+        if op == "<": return "gran_lt(" + l + ", " + r + ")"
+        if op == "<=": return "gran_lte(" + l + ", " + r + ")"
+        if op == ">": return "gran_gt(" + l + ", " + r + ")"
+        if op == ">=": return "gran_gte(" + l + ", " + r + ")"
+        if op == "and": return "gran_val_bool(gran_is_truthy(" + l + ") && gran_is_truthy(" + r + "))"
+        if op == "or": return "gran_val_bool(gran_is_truthy(" + l + ") || gran_is_truthy(" + r + "))"
+        return "gran_val_null()"
+
+    if k == "UnaryOp":
+        var op = e["op"]
+        var op_code = gen_expr(e["operand"])
+        if op == "-": return "gran_neg(" + op_code + ")"
+        if op == "not": return "gran_not(" + op_code + ")"
+        return op_code
+
+    if k == "IndexAccess":
+        var obj = gen_expr(e["object"])
+        var idx = gen_expr(e["index"])
+        return "gran_list_get(" + obj + ", " + idx + ")"
+
+    if k == "SliceExpr":
+        var obj = gen_expr(e["object"])
+        var s_code = "gran_val_null()"
+        if e["start"] != null:
+            s_code = gen_expr(e["start"])
+        var e_code = "gran_val_null()"
+        if e["end"] != null:
+            e_code = gen_expr(e["end"])
+        return "gran_list_slice(" + obj + ", " + s_code + ", " + e_code + ")"
+
+    if k == "ListLiteral":
+        var count = e["items"].length()
+        if count == 0:
+            return "gran_val_list(0)"
+        var parts = []
+        var i = 0
+        while i < count:
+            parts.add(gen_expr(e["items"][i]))
+            i += 1
+        return "gran_val_list(" + count + ", " + parts.join(", ") + ")"
+
+    if k == "MapLiteral":
+        var count = e["keys"].length()
+        if count == 0:
+            return "gran_val_map(0)"
+        var pairs = []
+        var i = 0
+        while i < count:
+            var key_code = gen_expr(e["keys"][i])
+            var val_code = gen_expr(e["vals"][i])
+            pairs.add("gran_to_string(" + key_code + "), " + val_code)
+            i += 1
+        return "gran_val_map(" + count + ", " + pairs.join(", ") + ")"
+
+    if k == "MemberAccess":
+        var obj = gen_expr(e["object"])
+        var m = e["member"]
+        return "gran_entity_get(" + obj + ", \"" + m + "\")"
+
+    if k == "CallExpr":
+        var callee = e["callee"]
+        var expr_args = e["args"]
+        var arg_count = expr_args.length()
+
+        // Méthodes sur les membres : obj.method(...)
+        if callee["kind"] == "MemberAccess":
+            var obj_code = gen_expr(callee["object"])
+            var method = callee["member"]
+
+            if method == "length" and arg_count == 0:
+                return "gran_list_length(" + obj_code + ")"
+            if method == "first" and arg_count == 0:
+                return "gran_list_first(" + obj_code + ")"
+            if method == "last" and arg_count == 0:
+                return "gran_list_last(" + obj_code + ")"
+            if method == "add" and arg_count == 1:
+                return "gran_list_add(" + obj_code + ", " + gen_expr(expr_args[0]) + ")"
+            if method == "remove" and arg_count == 1:
+                return "gran_list_remove(" + obj_code + ", " + gen_expr(expr_args[0]) + ")"
+            if method == "insert" and arg_count == 2:
+                return "gran_list_insert(" + obj_code + ", " + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ")"
+            if method == "trim" and arg_count == 0:
+                return "gran_string_trim(" + obj_code + ")"
+            if method == "to_upper" and arg_count == 0:
+                return "gran_string_to_upper(" + obj_code + ")"
+            if method == "to_lower" and arg_count == 0:
+                return "gran_string_to_lower(" + obj_code + ")"
+            if method == "contains" and arg_count == 1:
+                return "gran_string_contains(" + obj_code + ", " + gen_expr(expr_args[0]) + ")"
+            if method == "replace" and arg_count == 2:
+                return "gran_string_replace(" + obj_code + ", " + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ")"
+            if method == "substring":
+                var s = gen_expr(expr_args[0])
+                var end_code = "gran_val_null()"
+                if arg_count > 1:
+                    end_code = gen_expr(expr_args[1])
+                return "gran_string_substring(" + obj_code + ", " + s + ", " + end_code + ")"
+            if method == "split" and arg_count == 1:
+                return "gran_string_split(" + obj_code + ", " + gen_expr(expr_args[0]) + ")"
+            if method == "join" and arg_count == 1:
+                return "gran_list_join(" + obj_code + ", " + gen_expr(expr_args[0]) + ")"
+
+        // Fonctions intégrées par nom
+        if callee["kind"] == "Identifier":
+            var fn_name = callee["name"]
+
+            // Mathématiques
+            if fn_name == "sin": return "gran_math_sin(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "cos": return "gran_math_cos(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "tan": return "gran_math_tan(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "atan2": return "gran_math_atan2(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ")"
+            if fn_name == "sqrt": return "gran_math_sqrt(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "pow": return "gran_math_pow(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ")"
+            if fn_name == "abs": return "gran_math_abs(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "min": return "gran_math_min(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ")"
+            if fn_name == "max": return "gran_math_max(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ")"
+            if fn_name == "floor": return "gran_math_floor(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "ceil": return "gran_math_ceil(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "round": return "gran_math_round(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "deg_to_rad": return "gran_math_deg_to_rad(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "rad_to_deg": return "gran_math_rad_to_deg(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "clamp": return "gran_math_clamp(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ", " + gen_expr(expr_args[2]) + ")"
+            if fn_name == "lerp": return "gran_math_lerp(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ", " + gen_expr(expr_args[2]) + ")"
+            if fn_name == "distance": return "gran_math_distance(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ", " + gen_expr(expr_args[2]) + ", " + gen_expr(expr_args[3]) + ")"
+            if fn_name == "collision_rect": return "gran_collision_rect(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ", " + gen_expr(expr_args[2]) + ", " + gen_expr(expr_args[3]) + ", " + gen_expr(expr_args[4]) + ", " + gen_expr(expr_args[5]) + ", " + gen_expr(expr_args[6]) + ", " + gen_expr(expr_args[7]) + ")"
+            if fn_name == "collision_circle": return "gran_collision_circle(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ", " + gen_expr(expr_args[2]) + ", " + gen_expr(expr_args[3]) + ", " + gen_expr(expr_args[4]) + ", " + gen_expr(expr_args[5]) + ")"
+            if fn_name == "vec2": return "gran_vec2(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ")"
+            if fn_name == "vec2_add": return "gran_vec2_add(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ")"
+            if fn_name == "vec2_sub": return "gran_vec2_sub(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ")"
+            if fn_name == "vec2_mul": return "gran_vec2_mul(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ")"
+            if fn_name == "vec2_len": return "gran_vec2_len(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "vec2_normalize": return "gran_vec2_normalize(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "vec2_dist": return "gran_vec2_dist(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ")"
+
+            // Graphiques 2D & Fenêtrage
+            if fn_name == "window_open":
+                var w_title = "gran_val_string(\"Gran Window\")"
+                var w_w = "gran_val_number(800)"
+                var w_h = "gran_val_number(600)"
+                if arg_count > 0: w_title = gen_expr(expr_args[0])
+                if arg_count > 1: w_w = gen_expr(expr_args[1])
+                if arg_count > 2: w_h = gen_expr(expr_args[2])
+                return "gran_window_open(" + w_title + ", " + w_w + ", " + w_h + ")"
+            if fn_name == "window_is_open": return "gran_window_is_open()"
+            if fn_name == "window_update": return "gran_window_update()"
+            if fn_name == "window_close": return "gran_window_close()"
+            if fn_name == "window_title": return "gran_window_title(" + gen_expr(expr_args[0]) + ")"
+
+            // Rendu 2D
+            if fn_name == "rgb": return "gran_rgb(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ", " + gen_expr(expr_args[2]) + ")"
+            if fn_name == "rgba": return "gran_rgba(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ", " + gen_expr(expr_args[2]) + ", " + gen_expr(expr_args[3]) + ")"
+            if fn_name == "draw_clear": return "gran_draw_clear(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "draw_rect": return "gran_draw_rect(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ", " + gen_expr(expr_args[2]) + ", " + gen_expr(expr_args[3]) + ", " + gen_expr(expr_args[4]) + ")"
+            if fn_name == "draw_rect_fill": return "gran_draw_rect_fill(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ", " + gen_expr(expr_args[2]) + ", " + gen_expr(expr_args[3]) + ", " + gen_expr(expr_args[4]) + ")"
+            if fn_name == "draw_circle": return "gran_draw_circle(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ", " + gen_expr(expr_args[2]) + ", " + gen_expr(expr_args[3]) + ")"
+            if fn_name == "draw_circle_fill": return "gran_draw_circle_fill(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ", " + gen_expr(expr_args[2]) + ", " + gen_expr(expr_args[3]) + ")"
+            if fn_name == "draw_line": return "gran_draw_line(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ", " + gen_expr(expr_args[2]) + ", " + gen_expr(expr_args[3]) + ", " + gen_expr(expr_args[4]) + ")"
+            if fn_name == "draw_pixel": return "gran_draw_pixel(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ", " + gen_expr(expr_args[2]) + ")"
+            if fn_name == "draw_text": return "gran_draw_text(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ", " + gen_expr(expr_args[2]) + ", " + gen_expr(expr_args[3]) + ", " + gen_expr(expr_args[4]) + ")"
+
+            // Entrées & Périphériques
+            if fn_name == "is_key_down": return "gran_is_key_down(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "is_key_pressed": return "gran_is_key_pressed(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "mouse_x": return "gran_mouse_x()"
+            if fn_name == "mouse_y": return "gran_mouse_y()"
+            if fn_name == "is_mouse_down":
+                var m_btn = "gran_val_number(0)"
+                if arg_count > 0: m_btn = gen_expr(expr_args[0])
+                return "gran_is_mouse_down(" + m_btn + ")"
+            if fn_name == "is_mouse_pressed":
+                var mp_btn = "gran_val_number(0)"
+                if arg_count > 0: mp_btn = gen_expr(expr_args[0])
+                return "gran_is_mouse_pressed(" + mp_btn + ")"
+
+            // Temps & Audio
+            if fn_name == "delta_time" or fn_name == "get_delta_time": return "gran_get_delta_time()"
+            if fn_name == "fps" or fn_name == "get_fps": return "gran_get_fps()"
+            if fn_name == "set_target_fps": return "gran_set_target_fps(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "play_sound_beep": return "gran_play_sound_beep(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ")"
+
+            // Système & Fichiers
+            if fn_name == "file_read": return "gran_file_read(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "file_write": return "gran_file_write(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ")"
+            if fn_name == "file_append": return "gran_file_append(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ")"
+            if fn_name == "file_exists": return "gran_file_exists(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "file_remove": return "gran_file_remove(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "file_write_bytes": return "gran_file_write_bytes(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ")"
+            if fn_name == "file_read_bytes": return "gran_file_read_bytes(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "json_encode": return "gran_json_encode(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "json_decode": return "gran_json_decode(" + gen_expr(expr_args[0]) + ")"
+
+            // Utilitaires
+            if fn_name == "random": return "gran_random(" + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ")"
+            if fn_name == "sleep": return "gran_sleep(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "input":
+                var prompt = "gran_val_string(\"\")"
+                if arg_count > 0: prompt = gen_expr(expr_args[0])
+                return "gran_input(" + prompt + ")"
+            if fn_name == "ord": return "gran_ord(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "chr": return "gran_chr(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "system": return "gran_system(" + gen_expr(expr_args[0]) + ")"
+            if fn_name == "str": return "gran_builtin_str(" + gen_expr(expr_args[0]) + ")"
+
+            // Fonction utilisateur
+            var user_args = []
+            var i = 0
+            while i < arg_count:
+                user_args.add(gen_expr(expr_args[i]))
+                i += 1
+            return "_fn_" + fn_name + "(" + user_args.join(", ") + ")"
+
+        // Appel générique
+        var callee_code = gen_expr(callee)
+        var generic_args = []
+        var i = 0
+        while i < arg_count:
+            generic_args.add(gen_expr(expr_args[i]))
+            i += 1
+        return callee_code + "(" + generic_args.join(", ") + ")"
+
+    return "gran_val_null()"
+
+fn gen_stmts(stmts, indent_str, is_main):
+    var lines = []
+    var i = 0
+    var len = stmts.length()
+
+    while i < len:
+        var s = stmts[i]
+        var k = s["kind"]
+
+        if k == "VarDecl":
+            var name = "_g_" + s["name"]
+            var init_code = "gran_val_null()"
+            if s["init"] != null:
+                init_code = gen_expr(s["init"])
+            lines.add(indent_str + "GranValue " + name + " = " + init_code + ";")
+
+        elif k == "ConstDecl":
+            var name = "_g_" + s["name"]
+            var val_code = gen_expr(s["val"])
+            lines.add(indent_str + "const GranValue " + name + " = " + val_code + ";")
+
+        elif k == "AssignStmt":
+            var target = s["target"]
+            var val_code = gen_expr(s["val"])
+            if target["kind"] == "Identifier":
+                lines.add(indent_str + "_g_" + target["name"] + " = " + val_code + ";")
+            elif target["kind"] == "IndexAccess":
+                var obj = gen_expr(target["object"])
+                var idx = gen_expr(target["index"])
+                lines.add(indent_str + "gran_list_set(" + obj + ", " + idx + ", " + val_code + ");")
+            elif target["kind"] == "MemberAccess":
+                var obj = gen_expr(target["object"])
+                var m = target["member"]
+                lines.add(indent_str + "gran_entity_set(" + obj + ", \"" + m + "\", " + val_code + ");")
+
+        elif k == "PrintStmt":
+            var stmt_args = s["args"]
+            var count = stmt_args.length()
+            if count == 0:
+                lines.add(indent_str + "printf(\"\\n\");")
+            else:
+                var parts = []
+                var j = 0
+                while j < count:
+                    parts.add(gen_expr(stmt_args[j]))
+                    j += 1
+                lines.add(indent_str + "gran_print(" + count + ", " + parts.join(", ") + ");")
+
+        elif k == "IfStmt":
+            var cond = gen_expr(s["cond"])
+            lines.add(indent_str + "if (gran_is_truthy(" + cond + ")) {")
+            var then_lines = gen_stmts(s["then"], indent_str + "    ", is_main)
+            var j = 0
+            while j < then_lines.length():
+                lines.add(then_lines[j])
+                j += 1
+            if s["else"] != null:
+                lines.add(indent_str + "} else {")
+                var else_lines = gen_stmts(s["else"], indent_str + "    ", is_main)
+                var k2 = 0
+                while k2 < else_lines.length():
+                    lines.add(else_lines[k2])
+                    k2 += 1
+            lines.add(indent_str + "}")
+
+        elif k == "WhileStmt":
+            var cond = gen_expr(s["cond"])
+            lines.add(indent_str + "while (gran_is_truthy(" + cond + ")) {")
+            var body_lines = gen_stmts(s["body"], indent_str + "    ", is_main)
+            var j = 0
+            while j < body_lines.length():
+                lines.add(body_lines[j])
+                j += 1
+            lines.add(indent_str + "}")
+
+        elif k == "ForInStmt":
+            var coll = gen_expr(s["coll"])
+            var vname = "_g_" + s["var_name"]
+            lines.add(indent_str + "{")
+            lines.add(indent_str + "    GranValue _coll = " + coll + ";")
+            lines.add(indent_str + "    size_t _len = (size_t)gran_list_length(_coll).as.number;")
+            lines.add(indent_str + "    for (size_t _i = 0; _i < _len; _i++) {")
+            lines.add(indent_str + "        GranValue " + vname + " = gran_list_get(_coll, gran_val_number(_i));")
+            var body_lines = gen_stmts(s["body"], indent_str + "        ", is_main)
+            var j = 0
+            while j < body_lines.length():
+                lines.add(body_lines[j])
+                j += 1
+            lines.add(indent_str + "    }")
+            lines.add(indent_str + "}")
+
+        elif k == "ReturnStmt":
+            if s["expr"] != null:
+                if is_main:
+                    var ret_val = gen_expr(s["expr"])
+                    lines.add(indent_str + "return (int)(" + ret_val + ".type == GRAN_VAL_NUMBER ? " + ret_val + ".as.number : 0);")
+                else:
+                    lines.add(indent_str + "return " + gen_expr(s["expr"]) + ";")
+            else:
+                if is_main:
+                    lines.add(indent_str + "return 0;")
+                else:
+                    lines.add(indent_str + "return gran_val_null();")
+
+        elif k == "BreakStmt":
+            lines.add(indent_str + "break;")
+
+        elif k == "ContinueStmt":
+            lines.add(indent_str + "continue;")
+
+        elif k == "ExprStmt":
+            lines.add(indent_str + gen_expr(s["expr"]) + ";")
+
+        i += 1
+
+    return lines
+
+fn compile_program_to_c(stmts):
+    var c_code = ""
+    c_code += "// Code C généré par le compilateur autonome Gran (v1.0)\n"
+    c_code += "#include <stdio.h>\n"
+    c_code += "#include <stdlib.h>\n"
+    c_code += "#include \"runtime.h\"\n\n"
+
+    // 1. Extraire et déclarer les fonctions utilisateur
+    var fn_decls = []
+    var main_stmts = []
+    var i = 0
+    var len = stmts.length()
+
+    while i < len:
+        var s = stmts[i]
+        if s["kind"] == "FnDecl":
+            fn_decls.add(s)
+        elif s["kind"] == "GranMain":
+            var j = 0
+            while j < s["body"].length():
+                main_stmts.add(s["body"][j])
+                j += 1
+        else:
+            main_stmts.add(s)
+        i += 1
+
+    // Prototypes des fonctions
+    var fi = 0
+    while fi < fn_decls.length():
+        var fn_node = fn_decls[fi]
+        var p_list = []
+        var pj = 0
+        while pj < fn_node["params"].length():
+            p_list.add("GranValue _g_" + fn_node["params"][pj])
+            pj += 1
+        c_code += "static GranValue _fn_" + fn_node["name"] + "(" + p_list.join(", ") + ");\n"
+        fi += 1
+    c_code += "\n"
+
+    // Corps des fonctions
+    fi = 0
+    while fi < fn_decls.length():
+        var fn_node = fn_decls[fi]
+        var p_list = []
+        var pj = 0
+        while pj < fn_node["params"].length():
+            p_list.add("GranValue _g_" + fn_node["params"][pj])
+            pj += 1
+        c_code += "static GranValue _fn_" + fn_node["name"] + "(" + p_list.join(", ") + ") {\n"
+        var body_lines = gen_stmts(fn_node["body"], "    ", false)
+        var bj = 0
+        while bj < body_lines.length():
+            c_code += body_lines[bj] + "\n"
+            bj += 1
+        c_code += "    return gran_val_null();\n"
+        c_code += "}\n\n"
+        fi += 1
+
+    // Corps principal main()
+    c_code += "int main(int argc, char** argv) {\n"
+    c_code += "    gran_init_args(argc, argv);\n"
+    c_code += "    gran_runtime_init();\n\n"
+
+    var main_lines = gen_stmts(main_stmts, "    ", true)
+    var mj = 0
+    while mj < main_lines.length():
+        c_code += main_lines[mj] + "\n"
+        mj += 1
+
+    c_code += "\n    return 0;\n"
+    c_code += "}\n"
+
+    return c_code
+
+// --- [5] DRIVER CLI DU COMPILATEUR ---
+
+gran:
+    print("╔════════════════════════════════════════════════════════╗")
+    print("║        Compilateur Autonome Gran (Self-Hosted v1.0)    ║")
+    print("╚════════════════════════════════════════════════════════╝")
+
+    if args.length() < 2:
+        print("Usage : gran <fichier.gran> [-o <sortie.exe>]")
+        print("\nExemple : gran programme.gran -o programme.exe")
+        return 1
+
+    var input_file = args[1]
+    var output_exe = "a.exe"
+    var backend = "c"
+
+    // Déterminer le nom de sortie par défaut
+    if input_file.contains(".gran"):
+        output_exe = input_file.replace(".gran", ".exe")
+    else:
+        output_exe = input_file + ".exe"
+
+    // Analyse des arguments supplémentaires
+    var arg_idx = 2
+    while arg_idx < args.length():
+        if args[arg_idx] == "-o" and arg_idx + 1 < args.length():
+            output_exe = args[arg_idx + 1]
+            arg_idx += 2
+        elif args[arg_idx] == "--backend" and arg_idx + 1 < args.length():
+            backend = args[arg_idx + 1]
+            arg_idx += 2
+        elif args[arg_idx] == "--direct":
+            backend = "direct"
+            arg_idx += 1
+        else:
+            arg_idx += 1
+
+    // Vérifier l'existence du fichier source
+    if not file_exists(input_file):
+        print("Erreur : Le fichier source introuvable :", input_file)
+        return 1
+
+    // Mode direct : émission binaire sans GCC ni NASM
+    if backend == "direct":
+        print("[1/2] Mode binaire machine direct selectionne (Zero GCC, Zero NASM)")
+        print("[2/2] Compilation binaire x86-64 vers :", output_exe)
+        var cmd = "gran_direct.exe " + input_file + " -o " + output_exe
+        var res = system(cmd)
+        if res == 0:
+            print("\n[OK] Compilation directe reussie !")
+            print("Executable binaire pur genere :", output_exe)
+            return 0
+        else:
+            print("\n[ERREUR] La compilation directe a echoue avec le code :", res)
+            return 1
+
+    print("[1/4] Lecture du fichier source :", input_file)
+    var source_code = file_read(input_file)
+
+    print("[2/4] Tokenisation et analyse syntaxique...")
+    var tokens = tokenize(source_code)
+    var ast = parse_program(tokens)
+
+    print("[3/4] Génération du code C...")
+    var c_code = compile_program_to_c(ast)
+
+    var temp_c = "_gran_build.c"
+    file_write(temp_c, c_code)
+
+    // Détection des fichiers runtime
+    var runtime_c = "gran/runtime.c"
+    var runtime_inc = "-Igran"
+    if not file_exists(runtime_c):
+        runtime_c = "runtime.c"
+        runtime_inc = "-I."
+
+    print("[4/4] Compilation native avec GCC vers :", output_exe)
+    var gcc_cmd = "gcc -O2 " + temp_c + " " + runtime_c + " " + runtime_inc + " -lgdi32 -luser32 -lmsimg32 -lwinmm -o " + output_exe
+    var exit_code = system(gcc_cmd)
+
+    // Nettoyer le fichier temporaire
+    file_remove(temp_c)
+
+    if exit_code == 0:
+        print("\n[OK] Compilation native reussie !")
+        print("Executable genere avec succes :", output_exe)
+    else:
+        print("\n[ERREUR] La compilation a echoue avec le code de sortie :", exit_code)

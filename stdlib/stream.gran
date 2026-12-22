@@ -1,0 +1,61 @@
+// ===================================================================
+// STDLIB/STREAM.GRAN - Bibliothèque Standard de Streams en Gran Pur
+// 100% Gran Pur - ZÉRO C - ZÉRO LIBC
+// ===================================================================
+
+fn list_filter(list, predicate):
+    var res = []
+    var i = 0
+    var len = list.length()
+    while i < len:
+        var item = list[i]
+        if predicate(item):
+            res.add(item)
+        i += 1
+    return res
+
+fn list_map(list, transform):
+    var res = []
+    var i = 0
+    var len = list.length()
+    while i < len:
+        res.add(transform(list[i]))
+        i += 1
+    return res
+
+fn list_reduce(list, reducer, initial):
+    var acc = initial
+    var i = 0
+    var len = list.length()
+    while i < len:
+        acc = reducer(acc, list[i])
+        i += 1
+    return acc
+
+fn list_find(list, predicate):
+    var i = 0
+    var len = list.length()
+    while i < len:
+        var item = list[i]
+        if predicate(item):
+            return item
+        i += 1
+    return null
+
+fn list_any(list, predicate):
+    var i = 0
+    var len = list.length()
+    while i < len:
+        if predicate(list[i]):
+            return true
+        i += 1
+    return false
+
+fn list_all(list, predicate):
+    var i = 0
+    var len = list.length()
+    while i < len:
+        if not predicate(list[i]):
+            return false
+        i += 1
+    return true

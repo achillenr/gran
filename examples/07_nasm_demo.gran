@@ -1,0 +1,70 @@
+// Exemple 07 : Demonstration complete du backend pur assembleur x86-64 NASM
+// Compile directement en instructions machines x86-64 sans passer par le C !
+// Commande : python -m gran.cli compile examples/07_nasm_demo.gran --backend nasm --keep-asm
+
+// 1. Definition d'une entite pour le jeu de role
+entity Mage:
+    var nom
+    var mana = 100
+    var puissance = 40
+
+// 2. Gestion des evenements reactifs (on / emit)
+on Mage lancer_sort(cout, element):
+    self.mana -= cout
+    print("✨ {self.nom} incante une tempete de {element} ! (Mana restant : {self.mana})")
+
+// 3. Fonction recursive
+fn fibonacci(n):
+    if n <= 1:
+        return n
+    return fibonacci(n - 1) + fibonacci(n - 2)
+
+// 4. Point d'entree canonique Gran
+gran:
+    print("=======================================================")
+    print("   GRAN v0.9 - DEMONSTRATION COMPILATEUR NASM x86-64   ")
+    print("=======================================================")
+
+    // Calculs arithmetiques et assignations composees
+    var base = 25
+    base += 15
+    base++
+    print("Calcul de base (25 + 15 + 1) :", base)
+
+    // Entites et evenements
+    var gandalf = Mage(nom: "Gandalf le Blanc", mana: 150, puissance: 95)
+    print("Mage instancie :", gandalf)
+    emit gandalf.lancer_sort(45, "Foudre divine")
+
+    // Listes, tranches (slicing) et methodes
+    var inventaire[] = ["Baton", "Grimoire", "Potion", "Gemme", "Amulette"]
+    print("Inventaire complet :", inventaire)
+    print("Taille :", inventaire.length(), "| Premier :", inventaire.first(), "| Dernier :", inventaire.last())
+
+    var equipement = inventaire[0:2]
+    print("Equipement equipe [0:2] :", equipement)
+
+    // Dictionnaire (Map)
+    var statistiques = {"attaque": 85, "defense": 60, "vitesse": 40}
+    statistiques["attaque"] += 15
+    print("Statistiques modifiees :", statistiques)
+    print("Attaque finale : {statistiques['attaque']}")
+
+    // Streams et fonctions flechees (lambdas)
+    var sorts_degats = [15, 45, 120, 60, 30, 90]
+    print("\nListe des degats bruts :", sorts_degats)
+
+    // Filtrer les gros sorts (> 40) et leur appliquer un bonus critique (+20%)
+    var sorts_majeurs = sorts_degats.filter(dmg => dmg >= 50).map(dmg => dmg * 1.2)
+    print("Sorts majeurs avec coup critique :", sorts_majeurs)
+
+    // Somme totale des degats infliges
+    var degats_cumules = sorts_degats.reduce((acc, d) => acc + d, 0)
+    print("Degats cumules totaux :", degats_cumules)
+
+    // Recursion x86-64 (Fibonacci)
+    print("\nCalcul de Fibonacci(8) en assembleur natif :", fibonacci(8))
+
+    print("\n=======================================================")
+    print("   COMPILATION & EXECUTION REUSSIES AVEC SUCCES !     ")
+    print("=======================================================")

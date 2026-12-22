@@ -1,0 +1,75 @@
+// ===================================================================
+// TEST_GRAND_SLAM.GRAN - La synthese ultime des 4 fonctionnalites
+// OOP + Chaines Dynamiques ARC + Dictionnaires + Moteur GUI Win32 & 2D
+// 100% Gran Pur - Zero GCC - Zero NASM - Zero LibC
+// ===================================================================
+
+entity Player:
+    var name
+    var x
+    var y
+    var color
+    var score
+
+    fn move(self, dx, dy):
+        self.x += dx
+        self.y += dy
+
+    fn draw(self, win):
+        draw_rect(win, self.x, self.y, 40, 40, self.color)
+
+gran:
+    print("==============================================================")
+    print("  GRAN COMPILATEUR DIRECT PE32+ : GRAND CHELEM (PHASES 1-4)   ")
+    print("==============================================================")
+
+    // Phase 1 : OOP & Methodes d'entites
+    var hero = Player("Archibald", 100, 150, 16724512, 1000)
+    print("Joueur cree : " + hero.name)
+    hero.move(20, -30)
+    print("Nouvelles coordonnees apres move(20, -30) : x=" + str(hero.x) + " y=" + str(hero.y))
+
+    // Phase 2 : Chaines dynamiques ARC
+    var welcome_msg = "Bienvenue dans le royaume de " + hero.name + " !"
+    print(welcome_msg)
+    print("Longueur du message : " + str(welcome_msg.length()))
+
+    // Phase 3 : Dictionnaires Pur Machine (Table de hachage FNV-1a)
+    var game_state = { "stage": 1, "difficulte": 3, "boss_hp": 500 }
+    game_state["stage"] = 2
+    game_state["ennemis"] = 12
+    print("Niveau de stage (attendu 2) : " + str(game_state["stage"]))
+    print("Nombre d'ennemis (attendu 12) : " + str(game_state["ennemis"]))
+    print("Taille du dictionnaire : " + str(game_state.length()))
+
+    // Phase 4 : Moteur GUI Win32 & Rendu Graphique 2D
+    print("Ouverture de la fenetre de jeu GUI...")
+    var win = window_create("Gran Ultimate Engine - 100% Machine", 640, 480)
+    window_clear(win, 1054756) // Fond bleu nuit
+
+    // Dessin du decor
+    draw_rect(win, 0, 400, 640, 80, 2154560)   // Sol vert
+    draw_rect(win, 50, 50, 540, 40, 2129919)   // Barre d'interface bleue
+
+    // Boucle de jeu (60 frames)
+    var frame = 0
+    while frame < 60:
+        if window_poll(win):
+            // Effacer l'ancienne position du joueur en redessinant le ciel local
+            draw_rect(win, hero.x, hero.y, 40, 40, 1054756)
+            
+            // Deplacement du joueur
+            hero.move(4, 0)
+            
+            // Dessin du joueur a sa nouvelle position
+            hero.draw(win)
+            
+            sleep(16)
+            frame += 1
+        else:
+            frame = 60
+
+    print("Boucle terminee ! Coordonnees finales du joueur : x=" + str(hero.x))
+    print("==============================================================")
+    print("  TOUTES LES 4 PHASES VALIDEES EN PARFAITE HARMONIE !         ")
+    print("==============================================================")

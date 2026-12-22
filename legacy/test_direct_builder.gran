@@ -1,0 +1,377 @@
+// Test du moteur pure machine direct x86-64 avec runtime integree
+fn write_u8(buf, val): buf.add(val % 256)
+fn write_u16(buf, val):
+    buf.add(val % 256)
+    buf.add(floor(val / 256) % 256)
+fn write_u32(buf, val):
+    buf.add(val % 256)
+    buf.add(floor(val / 256) % 256)
+    buf.add(floor(val / 65536) % 256)
+    buf.add(floor(val / 16777216) % 256)
+fn write_u64(buf, low32, high32):
+    write_u32(buf, low32)
+    write_u32(buf, high32)
+fn patch_u32(buf, pos, val):
+    buf[pos] = val % 256
+    buf[pos + 1] = floor(val / 256) % 256
+    buf[pos + 2] = floor(val / 65536) % 256
+    buf[pos + 3] = floor(val / 16777216) % 256
+fn write_str(buf, s):
+    var i = 0
+    var l = s.length()
+    while i < l:
+        buf.add(ord(s[i]))
+        i += 1
+fn write_str_z(buf, s):
+    write_str(buf, s)
+    buf.add(0)
+fn pad_to(buf, target_size):
+    while buf.length() < target_size:
+        buf.add(0)
+
+fn build_test_pe(output_file):
+    var buf = []
+    var FILE_ALIGNMENT = 512
+    var SECTION_ALIGNMENT = 4096
+    var IMAGE_BASE_LOW = 4194304
+    var IMAGE_BASE_HIGH = 0
+
+    var TEXT_RVA = 4096
+    var IDATA_RVA = 8192
+
+    // 1. DOS Header (64 bytes)
+    buf.add(77); buf.add(90)
+    write_u16(buf, 144); write_u16(buf, 3); write_u16(buf, 0); write_u16(buf, 4)
+    write_u16(buf, 0); write_u16(buf, 65535); write_u16(buf, 0); write_u16(buf, 184)
+    write_u16(buf, 0); write_u16(buf, 0); write_u16(buf, 0); write_u16(buf, 64)
+    write_u16(buf, 0); write_u32(buf, 0); write_u32(buf, 0); write_u16(buf, 0); write_u16(buf, 0)
+    var r = 0
+    while r < 5: write_u32(buf, 0); r += 1
+    write_u32(buf, 128)
+
+    // 2. DOS Stub (64 bytes)
+    var stub = [
+        14, 31, 186, 14, 0, 180, 9, 205, 33, 184, 1, 76, 205, 33, 84, 104,
+        105, 115, 32, 112, 114, 111, 103, 114, 97, 109, 32, 99, 97, 110, 111, 116,
+        32, 98, 101, 32, 114, 117, 110, 32, 105, 110, 32, 68, 79, 83, 32,
+        109, 111, 100, 101, 46, 13, 13, 10, 36, 0, 0, 0, 0, 0, 0, 0
+    ]
+    var si = 0
+    while si < stub.length(): buf.add(stub[si]); si += 1
+
+    // 3. PE Header
+    buf.add(80); buf.add(69); buf.add(0); buf.add(0)
+    write_u16(buf, 34404) // x64
+    write_u16(buf, 2)     // 2 sections (.text, .idata)
+    write_u32(buf, 0); write_u32(buf, 0); write_u32(buf, 0)
+    write_u16(buf, 240); write_u16(buf, 34)
+
+    // 4. Optional Header PE32+
+    write_u16(buf, 523); write_u8(buf, 1); write_u8(buf, 0)
+    write_u32(buf, 512); write_u32(buf, 512); write_u32(buf, 0)
+    write_u32(buf, TEXT_RVA); write_u32(buf, TEXT_RVA)
+    write_u64(buf, IMAGE_BASE_LOW, IMAGE_BASE_HIGH)
+    write_u32(buf, SECTION_ALIGNMENT); write_u32(buf, FILE_ALIGNMENT)
+    write_u16(buf, 6); write_u16(buf, 0); write_u16(buf, 0); write_u16(buf, 0)
+    write_u16(buf, 6); write_u16(buf, 0); write_u32(buf, 0)
+    write_u32(buf, 12288); write_u32(buf, FILE_ALIGNMENT); write_u32(buf, 0)
+    write_u16(buf, 3); write_u16(buf, 0)
+    write_u64(buf, 1048576, 0); write_u64(buf, 4096, 0)
+    write_u64(buf, 1048576, 0); write_u64(buf, 4096, 0)
+    write_u32(buf, 0); write_u32(buf, 16)
+
+    // Data Directories
+    var d = 0
+    while d < 16:
+        if d == 1:
+            write_u32(buf, IDATA_RVA); write_u32(buf, 40)
+        elif d == 12:
+            write_u32(buf, IDATA_RVA + 160); write_u32(buf, 72)
+        else:
+            write_u32(buf, 0); write_u32(buf, 0)
+        d += 1
+
+    // Section Headers
+    // .text
+    write_str(buf, ".text"); buf.add(0); buf.add(0); buf.add(0)
+    write_u32(buf, 512); write_u32(buf, TEXT_RVA); write_u32(buf, 512)
+    write_u32(buf, FILE_ALIGNMENT); write_u32(buf, 0); write_u32(buf, 0)
+    write_u16(buf, 0); write_u16(buf, 0); write_u32(buf, 1610612768)
+
+    // .idata
+    write_str(buf, ".idata"); buf.add(0); buf.add(0)
+    write_u32(buf, 512); write_u32(buf, IDATA_RVA); write_u32(buf, 512)
+    write_u32(buf, FILE_ALIGNMENT * 2); write_u32(buf, 0); write_u32(buf, 0)
+    write_u16(buf, 0); write_u16(buf, 0); write_u32(buf, 3221225536)
+
+    pad_to(buf, FILE_ALIGNMENT)
+
+    // ==================== CODE MACHINE (.text) ====================
+    var code_buf = []
+
+    // Constantes d'import IAT
+    var IAT_BASE = IDATA_RVA + 160
+    var IAT_EXIT = IAT_BASE + 0
+    var IAT_STD  = IAT_BASE + 8
+    var IAT_WRITE= IAT_BASE + 16
+
+    // Saut inconditionnel initial vers le main (pour passer les helpers)
+    // jmp main (+offset à patcher)
+    code_buf.add(233)
+    write_u32(code_buf, 0) // patch pos 1
+    var jmp_main_pos = 1
+
+    // [Helper 1] rt_print_str(rcx=buf, rdx=len, r8=hStdOut)
+    var rt_print_str_offset = code_buf.length()
+    // push rbp; mov rbp, rsp; sub rsp, 48
+    code_buf.add(85)
+    code_buf.add(72); code_buf.add(137); code_buf.add(229)
+    code_buf.add(72); code_buf.add(131); code_buf.add(236); code_buf.add(48)
+    // mov r8, rdx
+    code_buf.add(73); code_buf.add(137); code_buf.add(208)
+    // mov rdx, rcx
+    code_buf.add(72); code_buf.add(137); code_buf.add(202)
+    // mov rcx, r12 (hStdOut sauvegardé dans r12)
+    code_buf.add(76); code_buf.add(137); code_buf.add(225)
+    // lea r9, [rsp + 32]
+    code_buf.add(76); code_buf.add(141); code_buf.add(76); code_buf.add(36); code_buf.add(32)
+    // mov qword [rsp + 32], 0
+    code_buf.add(72); code_buf.add(199); code_buf.add(68); code_buf.add(36); code_buf.add(32); write_u32(code_buf, 0)
+    // mov qword [rsp + 40], 0
+    code_buf.add(72); code_buf.add(199); code_buf.add(68); code_buf.add(36); code_buf.add(40); write_u32(code_buf, 0)
+    // call [rip + disp_WriteFile]
+    var cur_w = TEXT_RVA + code_buf.length()
+    var disp_w = IAT_WRITE - (cur_w + 6)
+    code_buf.add(255); code_buf.add(21); write_u32(code_buf, disp_w)
+    // add rsp, 48; pop rbp; ret
+    code_buf.add(72); code_buf.add(131); code_buf.add(196); code_buf.add(48)
+    code_buf.add(93)
+    code_buf.add(195)
+
+    // [Helper 2] rt_print_crlf
+    var rt_print_crlf_offset = code_buf.length()
+    // push rbp; mov rbp, rsp; sub rsp, 32
+    code_buf.add(85)
+    code_buf.add(72); code_buf.add(137); code_buf.add(229)
+    code_buf.add(72); code_buf.add(131); code_buf.add(236); code_buf.add(32)
+    // lea rcx, [rip + crlf_str] -> patch plus bas
+    var crlf_lea_pos = code_buf.length()
+    code_buf.add(72); code_buf.add(141); code_buf.add(13); write_u32(code_buf, 0)
+    // mov edx, 2
+    code_buf.add(186); write_u32(code_buf, 2)
+    // call rt_print_str
+    var disp_call_ps = rt_print_str_offset - (code_buf.length() + 5)
+    code_buf.add(232); write_u32(code_buf, disp_call_ps)
+    // add rsp, 32; pop rbp; ret
+    code_buf.add(72); code_buf.add(131); code_buf.add(196); code_buf.add(32)
+    code_buf.add(93); code_buf.add(195)
+
+    // [Helper 3] rt_print_int(rcx = signed 64-bit int)
+    var rt_print_int_offset = code_buf.length()
+    // push rbp; mov rbp, rsp; sub rsp, 64
+    code_buf.add(85)
+    code_buf.add(72); code_buf.add(137); code_buf.add(229)
+    code_buf.add(72); code_buf.add(131); code_buf.add(236); code_buf.add(64)
+    // push rbx; push r13; push rdi; push rsi
+    code_buf.add(83)
+    code_buf.add(65); code_buf.add(85)
+    code_buf.add(87)
+    code_buf.add(86)
+
+    // mov rax, rcx
+    code_buf.add(72); code_buf.add(137); code_buf.add(200)
+    // lea rdi, [rbp - 1]
+    code_buf.add(72); code_buf.add(141); code_buf.add(125); code_buf.add(255)
+    // mov byte [rdi], 0
+    code_buf.add(198); code_buf.add(7); code_buf.add(0)
+    // xor r13d, r13d (len = 0)
+    code_buf.add(69); code_buf.add(49); code_buf.add(237)
+
+    // test rax, rax
+    code_buf.add(72); code_buf.add(133); code_buf.add(192)
+    // jns .pos (+18)
+    code_buf.add(121); code_buf.add(18)
+    // neg rax
+    code_buf.add(72); code_buf.add(247); code_buf.add(216)
+    // mov esi, 1 (is_negative = 1)
+    code_buf.add(190); write_u32(code_buf, 1)
+    // jmp .div_loop (+7)
+    code_buf.add(235); code_buf.add(7)
+    // .pos:
+    // mov esi, 0
+    code_buf.add(190); write_u32(code_buf, 0)
+
+    // .div_loop:
+    var div_loop_offset = code_buf.length()
+    // mov rbx, 10
+    code_buf.add(72); code_buf.add(199); code_buf.add(195); write_u32(code_buf, 10)
+    // xor edx, edx
+    code_buf.add(49); code_buf.add(210)
+    // div rbx
+    code_buf.add(72); code_buf.add(247); code_buf.add(243)
+    // add dl, 48 ('0')
+    code_buf.add(128); code_buf.add(194); code_buf.add(48)
+    // dec rdi
+    code_buf.add(72); code_buf.add(255); code_buf.add(207)
+    // mov [rdi], dl
+    code_buf.add(136); code_buf.add(23)
+    // inc r13
+    code_buf.add(73); code_buf.add(255); code_buf.add(197)
+    // test rax, rax
+    code_buf.add(72); code_buf.add(133); code_buf.add(192)
+    // jnz .div_loop
+    var jnz_disp = div_loop_offset - (code_buf.length() + 2)
+    code_buf.add(117); code_buf.add((256 + jnz_disp) % 256)
+
+    // test esi, esi
+    code_buf.add(133); code_buf.add(246)
+    // jz .done_sign (+10)
+    code_buf.add(116); code_buf.add(10)
+    // dec rdi
+    code_buf.add(72); code_buf.add(255); code_buf.add(207)
+    // mov byte [rdi], 45 ('-')
+    code_buf.add(198); code_buf.add(7); code_buf.add(45)
+    // inc r13
+    code_buf.add(73); code_buf.add(255); code_buf.add(197)
+
+    // .done_sign:
+    // mov rcx, rdi
+    code_buf.add(72); code_buf.add(137); code_buf.add(249)
+    // mov rdx, r13
+    code_buf.add(76); code_buf.add(137); code_buf.add(234)
+    // call rt_print_str
+    var disp_call_ps2 = rt_print_str_offset - (code_buf.length() + 5)
+    code_buf.add(232); write_u32(code_buf, disp_call_ps2)
+
+    // pop rsi; pop rdi; pop r13; pop rbx
+    code_buf.add(94)
+    code_buf.add(95)
+    code_buf.add(65); code_buf.add(93)
+    code_buf.add(91)
+    // mov rsp, rbp; pop rbp; ret
+    code_buf.add(72); code_buf.add(137); code_buf.add(236)
+    code_buf.add(93)
+    code_buf.add(195)
+
+    // ==================== POINT D'ENTRÉE (MAIN) ====================
+    var main_offset = code_buf.length()
+    // Patcher le saut inconditionnel du début
+    var main_disp = main_offset - (jmp_main_pos + 4)
+    patch_u32(code_buf, jmp_main_pos, main_disp)
+
+    // sub rsp, 56
+    code_buf.add(72); code_buf.add(131); code_buf.add(236); code_buf.add(56)
+
+    // 1. GetStdHandle(-11)
+    code_buf.add(185); write_u32(code_buf, 4294967285)
+    var cur_std = TEXT_RVA + code_buf.length()
+    var disp_std = IAT_STD - (cur_std + 6)
+    code_buf.add(255); code_buf.add(21); write_u32(code_buf, disp_std)
+    // mov r12, rax
+    code_buf.add(73); code_buf.add(137); code_buf.add(196)
+
+    // 2. Afficher Message de bienvenue
+    // lea rcx, [rip + hello_msg]
+    var hello_lea_pos = code_buf.length()
+    code_buf.add(72); code_buf.add(141); code_buf.add(13); write_u32(code_buf, 0)
+    var hello_msg = "=== Gran Pure Machine Engine v2.0 ===\r\n"
+    code_buf.add(186); write_u32(code_buf, hello_msg.length())
+    var disp_c1 = rt_print_str_offset - (code_buf.length() + 5)
+    code_buf.add(232); write_u32(code_buf, disp_c1)
+
+    // 3. Afficher un entier positif : 2026
+    // mov rcx, 2026
+    code_buf.add(72); code_buf.add(199); code_buf.add(193); write_u32(code_buf, 2026)
+    var disp_ci1 = rt_print_int_offset - (code_buf.length() + 5)
+    code_buf.add(232); write_u32(code_buf, disp_ci1)
+    // CRLF
+    var disp_crlf1 = rt_print_crlf_offset - (code_buf.length() + 5)
+    code_buf.add(232); write_u32(code_buf, disp_crlf1)
+
+    // 4. Afficher un entier négatif : -42
+    // mov rcx, -42 (en 64-bit : 0xFFFFFFFFFFFFFFD6 -> mov rcx, 42; neg rcx)
+    code_buf.add(72); code_buf.add(199); code_buf.add(193); write_u32(code_buf, 42)
+    code_buf.add(72); code_buf.add(247); code_buf.add(217) // neg rcx
+    var disp_ci2 = rt_print_int_offset - (code_buf.length() + 5)
+    code_buf.add(232); write_u32(code_buf, disp_ci2)
+    // CRLF
+    code_buf.add(232); write_u32(code_buf, disp_crlf1)
+
+    // 5. ExitProcess(0)
+    code_buf.add(49); code_buf.add(201) // xor ecx, ecx
+    var cur_exit = TEXT_RVA + code_buf.length()
+    var disp_exit = IAT_EXIT - (cur_exit + 6)
+    code_buf.add(255); code_buf.add(21); write_u32(code_buf, disp_exit)
+
+    // Constantes textuelles
+    var crlf_rva = TEXT_RVA + code_buf.length()
+    write_str(code_buf, "\r\n")
+
+    var hello_rva = TEXT_RVA + code_buf.length()
+    write_str(code_buf, hello_msg)
+
+    // Patcher les LEA
+    var disp_crlf_lea = crlf_rva - (TEXT_RVA + crlf_lea_pos + 7)
+    patch_u32(code_buf, crlf_lea_pos + 3, disp_crlf_lea)
+
+    var disp_hello_lea = hello_rva - (TEXT_RVA + hello_lea_pos + 7)
+    patch_u32(code_buf, hello_lea_pos + 3, disp_hello_lea)
+
+    // Assembler .text
+    var ci = 0
+    while ci < code_buf.length():
+        buf.add(code_buf[ci])
+        ci += 1
+    pad_to(buf, FILE_ALIGNMENT * 2)
+
+    // ==================== DONNÉES D'IMPORT (.idata) ====================
+    var idata_start = buf.length()
+
+    // IDT (kernel32.dll)
+    write_u32(buf, IDATA_RVA + 80)  // ILT
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    write_u32(buf, IDATA_RVA + 240) // Name
+    write_u32(buf, IDATA_RVA + 160) // IAT
+
+    // Null IDT
+    write_u32(buf, 0); write_u32(buf, 0); write_u32(buf, 0); write_u32(buf, 0); write_u32(buf, 0)
+
+    pad_to(buf, idata_start + 80)
+    // ILT
+    write_u64(buf, IDATA_RVA + 288, 0) // ExitProcess
+    write_u64(buf, IDATA_RVA + 304, 0) // GetStdHandle
+    write_u64(buf, IDATA_RVA + 320, 0) // WriteFile
+    write_u64(buf, 0, 0)
+
+    pad_to(buf, idata_start + 160)
+    // IAT
+    write_u64(buf, IDATA_RVA + 288, 0)
+    write_u64(buf, IDATA_RVA + 304, 0)
+    write_u64(buf, IDATA_RVA + 320, 0)
+    write_u64(buf, 0, 0)
+
+    pad_to(buf, idata_start + 240)
+    write_str_z(buf, "kernel32.dll")
+
+    pad_to(buf, idata_start + 288)
+    write_u16(buf, 0); write_str_z(buf, "ExitProcess")
+
+    pad_to(buf, idata_start + 304)
+    write_u16(buf, 0); write_str_z(buf, "GetStdHandle")
+
+    pad_to(buf, idata_start + 320)
+    write_u16(buf, 0); write_str_z(buf, "WriteFile")
+
+    pad_to(buf, idata_start + FILE_ALIGNMENT)
+
+    return file_write_bytes(output_file, buf)
+
+gran:
+    print("Start building test PE...")
+    var ok = build_test_pe("test_runtime.exe")
+    if ok:
+        print("[OK] test_runtime.exe genere avec succes !")
+    else:
+        print("[ERREUR] Echec d'ecriture")
+

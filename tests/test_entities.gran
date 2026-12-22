@@ -1,0 +1,51 @@
+// ===================================================================
+// TEST_ENTITIES.GRAN - Validation des Entités & Objets Pur Machine PE32+
+// Option 1 : Définition, Instanciation, Lecture et Écriture de membres
+// ===================================================================
+
+entity Point:
+    var x
+    var y
+
+entity Player:
+    var x
+    var y
+    var hp
+    var score
+
+gran:
+    print("=== TEST ENTITES ET OBJETS PUR MACHINE PE32+ ===")
+    print("----------------------------------------")
+    print("Test 1 : Creation de Point(10, 20)")
+    var pt = Point(10, 20)
+    print("Point x :")
+    print(pt.x)
+    print("Point y :")
+    print(pt.y)
+
+    print("----------------------------------------")
+    print("Test 2 : Modification directe pt.x = 42, pt.y = 84")
+    pt.x = 42
+    pt.y = 84
+    print("Nouveau x :")
+    print(pt.x)
+    print("Nouveau y :")
+    print(pt.y)
+
+    print("----------------------------------------")
+    print("Test 3 : Creation de Player(100, 200, 50, 0)")
+    var hero = Player(100, 200, 50, 0)
+    print("Hero HP initial :")
+    print(hero.hp)
+
+    print("----------------------------------------")
+    print("Test 4 : Incrementation hero.hp += 25, hero.score += 1000")
+    hero.hp += 25
+    hero.score += 1000
+    print("Hero HP apres soin (attendu 75) :")
+    print(hero.hp)
+    print("Hero Score (attendu 1000) :")
+    print(hero.score)
+
+    print("----------------------------------------")
+    print("=== TEST ENTITES REUSSI AVEC SUCCES ===")

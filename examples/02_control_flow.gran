@@ -1,0 +1,41 @@
+// Exemple 02 : Contrôle de flux dans Gran (.gran)
+// if / else, boucles while et intégration avec les Streams
+
+var joueur = "Arthur"
+var hp = 80
+var niveau = 3
+
+print("=== STATUT DU JOUEUR ===")
+if hp <= 0:
+    print(joueur + " est vaincu...")
+else if hp < 30:
+    print(joueur + " est en état critique ! (" + hp + " PV)")
+else:
+    print(joueur + " est en pleine forme avec " + hp + " PV !")
+
+// Boucle d'entraînement (while)
+print("\n=== ENTRAINEMENT DU HEROS ===")
+var tours = 0
+while tours < 3:
+    tours = tours + 1
+    hp = hp + 10
+    print("Tour d'entrainement " + tours + " : HP augmente a " + hp)
+
+print("Entrainement termine !")
+
+// Simulation de combat avec boucle et streams
+var monstres_pv = [30, 15, 60, 20]
+print("\n=== COMBAT CONTRE UNE MEUTE DE MONSTRES ===")
+print("Monstres initiaux :", monstres_pv)
+
+var tour_combat = 1
+while monstres_pv.filter(pv => pv > 0).count() > 0:
+    print("\n--- Tour de combat " + tour_combat + " ---")
+    // Le héros attaque tous les monstres encore vivants (-20 PV)
+    monstres_pv = monstres_pv.filter(pv => pv > 0).map(pv => pv - 20)
+    var en_vie = monstres_pv.filter(pv => pv > 0).count()
+    print("PV des survivants :", monstres_pv.filter(pv => pv > 0))
+    print("Nombre d'ennemis encore debout :", en_vie)
+    tour_combat = tour_combat + 1
+
+print("\nTous les monstres ont ete vaincus ! Victoire !")

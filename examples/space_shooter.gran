@@ -1,0 +1,255 @@
+// ==============================================================================
+//  GRAN ARCADE : SPACE SHOOTER 2D (60 FPS)
+//  Démonstration complète du Moteur 2D & Game Math Toolkit en Langage Gran (.gran)
+//  (Aucun héritage d'entité - Composition & Fonctions pures universelles)
+// ==============================================================================
+
+fn creer_joueur(x, y):
+    return {
+        "x": x,
+        "y": y,
+        "w": 36,
+        "h": 32,
+        "vitesse": 380,
+        "vies": 3,
+        "score": 0
+    }
+
+fn creer_laser(x, y):
+    return {
+        "x": x,
+        "y": y,
+        "w": 4,
+        "h": 14,
+        "vitesse_y": 650,
+        "actif": false
+    }
+
+fn creer_ennemi(x, y, points):
+    return {
+        "x": x,
+        "y": y,
+        "w": 32,
+        "h": 24,
+        "vitesse_x": 120,
+        "actif": true,
+        "points": points
+    }
+
+fn creer_etoile(x, y, vitesse):
+    return {
+        "x": x,
+        "y": y,
+        "vitesse": vitesse,
+        "taille": 2
+    }
+
+fn deplacer_joueur(joueur, dx, dy, dt):
+    joueur.x += dx * joueur.vitesse * dt
+    joueur.y += dy * joueur.vitesse * dt
+    // Clamping dans les limites de l'écran
+    joueur.x = clamp(joueur.x, 10, 754)
+    joueur.y = clamp(joueur.y, 60, 550)
+
+fn mettre_a_jour_laser(laser, dt):
+    if laser.actif:
+        laser.y -= laser.vitesse_y * dt
+        if laser.y < -20:
+            laser.actif = false
+
+fn mettre_a_jour_ennemi(ennemi, dt):
+    if ennemi.actif:
+        ennemi.x += ennemi.vitesse_x * dt
+        if ennemi.x <= 15 or ennemi.x >= 750:
+            ennemi.vitesse_x = -ennemi.vitesse_x
+            ennemi.y += 24
+
+gran:
+    var largeur = 800
+    var hauteur = 600
+    window_open("Gran Space Shooter 2D - 60 FPS Engine", largeur, hauteur)
+    set_target_fps(60)
+
+    print("==========================================================")
+    print("   GRAN SPACE SHOOTER 2D - NATIVE WINDOWS 64-BIT ENGINE   ")
+    print("==========================================================")
+    print("Contrôles :")
+    print("  - Gauche / Droite / Q / D : Déplacer le vaisseau")
+    print("  - Espace                 : Tirer un laser")
+    print("  - Echap                  : Quitter le jeu")
+    print("==========================================================")
+
+    var joueur = creer_joueur(382, 520)
+
+    // Pool de lasers pré-alloués (Gestion propre sans allocations continues)
+    var lasers = []
+    var i = 0
+    while i < 15:
+        lasers.add(creer_laser(0, 0))
+        i += 1
+
+    // Vague d'ennemis
+    var ennemis = []
+    var ligne = 0
+    while ligne < 3:
+        var col = 0
+        while col < 8:
+            var ex = 80 + col * 80
+            var ey = 80 + ligne * 45
+            var pts = (3 - ligne) * 100
+            ennemis.add(creer_ennemi(ex, ey, pts))
+            col += 1
+        ligne += 1
+
+    // Champ d'étoiles rétro en arrière-plan
+    var etoiles = []
+    var s_idx = 0
+    while s_idx < 40:
+        var sx = random(10, 790)
+        var sy = random(10, 590)
+        var spd = random(40, 160)
+        etoiles.add(creer_etoile(sx, sy, spd))
+        s_idx += 1
+
+    var cadence_tir = 0.18
+    var chrono_tir = 0.0
+
+    // --- BOUCLE DE JEU PRINCIPALE (60 FPS) ---
+    while window_is_open():
+        var dt = delta_time()
+        if dt > 0.05:
+            dt = 0.05
+
+        chrono_tir += dt
+
+        // 1. Quitter avec Echap
+        if is_key_down("ESCAPE"):
+            window_close()
+            break
+
+        // 2. Contrôles Joueur
+        var dx = 0
+        var dy = 0
+        if is_key_down("LEFT") or is_key_down("A") or is_key_down("Q"):
+            dx -= 1
+        if is_key_down("RIGHT") or is_key_down("D"):
+            dx += 1
+        if is_key_down("UP") or is_key_down("Z") or is_key_down("W"):
+            dy -= 1
+        if is_key_down("DOWN") or is_key_down("S"):
+            dy += 1
+
+        if dx != 0 or dy != 0:
+            deplacer_joueur(joueur, dx, dy, dt)
+
+        // 3. Tir de Lasers
+        if is_key_down("SPACE") and chrono_tir >= cadence_tir:
+            var l_idx = 0
+            while l_idx < lasers.length():
+                var laser = lasers[l_idx]
+                if not laser.actif:
+                    laser.x = joueur.x + (joueur.w / 2) - 2
+                    laser.y = joueur.y - 10
+                    laser.actif = true
+                    chrono_tir = 0.0
+                    play_sound_beep(980, 20)
+                    break
+                l_idx += 1
+
+        // 4. Mise à jour des Lasers
+        var l_update = 0
+        while l_update < lasers.length():
+            var cur_laser = lasers[l_update]
+            mettre_a_jour_laser(cur_laser, dt)
+            l_update += 1
+
+        // 5. Mise à jour des Ennemis & Détection de Collisions (AABB)
+        var ennemis_vivants = 0
+        var e_idx = 0
+        while e_idx < ennemis.length():
+            var e = ennemis[e_idx]
+            if e.actif:
+                ennemis_vivants += 1
+                mettre_a_jour_ennemi(e, dt)
+
+                // Test collision Laser vs Ennemi avec collision_rect
+                var l_check = 0
+                while l_check < lasers.length():
+                    var l = lasers[l_check]
+                    if l.actif and e.actif:
+                        if collision_rect(l.x, l.y, l.w, l.h, e.x, e.y, e.w, e.h):
+                            l.actif = false
+                            e.actif = false
+                            joueur.score += e.points
+                            play_sound_beep(320, 35)
+                    l_check += 1
+
+                // Test collision Ennemi vs Joueur
+                if e.actif and collision_rect(joueur.x, joueur.y, joueur.w, joueur.h, e.x, e.y, e.w, e.h):
+                    joueur.vies -= 1
+                    e.actif = false
+                    play_sound_beep(150, 80)
+            e_idx += 1
+
+        // Recharger une vague si tous les ennemis sont vaincus
+        if ennemis_vivants == 0:
+            var r_idx = 0
+            while r_idx < ennemis.length():
+                var re = ennemis[r_idx]
+                re.actif = true
+                re.y = random(60, 200)
+                r_idx += 1
+
+        // 6. Défilement des étoiles
+        var st_idx = 0
+        while st_idx < etoiles.length():
+            var star = etoiles[st_idx]
+            star.y += star.vitesse * dt
+            if star.y > 600:
+                star.y = 0
+                star.x = random(5, 795)
+            st_idx += 1
+
+        // ================= RENDU GRAPHIQUE 2D =================
+        // Effacer l'écran en noir spatial profond
+        draw_clear(rgb(8, 12, 24))
+
+        // Rendu des étoiles
+        var dr_star = 0
+        while dr_star < etoiles.length():
+            var s = etoiles[dr_star]
+            draw_rect_fill(s.x, s.y, s.taille, s.taille, rgb(180, 200, 255))
+            dr_star += 1
+
+        // Rendu des lasers (Cyan lumineux)
+        var dr_laser = 0
+        while dr_laser < lasers.length():
+            var l = lasers[dr_laser]
+            if l.actif:
+                draw_rect_fill(l.x, l.y, l.w, l.h, rgb(0, 240, 255))
+            dr_laser += 1
+
+        // Rendu des ennemis (Vaisseaux extraterrestres cramoisis)
+        var dr_enemy = 0
+        while dr_enemy < ennemis.length():
+            var en = ennemis[dr_enemy]
+            if en.actif:
+                draw_rect_fill(en.x, en.y, en.w, en.h, rgb(255, 50, 80))
+                draw_rect_fill(en.x + 6, en.y + 6, en.w - 12, en.h - 12, rgb(255, 180, 0))
+            dr_enemy += 1
+
+        // Rendu du vaisseau joueur (Bleu & Émeraude)
+        draw_rect_fill(joueur.x + 12, joueur.y, 12, joueur.h, rgb(0, 255, 200))
+        draw_rect_fill(joueur.x, joueur.y + 14, joueur.w, joueur.h - 14, rgb(40, 120, 255))
+        draw_rect_fill(joueur.x + 15, joueur.y + 24, 6, 6, rgb(255, 140, 0)) // Flamme réacteur
+
+        // HUD & Métriques
+        draw_rect_fill(0, 0, 800, 40, rgba(15, 20, 35, 200))
+        draw_text(20, 10, "SCORE: " + str(joueur.score), 20, rgb(255, 255, 255))
+        draw_text(340, 10, "VIES: " + str(joueur.vies), 20, rgb(255, 80, 80))
+        draw_text(660, 10, "FPS: " + str(round(fps())), 16, rgb(80, 255, 120))
+
+        // Mise à jour de la fenêtre et synchronisation verticale
+        window_update()
+
+    print("Partie terminée ! Score final :", joueur.score)

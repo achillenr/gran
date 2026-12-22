@@ -1,0 +1,125 @@
+// ===================================================================
+// RUNTIME_CORE.GRAN - Fonctions Fondamentales du Runtime en Gran Pur
+// Écrit entièrement en langage Gran (.gran)
+//
+// Ce module remplace les fonctions C standard (sprintf, atoi, strcat)
+// par des algorithmes implémentés directement en Gran pur.
+// ===================================================================
+
+// --- [1] CONVERSIONS NUMÉRIQUES SANS LIBC ---
+
+// Conversion d'un entier vers une chaîne ASCII (remplace sprintf / itoa)
+fn gran_int_to_str(n):
+    if n == 0:
+        return "0"
+
+    var s = ""
+    var is_neg = false
+    var num = n
+
+    if num < 0:
+        is_neg = true
+        num = -num
+
+    while num > 0:
+        var digit = num % 10
+        s = chr(48 + digit) + s
+        num = floor(num / 10)
+
+    if is_neg:
+        s = "-" + s
+    return s
+
+// Conversion d'une chaîne ASCII vers un entier (remplace atoi)
+fn gran_str_to_int(s):
+    var res = 0
+    var i = 0
+    var is_neg = false
+    var l = s.length()
+
+    if l > 0 and s[0] == "-":
+        is_neg = true
+        i = 1
+
+    while i < l:
+        var digit = ord(s[i]) - 48
+        if digit >= 0 and digit <= 9:
+            res = (res * 10) + digit
+        i += 1
+
+    if is_neg:
+        return -res
+    return res
+
+// --- [2] MANIPULATION DE CHAÎNES SANS STRLEN / STRCAT ---
+
+fn gran_str_repeat(s, count):
+    var res = ""
+    var i = 0
+    while i < count:
+        res = res + s
+        i += 1
+    return res
+
+fn gran_pad_left(s, total_width, pad_char):
+    var l = s.length()
+    if l >= total_width:
+        return s
+    var pad = gran_str_repeat(pad_char, total_width - l)
+    return pad + s
+
+fn gran_format_line(label, value):
+    return label + " : " + str(value) + "\r\n"
+
+// --- [3] TESTS DE VALIDATION DU RUNTIME CORE ---
+
+gran:
+    print("╔════════════════════════════════════════════════════════╗")
+    print("║     Test Runtime Core en Gran Pur (Zero LibC)          ║")
+    print("╚════════════════════════════════════════════════════════╝")
+
+    // 1. Test int_to_str
+    var s1 = gran_int_to_str(12345)
+    var ok1 = (s1 == "12345")
+    if ok1:
+        print("Test gran_int_to_str(12345) -> [" + s1 + "] : [OK]")
+    else:
+        print("Test gran_int_to_str(12345) -> [" + s1 + "] : [ECHEC]")
+
+    var s2 = gran_int_to_str(-987)
+    var ok2 = (s2 == "-987")
+    if ok2:
+        print("Test gran_int_to_str(-987) -> [" + s2 + "] : [OK]")
+    else:
+        print("Test gran_int_to_str(-987) -> [" + s2 + "] : [ECHEC]")
+
+    var s3 = gran_int_to_str(0)
+    var ok3 = (s3 == "0")
+    if ok3:
+        print("Test gran_int_to_str(0) -> [" + s3 + "] : [OK]")
+    else:
+        print("Test gran_int_to_str(0) -> [" + s3 + "] : [ECHEC]")
+
+    // 2. Test str_to_int
+    var n1 = gran_str_to_int("4567")
+    var ok4 = (n1 == 4567)
+    if ok4:
+        print("Test gran_str_to_int('4567') ->", n1, ": [OK]")
+    else:
+        print("Test gran_str_to_int('4567') ->", n1, ": [ECHEC]")
+
+    var n2 = gran_str_to_int("-42")
+    var ok5 = (n2 == -42)
+    if ok5:
+        print("Test gran_str_to_int('-42') ->", n2, ": [OK]")
+    else:
+        print("Test gran_str_to_int('-42') ->", n2, ": [ECHEC]")
+
+    // 3. Test formatage
+    var line = gran_format_line("Score Final", 9999)
+    print("Ligne formatee :\n" + line)
+
+    if ok1 and ok2 and ok3 and ok4 and ok5:
+        print("[SUCCES] Le runtime core en Gran pur est parfaitement operationnel !")
+    else:
+        print("[ERREUR] Un test de conversion a echoue")

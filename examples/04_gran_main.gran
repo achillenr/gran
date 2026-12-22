@@ -1,0 +1,56 @@
+// Exemple 04 : Structure canonique avec point d'entrée 'gran:'
+// Déclarations en haut (entity, on), puis exécution dans le bloc 'gran:'
+
+// 1. DÉFINITION DES ENTITÉS
+entity Guerrier:
+    var nom = "Arthur"
+    var hp = 100
+    var force = 25
+
+entity Dragon:
+    var nom = "Ignis"
+    var hp = 120
+    var souffle = 35
+
+// 2. LOGIQUE RÉACTIVE ET ÉVÉNEMENTS (ON)
+on Dragon blessure(dmg):
+    self.hp = self.hp - dmg
+    print("🔥 " + self.nom + " rugit et perd " + dmg + " PV ! (Reste : " + self.hp + " PV)")
+    if self.hp <= 0:
+        self.hp = 0
+        emit self.trepas()
+
+on Dragon trepas():
+    print("✨ Le grand " + self.nom + " s'effondre vaincu ! Le royaume est sauvé !")
+
+on Guerrier recoit_coup(dmg):
+    self.hp = self.hp - dmg
+    print("🛡 " + self.nom + " encaisse " + dmg + " dégâts ! (Reste : " + self.hp + " PV)")
+
+// 3. POINT D'ENTRÉE PRINCIPAL (GRAN:)
+gran:
+    print("==========================================")
+    print("   LANCEMENT DU JEU : L'ASSAUT DU DRAGON  ")
+    print("==========================================")
+
+    var heros = Guerrier()
+    var boss = Dragon()
+
+    print("Le brave " + heros.nom + " affronte le terrible " + boss.nom + " !")
+
+    // Attaque du héros avec dégâts aléatoires
+    var frappe = random(20, heros.force + 15)
+    print("\n" + heros.nom + " charge avec son épée !")
+    emit boss.blessure(frappe)
+
+    // Contre-attaque du dragon
+    print("\n" + boss.nom + " crache une gerbe de flammes !")
+    emit heros.recoit_coup(30)
+
+    // Coup de grâce
+    print("\n" + heros.nom + " porte le coup final !")
+    emit boss.blessure(100)
+
+    var en_vie? = heros.hp > 0
+    print("\nVictoire du héros :", en_vie?)
+    print("Fin de l'aventure Gran.")

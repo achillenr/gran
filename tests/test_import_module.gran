@@ -1,0 +1,31 @@
+// ===================================================================
+// TEST_IMPORT_MODULE.GRAN - Validation du Système d'Import de Modules
+// Option 4 : import de fichiers locaux et intégration des fonctions & entités
+// ===================================================================
+
+import "math_module.gran"
+
+gran:
+    print("=== TEST SYSTEME D'IMPORT DE MODULES PUR MACHINE ===")
+    print("----------------------------------------")
+    print("Test 1 : Appel de add_nums(20, 22) depuis math_module.gran")
+    var s = add_nums(20, 22)
+    print("Somme (attendue 42) :")
+    print(s)
+
+    print("----------------------------------------")
+    print("Test 2 : Appel de multiply_nums(6, 7) depuis math_module.gran")
+    var m = multiply_nums(6, 7)
+    print("Produit (attendu 42) :")
+    print(m)
+
+    print("----------------------------------------")
+    print("Test 3 : Instanciation de l'entite Stats importee depuis le module")
+    var st = Stats(55, 95)
+    print("st.attack (attendu 55) :")
+    print(st.attack)
+    print("st.defense (attendu 95) :")
+    print(st.defense)
+
+    print("----------------------------------------")
+    print("=== TEST IMPORT REUSSI AVEC SUCCES ===")

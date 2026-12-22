@@ -1,0 +1,202 @@
+// ===================================================================
+// TEST_CORE.GRAN - Suite d'assertions complète 100 % en Gran (v2.0)
+// ===================================================================
+
+entity Box:
+    var val
+
+entity Vec2:
+    var x
+    var y
+
+entity Rect:
+    var x
+    var y
+    var w
+    var h
+
+entity Player:
+    var nom
+    var hp
+
+    fn heal(self, amount):
+        self.hp += amount
+
+    fn is_alive(self):
+        return self.hp > 0
+
+fn check(label, actual, expected):
+    if actual == expected:
+        return 0
+    print("[ECHEC]", label, "attendu:", expected, "obtenu:", actual)
+    return 1
+
+fn fact(n):
+    if n <= 1:
+        return 1
+    return n * fact(n - 1)
+
+fn clamp_i(v, lo, hi):
+    if v < lo:
+        return lo
+    if v > hi:
+        return hi
+    return v
+
+fn dist_sq(p1, p2):
+    var dx = p2.x - p1.x
+    var dy = p2.y - p1.y
+    return dx * dx + dy * dy
+
+fn rect_overlap(r1, r2):
+    return (r1.x < r2.x + r2.w) and (r1.x + r1.w > r2.x) and (r1.y < r2.y + r2.h) and (r1.y + r1.h > r2.y)
+
+fn test_arithmetic():
+    const MAX = 100
+    var a = 15
+    var b = 20
+    var err = 0
+    err += check("add_mul", a + b * 2, 55)
+    err += check("div", 23 / 5, 4)
+    err += check("mod", 23 % 5, 3)
+    err += check("neg", -a, -15)
+    err += check("const", MAX + a, 115)
+    return err
+
+fn test_logic_and_if():
+    var hp = 35
+    var tag = 0
+    var err = 0
+    if hp <= 0:
+        tag = 1
+    elif hp < 50 and hp > 0:
+        tag = 2
+    else:
+        tag = 3
+    err += check("elif", tag, 2)
+    err += check("and_11", 1 and 1, 1)
+    err += check("and_10", 1 and 0, 0)
+    err += check("or_01", 0 or 1, 1)
+    err += check("or_00", 0 or 0, 0)
+    err += check("not_0", not 0, 1)
+    err += check("not_5", not 5, 0)
+    err += check("cmp_lt", 3 < 5, 1)
+    err += check("cmp_gte", 5 >= 5, 1)
+    err += check("cmp_neq", 4 != 5, 1)
+    return err
+
+fn test_loops():
+    var i = 0
+    var sum_w = 0
+    var err = 0
+    while i < 10:
+        i++
+        if i == 3:
+            continue
+        if i > 5:
+            break
+        sum_w += i
+    err += check("while_break_cont", sum_w, 12)
+
+    var nums = [1, 2, 3, 4, 5, 6]
+    var sum_f = 0
+    for n in nums:
+        if n == 3:
+            continue
+        if n > 5:
+            break
+        sum_f += n
+    err += check("for_in_break_cont", sum_f, 12)
+    return err
+
+fn test_recursion():
+    return check("fact_6", fact(6), 720)
+
+fn test_compound_ops():
+    var a = 10
+    a += 5
+    a -= 3
+    a *= 2
+    a /= 4
+    a %= 5
+    a++
+    a--
+    var err = 0
+    err += check("compound_var", a, 1)
+
+    var b = Box(100)
+    b.val -= 25
+    err += check("compound_member", b.val, 75)
+
+    var tab = [10, 20]
+    tab[0] += 5
+    tab[1]--
+    err += check("compound_idx0", tab[0], 15)
+    err += check("compound_idx1", tab[1], 19)
+    return err
+
+fn test_strings():
+    var hero = "SuperGran"
+    var hp = 100
+    var msg = hero + " a " + str(hp) + " PV"
+    var err = 0
+    err += check("str_len", msg.length(), 18)
+    err += check("str_eq", msg == "SuperGran a 100 PV", 1)
+    err += check("str_neq", hero != "Autre", 1)
+    return err
+
+fn test_lists_and_dicts():
+    var items = [10, 20, 30]
+    items.add(40)
+    items[1] = 99
+    var err = 0
+    err += check("list_first", items.first(), 10)
+    err += check("list_idx1", items[1], 99)
+    err += check("list_last", items.last(), 40)
+    err += check("list_len", items.length(), 4)
+
+    var stats = { "force": 18, "agilite": 14, "or": 250 }
+    stats["or"] += 50
+    stats["mana"] = 40
+    err += check("dict_get", stats["force"], 18)
+    err += check("dict_add_eq", stats["or"], 300)
+    err += check("dict_has", stats.contains("mana"), 1)
+    err += check("dict_miss", stats.contains("luck"), 0)
+    stats.remove("agilite")
+    err += check("dict_len", stats.length(), 3)
+    return err
+
+fn test_entities_and_game_math():
+    var p0 = Vec2(0, 0)
+    var p1 = Vec2(6, 8)
+    var r1 = Rect(0, 0, 10, 10)
+    var r2 = Rect(5, 5, 10, 10)
+    var r3 = Rect(20, 20, 5, 5)
+    var p = Player("Arthur", 60)
+    p.heal(25)
+
+    var err = 0
+    err += check("clamp_hi", clamp_i(25, 0, 10), 10)
+    err += check("clamp_lo", clamp_i(-5, 0, 10), 0)
+    err += check("dist_sq", dist_sq(p0, p1), 100)
+    err += check("rect_hit", rect_overlap(r1, r2), 1)
+    err += check("rect_miss", rect_overlap(r1, r3), 0)
+    err += check("entity_hp", p.hp, 85)
+    err += check("entity_alive", p.is_alive(), 1)
+    return err
+
+gran:
+    var total_err = 0
+    total_err += test_arithmetic()
+    total_err += test_logic_and_if()
+    total_err += test_loops()
+    total_err += test_recursion()
+    total_err += test_compound_ops()
+    total_err += test_strings()
+    total_err += test_lists_and_dicts()
+    total_err += test_entities_and_game_math()
+
+    if total_err == 0:
+        print("[OK] TOUS LES TESTS CORE REUSSIS")
+    else:
+        print("[ECHEC] Nombre d'erreurs :", total_err)

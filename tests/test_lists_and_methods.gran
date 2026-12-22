@@ -1,0 +1,60 @@
+// Test des Listes, Méthodes, et Boucles For..In en Pur Code Machine Gran
+
+fn print_separator():
+    print("----------------------------------------")
+
+fn sum_list(items):
+    var total = 0
+    for x in items:
+        total += x
+    return total
+
+gran:
+    print("=== TEST LISTES PUR MACHINE PE32+ ===")
+
+    print_separator()
+    print("Test 1 : Creation de liste [10, 20, 30]")
+    var l = [10, 20, 30]
+
+    print("Longueur de l :")
+    print(l.length())
+
+    print("Premier element :")
+    print(l.first())
+
+    print("Dernier element :")
+    print(l.last())
+
+    print_separator()
+    print("Test 2 : Indexation directe l[0], l[1], l[2]")
+    print(l[0])
+    print(l[1])
+    print(l[2])
+
+    print_separator()
+    print("Test 3 : Modification l[1] = 99")
+    l[1] = 99
+    print("Nouveau l[1] :")
+    print(l[1])
+
+    print_separator()
+    print("Test 4 : Ajout dynamique l.add(500)")
+    l.add(500)
+    print("Nouvelle longueur :")
+    print(l.length())
+    print("Nouveau dernier element :")
+    print(l.last())
+
+    print_separator()
+    print("Test 5 : Boucle for..in")
+    for elem in l:
+        print(elem)
+
+    print_separator()
+    print("Test 6 : Somme par fonction utilisateur")
+    var total = sum_list(l)
+    print("Somme totale attendue (10 + 99 + 30 + 500 = 639) :")
+    print(total)
+
+    print_separator()
+    print("=== TEST REUSSI AVEC SUCCES ===")

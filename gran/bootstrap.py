@@ -1,0 +1,272 @@
+"""
+Stage-0 Python bootstrap interpreter for Gran.
+
+Executes gran_compiler.gran or gran_direct_compiler.gran directly from source
+using the Python lexer/parser so that gran.exe and gran_direct.exe can be built
+from a clean source checkout with no precompiled binaries.
+"""
+import math
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List
+
+from gran import ast_nodes as ast
+from gran.lexer import Lexer
+from gran.parser import Parser
+
+
+class _Return(Exception):
+    def __init__(self, value: Any):
+        self.value = value
+
+
+class _Break(Exception):
+    pass
+
+
+class _Continue(Exception):
+    pass
+
+
+class _Env:
+    def __init__(self, parent=None):
+        self.parent = parent
+        self.values: Dict[str, Any] = {}
+
+    def define(self, name: str, val: Any):
+        self.values[name] = val
+
+    def get(self, name: str) -> Any:
+        cur = self
+        while cur is not None:
+            if name in cur.values:
+                return cur.values[name]
+            cur = cur.parent
+        raise NameError(f"Undefined variable: {name}")
+
+    def set(self, name: str, val: Any):
+        cur = self
+        while cur is not None:
+            if name in cur.values:
+                cur.values[name] = val
+                return
+            cur = cur.parent
+        self.values[name] = val
+
+
+def _gran_str(v: Any) -> str:
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v)
+
+
+def _truthy(v: Any) -> bool:
+    return bool(v)
+
+
+class BootstrapInterpreter:
+    def __init__(self, argv: List[str]):
+        self.globals = _Env()
+        self.functions: Dict[str, ast.FnDecl] = {}
+        self.globals.define("args", list(argv))
+        self.builtins = {
+            "str": lambda x: _gran_str(x),
+            "ord": lambda s: ord(s[0]) if s else 0,
+            "floor": lambda x: math.floor(x),
+            "file_exists": lambda p: Path(str(p)).exists(),
+            "file_read": lambda p: Path(str(p)).read_text(encoding="utf-8", errors="replace"),
+            "file_write": self._file_write,
+            "file_write_bytes": self._file_write_bytes,
+            "file_remove": self._file_remove,
+            "system": lambda cmd: subprocess.run(str(cmd), shell=True).returncode,
+        }
+
+    @staticmethod
+    def _file_write(path: str, text: str) -> bool:
+        Path(str(path)).write_text(str(text), encoding="utf-8")
+        return True
+
+    @staticmethod
+    def _file_write_bytes(path: str, data: List[int]) -> bool:
+        Path(str(path)).write_bytes(bytes(int(b) & 0xFF for b in data))
+        return True
+
+    @staticmethod
+    def _file_remove(path: str) -> bool:
+        try:
+            os.remove(str(path))
+            return True
+        except OSError:
+            return False
+
+    def run_file(self, source_path: Path) -> int:
+        source = source_path.read_text(encoding="utf-8")
+        tokens = Lexer(source).tokenize()
+        program = Parser(tokens, source).parse()
+        for stmt in program.statements:
+            if isinstance(stmt, ast.FnDecl):
+                self.functions[stmt.name] = stmt
+        for stmt in program.statements:
+            if isinstance(stmt, ast.FnDecl):
+                continue
+            if isinstance(stmt, ast.GranMainStmt):
+                try:
+                    self._exec(stmt.body, _Env(self.globals))
+                except _Return as r:
+                    return int(r.value) if isinstance(r.value, (int, float)) else 0
+            else:
+                self._exec(stmt, self.globals)
+        return 0
+
+    def _exec(self, node: Any, env: _Env):
+        if isinstance(node, ast.Block):
+            for s in node.statements:
+                self._exec(s, env)
+        elif isinstance(node, ast.VarDecl):
+            val = self._eval(node.initializer, env) if node.initializer is not None else None
+            env.define(node.name, val)
+        elif isinstance(node, ast.ConstDecl):
+            env.define(node.name, self._eval(node.value, env))
+        elif isinstance(node, ast.AssignStmt):
+            val = self._eval(node.value, env)
+            if isinstance(node.target, ast.Identifier):
+                env.set(node.target.name, val)
+            elif isinstance(node.target, ast.IndexAccess):
+                obj = self._eval(node.target.object, env)
+                idx = self._eval(node.target.index, env)
+                obj[int(idx) if isinstance(obj, list) else idx] = val
+            else:
+                raise RuntimeError(f"Unsupported assignment target: {type(node.target).__name__}")
+        elif isinstance(node, ast.PrintStmt):
+            print(" ".join(_gran_str(self._eval(e, env)) for e in node.expressions))
+        elif isinstance(node, ast.ExprStmt):
+            self._eval(node.expr, env)
+        elif isinstance(node, ast.IfStmt):
+            if _truthy(self._eval(node.condition, env)):
+                self._exec(node.then_branch, _Env(env))
+            elif node.else_branch is not None:
+                self._exec(node.else_branch, _Env(env))
+        elif isinstance(node, ast.WhileStmt):
+            while _truthy(self._eval(node.condition, env)):
+                try:
+                    self._exec(node.body, _Env(env))
+                except _Break:
+                    break
+                except _Continue:
+                    continue
+        elif isinstance(node, ast.ReturnStmt):
+            val = self._eval(node.value, env) if node.value is not None else None
+            raise _Return(val)
+        elif isinstance(node, ast.BreakStmt):
+            raise _Break()
+        elif isinstance(node, ast.ContinueStmt):
+            raise _Continue()
+        else:
+            raise RuntimeError(f"Unsupported statement: {type(node).__name__}")
+
+    def _eval(self, node: Any, env: _Env) -> Any:
+        if isinstance(node, ast.Literal):
+            return node.value
+        if isinstance(node, ast.Identifier):
+            return env.get(node.name)
+        if isinstance(node, ast.ListLiteral):
+            return [self._eval(e, env) for e in node.elements]
+        if isinstance(node, ast.MapLiteral):
+            return {self._eval(k, env): self._eval(v, env) for k, v in zip(node.keys, node.values)}
+        if isinstance(node, ast.UnaryOp):
+            v = self._eval(node.operand, env)
+            return (-v) if node.op == "-" else (not _truthy(v))
+        if isinstance(node, ast.BinaryOp):
+            if node.op == "and":
+                return _truthy(self._eval(node.left, env)) and _truthy(self._eval(node.right, env))
+            if node.op == "or":
+                return _truthy(self._eval(node.left, env)) or _truthy(self._eval(node.right, env))
+            l, r = self._eval(node.left, env), self._eval(node.right, env)
+            if node.op == "+":
+                return (_gran_str(l) + _gran_str(r)) if (isinstance(l, str) or isinstance(r, str)) else (l + r)
+            if node.op == "-": return l - r
+            if node.op == "*": return l * r
+            if node.op == "/": return l / r
+            if node.op == "%": return l % r
+            if node.op == "==": return l == r
+            if node.op == "!=": return l != r
+            if node.op == "<": return l < r
+            if node.op == "<=": return l <= r
+            if node.op == ">": return l > r
+            if node.op == ">=": return l >= r
+            raise RuntimeError(f"Unsupported operator: {node.op}")
+        if isinstance(node, ast.IndexAccess):
+            obj = self._eval(node.object, env)
+            idx = self._eval(node.index, env)
+            if isinstance(obj, dict):
+                return obj.get(idx, None)
+            return obj[int(idx)]
+        if isinstance(node, ast.SliceExpr):
+            obj = self._eval(node.object, env)
+            s = int(self._eval(node.start, env)) if node.start is not None else None
+            e = int(self._eval(node.end, env)) if node.end is not None else None
+            return obj[s:e]
+        if isinstance(node, ast.CallExpr):
+            args = [self._eval(a, env) for a in node.args]
+            if isinstance(node.callee, ast.Identifier):
+                name = node.callee.name
+                if name in self.builtins:
+                    return self.builtins[name](*args)
+                if name in self.functions:
+                    fn = self.functions[name]
+                    fenv = _Env(self.globals)
+                    for p, v in zip(fn.params, args):
+                        fenv.define(p, v)
+                    try:
+                        self._exec(fn.body, fenv)
+                    except _Return as ret:
+                        return ret.value
+                    return None
+                raise NameError(f"Unknown function: {name}")
+            if isinstance(node.callee, ast.MemberAccess):
+                obj = self._eval(node.callee.object, env)
+                m = node.callee.member
+                if m == "length": return len(obj)
+                if m == "add": obj.append(args[0]); return None
+                if m == "last": return obj[-1]
+                if m == "first": return obj[0]
+                if m == "remove": return obj.pop(int(args[0])) if isinstance(obj, list) else obj.pop(args[0], None)
+                if m == "contains": return (args[0] in obj)
+                if m == "replace": return obj.replace(str(args[0]), str(args[1]))
+                if m == "join": return str(args[0]).join(_gran_str(x) for x in obj)
+                if m == "to_upper": return obj.upper()
+                raise AttributeError(f"Unsupported method: {m}")
+        raise RuntimeError(f"Unsupported expression: {type(node).__name__}")
+
+
+def run_gran_script(script_path: Path, script_args: List[str]) -> int:
+    interp = BootstrapInterpreter([str(script_path)] + script_args)
+    return interp.run_file(script_path)
+
+
+def bootstrap_compilers(repo_root: Path) -> None:
+    """Build gran.exe (Stage-0 C backend) and gran_direct.exe (native PE32+ x86-64)."""
+    orig_cwd = os.getcwd()
+    try:
+        os.chdir(repo_root)
+        rc = run_gran_script(repo_root / "gran_compiler.gran", ["gran_compiler.gran", "-o", "gran.exe"])
+        if rc != 0:
+            raise RuntimeError(f"Stage-0 bootstrap of gran.exe failed (exit {rc})")
+        res = subprocess.run([str(repo_root / "gran.exe"), "gran_direct_compiler.gran", "-o", "gran_direct.exe"])
+        if res.returncode != 0:
+            raise RuntimeError(f"Compilation of gran_direct.exe failed (exit {res.returncode})")
+    finally:
+        os.chdir(orig_cwd)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        bootstrap_compilers(Path(__file__).resolve().parent.parent)
+    else:
+        sys.exit(run_gran_script(Path(sys.argv[1]), sys.argv[2:]))

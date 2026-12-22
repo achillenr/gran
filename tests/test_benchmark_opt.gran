@@ -1,0 +1,22 @@
+// ===================================================================
+// TEST_BENCHMARK_OPT.GRAN - Mesure de performance des optimisations
+// 1 000 000 d'itérations avec arithmétique directe et intrinsèques inlinées
+// ===================================================================
+
+gran:
+    print("=== BENCHMARK OPTIMISATIONS PUR MACHINE ===")
+    var list = [10, 20, 30]
+    var i = 0
+    var sum = 0
+
+    while i < 1000000:
+        sum += 1
+        if i < list.length():
+            sum += list.first()
+        i += 1
+
+    print("Iterations boucle (attendu 1000000) :")
+    print(i)
+    print("Somme totale calculee :")
+    print(sum)
+    print("=== BENCHMARK TERMINE AVEC SUCCES ===")

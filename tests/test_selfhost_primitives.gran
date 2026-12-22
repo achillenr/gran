@@ -1,0 +1,63 @@
+// ===================================================================
+// TEST_SELFHOST_PRIMITIVES.GRAN - Validation des primitives Self-Hosting
+// 1) args[] (GetCommandLineA)
+// 2) file_write, file_exists, file_read, file_write_bytes
+// 3) s[i], s[a:b], s[:b], s[a:], ord(s), s.replace(old, new)
+// 4) list.remove(idx)
+// ===================================================================
+
+fn check(label, actual, expected):
+    if actual == expected:
+        return 0
+    print("[ECHEC]", label, "attendu:", expected, "obtenu:", actual)
+    return 1
+
+gran:
+    var err = 0
+
+    // 1. Arguments CLI
+    err += check("args_len", args.length() >= 1, 1)
+    var exe_name = args[0]
+    err += check("args_0_len", exe_name.length() > 0, 1)
+
+    // 2. I/O Fichiers texte et binaire
+    var txt_path = "tests/_tmp_io.txt"
+    var ok_w = file_write(txt_path, "Gran v2.0 SelfHost!")
+    err += check("file_write", ok_w, 1)
+    err += check("file_exists", file_exists(txt_path), 1)
+    err += check("file_missing", file_exists("tests/_inexistant_xyz_.txt"), 0)
+    var content = file_read(txt_path)
+    err += check("file_read", content == "Gran v2.0 SelfHost!", 1)
+
+    var bin_path = "tests/_tmp_bytes.bin"
+    var ok_wb = file_write_bytes(bin_path, [65, 66, 67])
+    err += check("file_write_bytes", ok_wb, 1)
+    var bin_as_str = file_read(bin_path)
+    err += check("file_read_bin", bin_as_str == "ABC", 1)
+
+    // 3. Chaines : indexation, slicing, ord, replace
+    var s = "Hello Gran World"
+    err += check("str_idx", s[6] == "G", 1)
+    err += check("str_slice", s[6:10] == "Gran", 1)
+    err += check("str_slice_prefix", s[:5] == "Hello", 1)
+    err += check("str_slice_suffix", s[11:] == "World", 1)
+    err += check("ord_A", ord("ABC"), 65)
+    var rep = s.replace("Gran", "Native")
+    err += check("str_replace", rep == "Hello Native World", 1)
+    var rep2 = "aaa".replace("a", "bb")
+    err += check("str_replace_grow", rep2 == "bbbbbb", 1)
+
+    // 4. list.remove(idx)
+    var lst = [10, 20, 30, 40]
+    var rem = lst.remove(1)
+    err += check("list_remove_val", rem, 20)
+    err += check("list_remove_len", lst.length(), 3)
+    err += check("list_remove_shift", lst[1], 30)
+    err += check("list_remove_last", lst.last(), 40)
+
+    if err == 0:
+        print("[OK] TEST SELFHOST PRIMITIVES REUSSI")
+        return 0
+    else:
+        print("[ECHEC] Nombre d'erreurs :", err)
+        return 1
