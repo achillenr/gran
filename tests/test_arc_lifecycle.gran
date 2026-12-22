@@ -1,11 +1,16 @@
 // ===================================================================
-// TEST_ARC_LIFECYCLE.GRAN - Validation du Gestionnaire de Mémoire ARC
-// Option 3 : Retain, Release, Nettoyage de portée et retour de fonction
+// TEST_ARC_LIFECYCLE.GRAN - Validation du Gestionnaire de Memoire ARC
 // ===================================================================
 
 entity Vector:
     var x
     var y
+
+fn check(label, actual, expected):
+    if actual == expected:
+        return 0
+    print("[ECHEC]", label, "attendu:", expected, "obtenu:", actual)
+    return 1
 
 fn make_vector(x, y):
     var v = Vector(x, y)
@@ -21,34 +26,27 @@ fn compute_sum(n):
     return total
 
 gran:
-    print("=== TEST ARC (AUTOMATIC REFERENCE COUNTING) PUR MACHINE ===")
-    print("----------------------------------------")
-    print("Test 1 : Creation et retour d'entite par fonction make_vector(15, 30)")
+    var err = 0
+
     var vec = make_vector(15, 30)
-    print("vec.x (attendu 15) :")
-    print(vec.x)
-    print("vec.y (attendu 30) :")
-    print(vec.y)
+    err += check("vec_x", vec.x, 15)
+    err += check("vec_y", vec.y, 30)
 
-    print("----------------------------------------")
-    print("Test 2 : Copie et conservation de reference (vec2 = vec)")
     var vec2 = vec
-    print("vec2.x :")
-    print(vec2.x)
+    err += check("vec2_x", vec2.x, 15)
 
-    print("----------------------------------------")
-    print("Test 3 : Reassignation de variable (vec = make_vector(100, 200))")
     vec = make_vector(100, 200)
-    print("Nouveau vec.x (attendu 100) :")
-    print(vec.x)
-    print("Ancien vec2.x reste intact (attendu 15) :")
-    print(vec2.x)
+    err += check("vec_new_x", vec.x, 100)
+    err += check("vec_new_y", vec.y, 200)
+    err += check("vec2_intact_x", vec2.x, 15)
+    err += check("vec2_intact_y", vec2.y, 30)
 
-    print("----------------------------------------")
-    print("Test 4 : Allocation intensive dans une boucle (1000 vecteurs alloues & liberes)")
+    // sum_{i=0}^{999} 3*i = 3 * 999 * 1000 / 2 = 1498500
     var sum = compute_sum(1000)
-    print("Somme calculee :")
-    print(sum)
+    err += check("arc_loop_1000", sum, 1498500)
 
-    print("----------------------------------------")
-    print("=== TEST ARC REUSSI AVEC SUCCES ===")
+    if err == 0:
+        print("[OK] TEST ARC REUSSI")
+        return 0
+    print("[ECHEC] Nombre d'erreurs :", err)
+    return 1

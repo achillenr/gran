@@ -2,6 +2,12 @@
 
 static bool g_runtime_initialized = false;
 
+static double gran_as_num(GranValue v) {
+    if (v.type == GRAN_VAL_NUMBER) return v.as.number;
+    if (v.type == GRAN_VAL_BOOL) return v.as.boolean ? 1.0 : 0.0;
+    return 0.0;
+}
+
 void gran_runtime_init(void) {
     if (!g_runtime_initialized) {
         srand((unsigned int)time(NULL));
@@ -148,26 +154,30 @@ char* gran_to_string(GranValue val) {
         case GRAN_VAL_LIST: {
             GranList* list = val.as.list;
             size_t total_len = 3;
-            char** item_strs = (char**)malloc(sizeof(char*) * list->length);
+            char** item_strs = (char**)malloc(sizeof(char*) * (list->length > 0 ? list->length : 1));
             for (size_t i = 0; i < list->length; i++) {
                 item_strs[i] = gran_to_string(list->items[i]);
                 total_len += strlen(item_strs[i]) + 2;
             }
             char* out = (char*)malloc(total_len);
-            strcpy(out, "[");
+            char* p = out;
+            *p++ = '[';
             for (size_t i = 0; i < list->length; i++) {
-                strcat(out, item_strs[i]);
-                if (i + 1 < list->length) strcat(out, ", ");
+                size_t slen = strlen(item_strs[i]);
+                memcpy(p, item_strs[i], slen);
+                p += slen;
+                if (i + 1 < list->length) { *p++ = ','; *p++ = ' '; }
                 free(item_strs[i]);
             }
-            strcat(out, "]");
+            *p++ = ']';
+            *p = '\0';
             free(item_strs);
             return out;
         }
         case GRAN_VAL_ENTITY: {
             GranEntity* e = val.as.entity;
             size_t total_len = strlen(e->type_name) + 4;
-            char** kv_strs = (char**)malloc(sizeof(char*) * e->count);
+            char** kv_strs = (char**)malloc(sizeof(char*) * (e->count > 0 ? e->count : 1));
             for (size_t i = 0; i < e->count; i++) {
                 char* vstr = gran_to_string(e->values[i]);
                 size_t klen = strlen(e->keys[i]) + strlen(vstr) + 6;
@@ -177,14 +187,20 @@ char* gran_to_string(GranValue val) {
                 total_len += strlen(kv_strs[i]) + 2;
             }
             char* out = (char*)malloc(total_len);
-            strcpy(out, e->type_name);
-            strcat(out, "{");
+            char* p = out;
+            size_t tlen = strlen(e->type_name);
+            memcpy(p, e->type_name, tlen);
+            p += tlen;
+            *p++ = '{';
             for (size_t i = 0; i < e->count; i++) {
-                strcat(out, kv_strs[i]);
-                if (i + 1 < e->count) strcat(out, ", ");
+                size_t slen = strlen(kv_strs[i]);
+                memcpy(p, kv_strs[i], slen);
+                p += slen;
+                if (i + 1 < e->count) { *p++ = ','; *p++ = ' '; }
                 free(kv_strs[i]);
             }
-            strcat(out, "}");
+            *p++ = '}';
+            *p = '\0';
             free(kv_strs);
             return out;
         }
@@ -201,13 +217,17 @@ char* gran_to_string(GranValue val) {
                 total_len += strlen(kv_strs[i]) + 2;
             }
             char* out = (char*)malloc(total_len);
-            strcpy(out, "{");
+            char* p = out;
+            *p++ = '{';
             for (size_t i = 0; i < m->count; i++) {
-                strcat(out, kv_strs[i]);
-                if (i + 1 < m->count) strcat(out, ", ");
+                size_t slen = strlen(kv_strs[i]);
+                memcpy(p, kv_strs[i], slen);
+                p += slen;
+                if (i + 1 < m->count) { *p++ = ','; *p++ = ' '; }
                 free(kv_strs[i]);
             }
-            strcat(out, "}");
+            *p++ = '}';
+            *p = '\0';
             free(kv_strs);
             return out;
         }
@@ -261,7 +281,10 @@ GranValue gran_div(GranValue a, GranValue b) {
 
 GranValue gran_mod(GranValue a, GranValue b) {
     if (a.type == GRAN_VAL_NUMBER && b.type == GRAN_VAL_NUMBER) {
-        return gran_val_number((double)((long long)a.as.number % (long long)b.as.number));
+        long long ai = (long long)a.as.number;
+        long long bi = (long long)b.as.number;
+        if (bi == 0 || (ai == LLONG_MIN && bi == -1)) return gran_val_number(0);
+        return gran_val_number((double)(ai % bi));
     }
     return gran_val_null();
 }
@@ -466,7 +489,7 @@ GranValue gran_list_get(GranValue list_val, GranValue index_val) {
     if (list_val.type == GRAN_VAL_STRING) {
         char* str = list_val.as.string;
         long long len = (long long)strlen(str);
-        long long idx = (long long)index_val.as.number;
+        long long idx = (long long)gran_as_num(index_val);
         if (idx < 0) idx += len;
         if (idx < 0 || idx >= len) return gran_val_null();
         char buf[2] = { str[idx], '\0' };
@@ -474,7 +497,7 @@ GranValue gran_list_get(GranValue list_val, GranValue index_val) {
     }
     if (list_val.type != GRAN_VAL_LIST) return gran_val_null();
     GranList* list = list_val.as.list;
-    long long idx = (long long)index_val.as.number;
+    long long idx = (long long)gran_as_num(index_val);
     if (idx < 0) idx += list->length;
     if (idx < 0 || (size_t)idx >= list->length) return gran_val_null();
     return list->items[idx];
@@ -484,7 +507,7 @@ GranValue gran_list_set(GranValue list_val, GranValue index_val, GranValue val) 
     if (list_val.type == GRAN_VAL_MAP) return gran_map_set(list_val, index_val, val);
     if (list_val.type != GRAN_VAL_LIST) return gran_val_null();
     GranList* list = list_val.as.list;
-    long long idx = (long long)index_val.as.number;
+    long long idx = (long long)gran_as_num(index_val);
     if (idx < 0) idx += list->length;
     if (idx < 0 || (size_t)idx >= list->length) return gran_val_null();
     list->items[idx] = val;
@@ -615,6 +638,41 @@ GranValue gran_val_map(size_t count, ...) {
     v.type = GRAN_VAL_MAP;
     v.as.map = m;
     return v;
+}
+
+GranValue gran_val_map_kv(size_t count, ...) {
+    GranMap* m = (GranMap*)malloc(sizeof(GranMap));
+    m->capacity = count > 4 ? count : 4;
+    m->count = count;
+    m->keys = (char**)malloc(sizeof(char*) * m->capacity);
+    m->values = (GranValue*)malloc(sizeof(GranValue) * m->capacity);
+
+    va_list ap;
+    va_start(ap, count);
+    for (size_t i = 0; i < count; i++) {
+        GranValue k = va_arg(ap, GranValue);
+        GranValue val = va_arg(ap, GranValue);
+        m->keys[i] = gran_to_string(k);
+        m->values[i] = val;
+    }
+    va_end(ap);
+
+    GranValue v;
+    v.type = GRAN_VAL_MAP;
+    v.as.map = m;
+    return v;
+}
+
+GranValue gran_contains(GranValue obj_val, GranValue item_val) {
+    if (obj_val.type == GRAN_VAL_MAP) return gran_map_has(obj_val, item_val);
+    if (obj_val.type == GRAN_VAL_STRING) return gran_string_contains(obj_val, item_val);
+    if (obj_val.type == GRAN_VAL_LIST) {
+        GranList* l = obj_val.as.list;
+        for (size_t i = 0; i < l->length; i++) {
+            if (gran_eq(l->items[i], item_val).as.boolean) return gran_val_bool(true);
+        }
+    }
+    return gran_val_bool(false);
 }
 
 GranValue gran_map_get(GranValue map_val, GranValue key_val) {
@@ -774,21 +832,22 @@ void gran_event_emit(GranValue instance, const char* event_name, int arg_count, 
 
 GranValue gran_random(GranValue min_val, GranValue max_val) {
     gran_runtime_init();
-    long long min_n = (long long)min_val.as.number;
-    long long max_n = (long long)max_val.as.number;
+    long long min_n = (long long)gran_as_num(min_val);
+    long long max_n = (long long)gran_as_num(max_val);
     if (max_n < min_n) {
         long long tmp = min_n;
         min_n = max_n;
         max_n = tmp;
     }
-    long long range = (max_n - min_n + 1);
-    long long val = min_n + (range > 0 ? (rand() % range) : 0);
+    uint64_t range = (uint64_t)(max_n - min_n) + 1ULL;
+    uint64_t r = ((uint64_t)(unsigned int)rand() << 30) ^ ((uint64_t)(unsigned int)rand() << 15) ^ (uint64_t)(unsigned int)rand();
+    long long val = min_n + (range > 0 ? (long long)(r % range) : 0);
     return gran_val_number((double)val);
 }
 
 GranValue gran_sleep(GranValue ms_val) {
 #ifdef _WIN32
-    Sleep((DWORD)ms_val.as.number);
+    Sleep((DWORD)gran_as_num(ms_val));
 #endif
     return gran_val_null();
 }
@@ -802,8 +861,8 @@ GranValue gran_input(GranValue prompt_val) {
     char buf[512];
     if (fgets(buf, sizeof(buf), stdin)) {
         size_t len = strlen(buf);
-        if (len > 0 && buf[len - 1] == '\n') buf[len - 1] = '\0';
-        if (len > 1 && buf[len - 2] == '\r') buf[len - 2] = '\0';
+        if (len > 0 && buf[len - 1] == '\n') buf[--len] = '\0';
+        if (len > 0 && buf[len - 1] == '\r') buf[--len] = '\0';
         return gran_val_string(buf);
     }
     return gran_val_string("");
@@ -1165,6 +1224,7 @@ GranValue gran_rgb(GranValue r_val, GranValue g_val, GranValue b_val) {
 }
 
 GranValue gran_rgba(GranValue r_val, GranValue g_val, GranValue b_val, GranValue a_val) {
+    (void)a_val;
     return gran_rgb(r_val, g_val, b_val);
 }
 
@@ -1439,12 +1499,14 @@ GranValue gran_file_read(GranValue path_val) {
     free(path);
     if (!f) return gran_val_null();
 
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return gran_val_null(); }
     long sz = ftell(f);
+    if (sz < 0) { fclose(f); return gran_val_null(); }
     fseek(f, 0, SEEK_SET);
 
-    char* buf = (char*)malloc(sz + 1);
-    size_t read_bytes = fread(buf, 1, sz, f);
+    char* buf = (char*)malloc((size_t)sz + 1);
+    if (!buf) { fclose(f); return gran_val_null(); }
+    size_t read_bytes = sz > 0 ? fread(buf, 1, (size_t)sz, f) : 0;
     buf[read_bytes] = '\0';
     fclose(f);
 
@@ -1509,11 +1571,13 @@ GranValue gran_file_write_bytes(GranValue path_val, GranValue bytes_val) {
     if (!f) return gran_val_bool(false);
     if (bytes_val.type == GRAN_VAL_LIST) {
         GranList* list = bytes_val.as.list;
-        unsigned char* buf = (unsigned char*)malloc(list->length);
+        unsigned char* buf = (unsigned char*)malloc(list->length > 0 ? list->length : 1);
+        if (!buf) { fclose(f); return gran_val_bool(false); }
         for (size_t i = 0; i < list->length; i++) {
-            buf[i] = (unsigned char)list->items[i].as.number;
+            long long bv = (long long)gran_as_num(list->items[i]);
+            buf[i] = (unsigned char)(bv & 0xFF);
         }
-        fwrite(buf, 1, list->length, f);
+        if (list->length > 0) fwrite(buf, 1, list->length, f);
         free(buf);
     }
     fclose(f);
@@ -1525,11 +1589,13 @@ GranValue gran_file_read_bytes(GranValue path_val) {
     FILE* f = fopen(path, "rb");
     free(path);
     if (!f) return gran_val_null();
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return gran_val_null(); }
     long sz = ftell(f);
+    if (sz < 0) { fclose(f); return gran_val_null(); }
     fseek(f, 0, SEEK_SET);
-    unsigned char* buf = (unsigned char*)malloc(sz > 0 ? sz : 1);
-    size_t read_bytes = sz > 0 ? fread(buf, 1, sz, f) : 0;
+    unsigned char* buf = (unsigned char*)malloc(sz > 0 ? (size_t)sz : 1);
+    if (!buf) { fclose(f); return gran_val_null(); }
+    size_t read_bytes = sz > 0 ? fread(buf, 1, (size_t)sz, f) : 0;
     fclose(f);
     GranList* list = (GranList*)malloc(sizeof(GranList));
     list->capacity = read_bytes > 4 ? read_bytes : 4;
@@ -1570,6 +1636,30 @@ static void json_buf_append(JsonBuffer* b, const char* str) {
     b->data[b->length] = '\0';
 }
 
+static void json_buf_append_escaped(JsonBuffer* b, const char* s) {
+    json_buf_append(b, "\"");
+    if (!s) s = "";
+    for (; *s; s++) {
+        unsigned char uc = (unsigned char)*s;
+        if (uc == '"') json_buf_append(b, "\\\"");
+        else if (uc == '\\') json_buf_append(b, "\\\\");
+        else if (uc == '\b') json_buf_append(b, "\\b");
+        else if (uc == '\f') json_buf_append(b, "\\f");
+        else if (uc == '\n') json_buf_append(b, "\\n");
+        else if (uc == '\r') json_buf_append(b, "\\r");
+        else if (uc == '\t') json_buf_append(b, "\\t");
+        else if (uc < 0x20) {
+            char esc[8];
+            snprintf(esc, sizeof(esc), "\\u%04x", (unsigned int)uc);
+            json_buf_append(b, esc);
+        } else {
+            char ch[2] = { *s, '\0' };
+            json_buf_append(b, ch);
+        }
+    }
+    json_buf_append(b, "\"");
+}
+
 static void json_encode_rec(JsonBuffer* b, GranValue val) {
     if (val.type == GRAN_VAL_NULL) {
         json_buf_append(b, "null");
@@ -1584,20 +1674,7 @@ static void json_encode_rec(JsonBuffer* b, GranValue val) {
         }
         json_buf_append(b, nbuf);
     } else if (val.type == GRAN_VAL_STRING) {
-        json_buf_append(b, "\"");
-        const char* s = val.as.string ? val.as.string : "";
-        for (; *s; s++) {
-            if (*s == '"') json_buf_append(b, "\\\"");
-            else if (*s == '\\') json_buf_append(b, "\\\\");
-            else if (*s == '\n') json_buf_append(b, "\\n");
-            else if (*s == '\r') json_buf_append(b, "\\r");
-            else if (*s == '\t') json_buf_append(b, "\\t");
-            else {
-                char ch[2] = { *s, '\0' };
-                json_buf_append(b, ch);
-            }
-        }
-        json_buf_append(b, "\"");
+        json_buf_append_escaped(b, val.as.string);
     } else if (val.type == GRAN_VAL_LIST) {
         json_buf_append(b, "[");
         GranList* l = val.as.list;
@@ -1611,22 +1688,20 @@ static void json_encode_rec(JsonBuffer* b, GranValue val) {
         GranMap* m = val.as.map;
         for (size_t i = 0; i < m->count; i++) {
             if (i > 0) json_buf_append(b, ", ");
-            json_buf_append(b, "\"");
-            json_buf_append(b, m->keys[i]);
-            json_buf_append(b, "\": ");
+            json_buf_append_escaped(b, m->keys[i]);
+            json_buf_append(b, ": ");
             json_encode_rec(b, m->values[i]);
         }
         json_buf_append(b, "}");
     } else if (val.type == GRAN_VAL_ENTITY) {
         json_buf_append(b, "{");
         GranEntity* e = val.as.entity;
-        json_buf_append(b, "\"_type\": \"");
-        json_buf_append(b, e->type_name);
-        json_buf_append(b, "\"");
+        json_buf_append(b, "\"_type\": ");
+        json_buf_append_escaped(b, e->type_name);
         for (size_t i = 0; i < e->count; i++) {
-            json_buf_append(b, ", \"");
-            json_buf_append(b, e->keys[i]);
-            json_buf_append(b, "\": ");
+            json_buf_append(b, ", ");
+            json_buf_append_escaped(b, e->keys[i]);
+            json_buf_append(b, ": ");
             json_encode_rec(b, e->values[i]);
         }
         json_buf_append(b, "}");
@@ -1759,6 +1834,7 @@ static GranValue json_parse_val(JsonParser* p) {
             GranValue val = json_parse_val(p);
             GranValue key_val = gran_val_string(key);
             gran_map_set(map_val, key_val, val);
+            free(key_val.as.string);
             free(key);
             json_skip_ws(p);
             if (p->pos < p->len && p->src[p->pos] == ',') {

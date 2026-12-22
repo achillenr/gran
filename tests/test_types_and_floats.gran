@@ -1,0 +1,272 @@
+// ===================================================================
+// TEST_TYPES_AND_FLOATS.GRAN - Validation des types de base, floats,
+// structs, entities (defauts & args nommes), enums, typeof, conversions,
+// math builtins et fonctions premiere classe (stdlib/stream.gran)
+// ===================================================================
+
+import "stream.gran"
+
+fn check(label, actual, expected):
+    if actual == expected:
+        return 0
+    print("[ECHEC]", label, "attendu:", expected, "obtenu:", actual)
+    return 1
+
+fn check_near(label, actual, expected, eps):
+    var d = abs(actual - expected)
+    if d <= eps:
+        return 0
+    print("[ECHEC]", label, "attendu ~", expected, "obtenu:", actual)
+    return 1
+
+struct Vec2:
+    x = 0.0
+    y = 0.0
+
+    fn length(self):
+        return sqrt(self.x * self.x + self.y * self.y)
+
+    fn add(self, other):
+        return Vec2(self.x + other.x, self.y + other.y)
+
+    fn tag(self):
+        return "Vec2"
+
+entity Hero:
+    name = "Inconnu"
+    hp = 100
+    speed = 1.5
+
+    fn heal(self, amount):
+        self.hp += amount
+        return self.hp
+
+    fn tag(self):
+        return "Hero:" + self.name
+
+// Deux types avec des champs de meme nom a des offsets differents (test anti-collision type_id)
+struct Alpha:
+    a = 1
+    shared = 100
+
+    fn who(self):
+        return "Alpha"
+
+struct Beta:
+    b1 = 2
+    b2 = 3
+    b3 = 4
+    shared = 200
+
+    fn who(self):
+        return "Beta"
+
+// Struct a 18 champs pour valider disp32 (> 127 octets)
+struct BigRecord:
+    f0 = 0
+    f1 = 1
+    f2 = 2
+    f3 = 3
+    f4 = 4
+    f5 = 5
+    f6 = 6
+    f7 = 7
+    f8 = 8
+    f9 = 9
+    f10 = 10
+    f11 = 11
+    f12 = 12
+    f13 = 13
+    f14 = 14
+    f15 = 15
+    f16 = 16
+    f17 = 17
+
+enum Color:
+    RED
+    GREEN
+    BLUE = 10
+    YELLOW
+
+fn get_shared_dynamic(obj):
+    return obj.shared
+
+fn set_shared_dynamic(obj, val):
+    obj.shared = val
+
+fn call_who_dynamic(obj):
+    return obj.who()
+
+fn is_even(n):
+    return (n % 2) == 0
+
+fn times_three(n):
+    return n * 3
+
+fn sum_acc(acc, x):
+    return acc + x
+
+gran:
+    var err = 0
+
+    // 1. Types primitifs & typeof
+    err += check("typeof_int", typeof(42), "int")
+    err += check("typeof_float", typeof(3.14), "float")
+    err += check("typeof_bool_t", typeof(true), "bool")
+    err += check("typeof_bool_f", typeof(false), "bool")
+    err += check("typeof_null", typeof(null), "null")
+    err += check("typeof_str", typeof("gran"), "string")
+    err += check("typeof_list", typeof([1, 2]), "list")
+    err += check("typeof_dict", typeof({"a": 1}), "dict")
+    err += check("typeof_fn", typeof(times_three), "fn")
+
+    // 2. Entiers 63-bit (grands entiers, negatifs, zero)
+    var big = 5000000001
+    var neg_big = -5000000001
+    err += check("big_int_add", big + 9, 5000000010)
+    err += check("big_int_sum_zero", big + neg_big, 0)
+    err += check("big_int_str", str(big), "5000000001")
+    err += check("heap_like_int", str(8000000), "8000000")
+
+    // 3. Flottants IEEE-754 & arithmetique mixte
+    var pi = 3.14159
+    var half = 0.5
+    err += check_near("float_add", 0.1 + 0.2, 0.3, 0.000001)
+    err += check_near("float_sub", 5.5 - 2.25, 3.25, 0.000001)
+    err += check_near("float_mul", 2.5 * 4.0, 10.0, 0.000001)
+    err += check_near("float_div", 7.0 / 2.0, 3.5, 0.000001)
+    err += check_near("mixed_add", 10 + 0.5, 10.5, 0.000001)
+    err += check_near("mixed_div", 5 / 2.0, 2.5, 0.000001)
+    err += check("int_div", 5 / 2, 2)
+    err += check_near("float_neg", -pi, -3.14159, 0.000001)
+    err += check_near("float_sci", 2.5e-2, 0.025, 0.000001)
+    err += check_near("float_sci_pos", 1.5e3, 1500.0, 0.000001)
+    err += check_near("float_mod", 7.5 % 2.0, 1.5, 0.000001)
+    err += check("float_eq_int", 4.0 == 4, true)
+    err += check("float_lt", 1.5 < 2, true)
+    err += check("float_gt", 2.5 > 2, true)
+
+    // 4. Booleens, null et veracite
+    err += check("str_true", str(true), "true")
+    err += check("str_false", str(false), "false")
+    err += check("str_null", str(null), "null")
+    err += check("null_eq_null", null == null, true)
+    err += check("null_neq_zero", null != 0, true)
+    err += check("null_neq_false", null != false, true)
+    err += check("bool_zero", bool(0), false)
+    err += check("bool_zero_f", bool(0.0), false)
+    err += check("bool_nonzero_f", bool(0.25), true)
+    err += check("bool_empty_str", bool(""), false)
+    err += check("bool_str", bool("hi"), true)
+
+    // 5. Conversions explicites
+    err += check("int_from_float", int(3.9), 3)
+    err += check("int_from_neg_float", int(-3.9), -3)
+    err += check("int_from_str", int("1234"), 1234)
+    err += check("int_from_neg_str", int("-42"), -42)
+    err += check("int_from_bool", int(true), 1)
+    err += check_near("float_from_int", float(7), 7.0, 0.000001)
+    err += check_near("float_from_str", float("-12.75"), -12.75, 0.000001)
+    err += check("str_from_float", str(3.5), "3.5")
+    err += check("str_from_neg_int", str(-99), "-99")
+
+    // 6. Guillemets simples et methodes de chaines
+    var single = 'Bonjour Gran'
+    err += check("single_quote", single, "Bonjour Gran")
+    err += check("str_upper", "Gran 2.1".to_upper(), "GRAN 2.1")
+    err += check("str_lower", "Gran 2.1".to_lower(), "gran 2.1")
+    err += check("str_trim", "  hello  ".trim(), "hello")
+    err += check("str_contains_t", "hello world".contains("world"), true)
+    err += check("str_contains_f", "hello world".contains("xyz"), false)
+    err += check("chr_ord", chr(65), "A")
+    var parts = "a,b,c".split(",")
+    err += check("split_len", parts.length(), 3)
+    err += check("split_join", parts.join("-"), "a-b-c")
+
+    // 7. Fonctions mathematiques
+    err += check("math_floor_pos", floor(3.7), 3)
+    err += check("math_floor_neg", floor(-3.2), -4)
+    err += check("math_ceil_pos", ceil(3.2), 4)
+    err += check("math_ceil_neg", ceil(-3.7), -3)
+    err += check("math_round_up", round(2.6), 3)
+    err += check("math_round_neg", round(-2.6), -3)
+    err += check("math_abs_int", abs(-15), 15)
+    err += check_near("math_abs_float", abs(-4.25), 4.25, 0.000001)
+    err += check_near("math_sqrt", sqrt(9.0), 3.0, 0.000001)
+    err += check_near("math_sin_0", sin(0.0), 0.0, 0.000001)
+    err += check_near("math_cos_0", cos(0.0), 1.0, 0.000001)
+    err += check_near("math_pow_int", pow(2, 10), 1024.0, 0.000001)
+    err += check_near("math_pow_neg", pow(2, -2), 0.25, 0.000001)
+    err += check("math_min", min(10, 3), 3)
+    err += check("math_max", max(10, 3), 10)
+    err += check("math_clamp_hi", clamp(20, 0, 10), 10)
+    err += check("math_clamp_lo", clamp(-5, 0, 10), 0)
+    var r = random(10, 20)
+    err += check("math_random_range", r >= 10 and r <= 20, true)
+
+    // 8. Structs, entities, valeurs par defaut et arguments nommes
+    var v0 = Vec2()
+    err += check_near("vec_def_x", v0.x, 0.0, 0.000001)
+    var v1 = Vec2(y: 4.0, x: 3.0)
+    err += check_near("vec_named_len", v1.length(), 5.0, 0.000001)
+    err += check("typeof_vec2", typeof(v1), "Vec2")
+    var v2 = v1.add(Vec2(1.0, 2.0))
+    err += check_near("vec_add_x", v2.x, 4.0, 0.000001)
+    err += check_near("vec_add_y", v2.y, 6.0, 0.000001)
+    err += check_near("vec_dyn_len", v2.length(), sqrt(52.0), 0.000001)
+
+    var h1 = Hero()
+    err += check("hero_def_name", h1.name, "Inconnu")
+    err += check("hero_def_hp", h1.hp, 100)
+    var h2 = Hero(name: "Lina", speed: 2.5)
+    err += check("hero_named_name", h2.name, "Lina")
+    err += check("hero_named_hp", h2.hp, 100)
+    err += check("hero_heal", h2.heal(25), 125)
+    err += check("hero_tag", h2.tag(), "Hero:Lina")
+    err += check("typeof_hero", typeof(h2), "Hero")
+
+    // 9. Dispatch dynamique sans collision de champs ni de methodes (type_id)
+    var al = Alpha()
+    var be = Beta()
+    err += check("dyn_field_alpha", get_shared_dynamic(al), 100)
+    err += check("dyn_field_beta", get_shared_dynamic(be), 200)
+    set_shared_dynamic(al, 111)
+    set_shared_dynamic(be, 222)
+    err += check("dyn_set_alpha", al.shared, 111)
+    err += check("dyn_set_beta", be.shared, 222)
+    err += check("dyn_meth_alpha", call_who_dynamic(al), "Alpha")
+    err += check("dyn_meth_beta", call_who_dynamic(be), "Beta")
+
+    // 10. Struct avec 18 champs (disp32 > 127)
+    var br = BigRecord(f17: 999, f0: 111)
+    err += check("big_rec_f0", br.f0, 111)
+    err += check("big_rec_f16", br.f16, 16)
+    err += check("big_rec_f17", br.f17, 999)
+
+    // 11. Enums
+    err += check("enum_red", Color.RED, 0)
+    err += check("enum_green", Color.GREEN, 1)
+    err += check("enum_blue", Color.BLUE, 10)
+    err += check("enum_yellow", Color.YELLOW, 11)
+
+    // 12. Pointeurs de fonctions & stdlib/stream.gran
+    var fn_ref = times_three
+    err += check("fn_ptr_call", fn_ref(14), 42)
+    var nums = [1, 2, 3, 4, 5, 6]
+    var evens = list_filter(nums, is_even)
+    err += check("stream_filter_len", evens.length(), 3)
+    var tripled = list_map(evens, times_three)
+    err += check("stream_map_0", tripled[0], 6)
+    err += check("stream_map_2", tripled[2], 18)
+    var total = list_reduce(tripled, sum_acc, 0)
+    err += check("stream_reduce", total, 36)
+    err += check("stream_find", list_find(nums, is_even), 2)
+    err += check("stream_any", list_any(nums, is_even), true)
+    err += check("stream_all", list_all(evens, is_even), true)
+
+    if err == 0:
+        print("[OK] TEST TYPES, FLOATS, STRUCTS, ENUMS & STREAM REUSSI")
+        return 0
+    else:
+        print("[ECHEC] Nombre d'erreurs :", err)
+        return 1

@@ -1,0 +1,420 @@
+// ===================================================================
+// COMPILER/PE_BUILDER.GRAN - Constructeur PE32+ Windows x86-64 Dynamique
+// Aucune limite de taille sur .text (IDATA_RVA calcule dynamiquement)
+// Mitigations actives : DEP (NX_COMPAT) + ASLR (DYNAMIC_BASE + HIGH_ENTROPY_VA)
+// ===================================================================
+
+fn pe_get_import_specs():
+    return [
+        {
+            "dll": "kernel32.dll",
+            "funcs": [
+                ["iat_exit", "ExitProcess"],
+                ["iat_std", "GetStdHandle"],
+                ["iat_write", "WriteFile"],
+                ["iat_sleep", "Sleep"],
+                ["iat_ticks", "GetTickCount64"],
+                ["iat_getheap", "GetProcessHeap"],
+                ["iat_heapalloc", "HeapAlloc"],
+                ["iat_heapfree", "HeapFree"],
+                ["iat_getcmdline", "GetCommandLineA"],
+                ["iat_createfile", "CreateFileA"],
+                ["iat_readfile", "ReadFile"],
+                ["iat_closehandle", "CloseHandle"],
+                ["iat_getfilesize", "GetFileSize"],
+                ["iat_getfileattr", "GetFileAttributesA"],
+                ["iat_deletefile", "DeleteFileA"],
+                ["iat_setconcp", "SetConsoleOutputCP"],
+                ["iat_getmodfile", "GetModuleFileNameA"]
+            ]
+        },
+        {
+            "dll": "user32.dll",
+            "funcs": [
+                ["iat_msgbox", "MessageBoxA"],
+                ["iat_asynckey", "GetAsyncKeyState"],
+                ["iat_regclass", "RegisterClassA"],
+                ["iat_createwin", "CreateWindowExA"],
+                ["iat_showwin", "ShowWindow"],
+                ["iat_updatewin", "UpdateWindow"],
+                ["iat_defwndproc", "DefWindowProcA"],
+                ["iat_postquit", "PostQuitMessage"],
+                ["iat_peekmsg", "PeekMessageA"],
+                ["iat_translatemsg", "TranslateMessage"],
+                ["iat_dispatchmsg", "DispatchMessageA"],
+                ["iat_getdc", "GetDC"],
+                ["iat_releasedc", "ReleaseDC"],
+                ["iat_fillrect", "FillRect"],
+                ["iat_getclientrect", "GetClientRect"],
+                ["iat_iswindow", "IsWindow"],
+                ["iat_destroywin", "DestroyWindow"]
+            ]
+        },
+        {
+            "dll": "gdi32.dll",
+            "funcs": [
+                ["iat_stock", "GetStockObject"],
+                ["iat_createbrush", "CreateSolidBrush"],
+                ["iat_deleteobj", "DeleteObject"]
+            ]
+        },
+        {
+            "dll": "winmm.dll",
+            "funcs": [
+                ["iat_playsound", "PlaySoundA"]
+            ]
+        }
+    ]
+
+// Construit la section .idata dynamiquement et retourne { "bytes": [...], "iat_rvas": {...}, "idt_size": n, "iat_off": n, "iat_size": n }
+fn pe_build_idata(idata_rva):
+    var specs = pe_get_import_specs()
+    var dll_count = specs.length()
+    var idt_size = (dll_count + 1) * 20
+
+    // Calcul des offsets internes de .idata
+    var cur = align_up(idt_size, 16)
+    var ilt_offs = []
+    var i = 0
+    while i < dll_count:
+        ilt_offs.add(cur)
+        var fcount = specs[i]["funcs"].length()
+        cur += (fcount + 1) * 8
+        i += 1
+
+    cur = align_up(cur, 16)
+    var iat_start_off = cur
+    var iat_offs = []
+    var iat_rvas = {}
+    i = 0
+    while i < dll_count:
+        iat_offs.add(cur)
+        var funcs = specs[i]["funcs"]
+        var fi = 0
+        while fi < funcs.length():
+            var key_name = funcs[fi][0]
+            iat_rvas[key_name] = idata_rva + cur + (fi * 8)
+            fi += 1
+        cur += (funcs.length() + 1) * 8
+        i += 1
+    var iat_total_size = cur - iat_start_off
+
+    var dll_name_offs = []
+    i = 0
+    while i < dll_count:
+        dll_name_offs.add(cur)
+        cur += specs[i]["dll"].length() + 1
+        cur = align_up(cur, 2)
+        i += 1
+
+    var hint_offs_by_dll = []
+    i = 0
+    while i < dll_count:
+        var funcs = specs[i]["funcs"]
+        var h_list = []
+        var fi = 0
+        while fi < funcs.length():
+            cur = align_up(cur, 2)
+            h_list.add(cur)
+            cur += 2 + funcs[fi][1].length() + 1
+            fi += 1
+        hint_offs_by_dll.add(h_list)
+        i += 1
+
+    var idata = []
+
+    // 1. Import Directory Table (IDT)
+    i = 0
+    while i < dll_count:
+        write_u32(idata, idata_rva + ilt_offs[i])
+        write_u32(idata, 0)
+        write_u32(idata, 0)
+        write_u32(idata, idata_rva + dll_name_offs[i])
+        write_u32(idata, idata_rva + iat_offs[i])
+        i += 1
+    // Null descriptor
+    write_u32(idata, 0)
+    write_u32(idata, 0)
+    write_u32(idata, 0)
+    write_u32(idata, 0)
+    write_u32(idata, 0)
+
+    // 2. Import Lookup Tables (ILT)
+    i = 0
+    while i < dll_count:
+        pad_to(idata, ilt_offs[i])
+        var h_list = hint_offs_by_dll[i]
+        var fi = 0
+        while fi < h_list.length():
+            write_u64(idata, idata_rva + h_list[fi], 0)
+            fi += 1
+        write_u64(idata, 0, 0)
+        i += 1
+
+    // 3. Import Address Tables (IAT)
+    i = 0
+    while i < dll_count:
+        pad_to(idata, iat_offs[i])
+        var h_list = hint_offs_by_dll[i]
+        var fi = 0
+        while fi < h_list.length():
+            write_u64(idata, idata_rva + h_list[fi], 0)
+            fi += 1
+        write_u64(idata, 0, 0)
+        i += 1
+
+    // 4. DLL Names
+    i = 0
+    while i < dll_count:
+        pad_to(idata, dll_name_offs[i])
+        write_str_z(idata, specs[i]["dll"])
+        i += 1
+
+    // 5. Hint/Name Entries
+    i = 0
+    while i < dll_count:
+        var funcs = specs[i]["funcs"]
+        var h_list = hint_offs_by_dll[i]
+        var fi = 0
+        while fi < funcs.length():
+            pad_to(idata, h_list[fi])
+            write_u16(idata, 0)
+            write_str_z(idata, funcs[fi][1])
+            fi += 1
+        i += 1
+
+    return {
+        "bytes": idata,
+        "iat_rvas": iat_rvas,
+        "idt_size": idt_size,
+        "iat_off": iat_start_off,
+        "iat_size": iat_total_size
+    }
+
+// Patch tous les appels IAT dans code_buf une fois IDATA_RVA connu
+fn pe_patch_iat_calls(code_buf, iat_patches, iat_rvas, text_rva):
+    var i = 0
+    while i < iat_patches.length():
+        var item = iat_patches[i]
+        var ppos = item[0]
+        var name = item[1]
+        var target_rva = iat_rvas[name]
+        var next_rip_rva = text_rva + ppos + 4
+        patch_u32(code_buf, ppos, target_rva - next_rip_rva)
+        i += 1
+
+// Construit l'executable PE32+ complet (.text + .idata + .reloc pour ASLR/DEP)
+fn build_pe_executable(output_filename, text_bytes, iat_patches):
+    var FILE_ALIGNMENT = 512
+    var SECTION_ALIGNMENT = 4096
+    var IMAGE_BASE_LOW = 4194304 // 0x400000
+    var IMAGE_BASE_HIGH = 0
+    var TEXT_RVA = 4096
+
+    var text_len = text_bytes.length()
+    var text_virt_span = align_up(text_len, SECTION_ALIGNMENT)
+    if text_virt_span < SECTION_ALIGNMENT:
+        text_virt_span = SECTION_ALIGNMENT
+    var text_raw_size = align_up(text_len, FILE_ALIGNMENT)
+    if text_raw_size < FILE_ALIGNMENT:
+        text_raw_size = FILE_ALIGNMENT
+
+    // .idata placé dynamiquement juste après .text !
+    var IDATA_RVA = TEXT_RVA + text_virt_span
+    var idata_info = pe_build_idata(IDATA_RVA)
+    var idata_bytes = idata_info["bytes"]
+    var idata_len = idata_bytes.length()
+    var idata_virt_span = align_up(idata_len, SECTION_ALIGNMENT)
+    if idata_virt_span < SECTION_ALIGNMENT:
+        idata_virt_span = SECTION_ALIGNMENT
+    var idata_raw_size = align_up(idata_len, FILE_ALIGNMENT)
+    if idata_raw_size < FILE_ALIGNMENT:
+        idata_raw_size = FILE_ALIGNMENT
+
+    // Patcher tous les appels IAT dans text_bytes avec le vrai IDATA_RVA
+    pe_patch_iat_calls(text_bytes, iat_patches, idata_info["iat_rvas"], TEXT_RVA)
+
+    // .reloc minimal (1 bloc vide 12 octets -> autorise ASLR HIGH_ENTROPY_VA sur code 100% RIP-relatif)
+    var RELOC_RVA = IDATA_RVA + idata_virt_span
+    var reloc_bytes = []
+    write_u32(reloc_bytes, TEXT_RVA) // PageRVA
+    write_u32(reloc_bytes, 12)       // BlockSize (8 header + 4 padding entries)
+    write_u16(reloc_bytes, 0)        // IMAGE_REL_BASED_ABSOLUTE (no-op)
+    write_u16(reloc_bytes, 0)
+    var reloc_len = reloc_bytes.length()
+    var reloc_raw_size = FILE_ALIGNMENT
+
+    var SIZE_OF_IMAGE = RELOC_RVA + SECTION_ALIGNMENT
+    // 128 (DOS) + 4 (PE) + 20 (COFF) + 240 (Opt) + 3*40 (Sections) = 512 octets exacts (on aligne a 1024 par securite)
+    var HEADERS_RAW_SIZE = 1024
+
+    var buf = []
+
+    // 1. DOS Header (64 bytes)
+    buf.add(77) // 'M'
+    buf.add(90) // 'Z'
+    write_u16(buf, 144)
+    write_u16(buf, 3)
+    write_u16(buf, 0)
+    write_u16(buf, 4)
+    write_u16(buf, 0)
+    write_u16(buf, 65535)
+    write_u16(buf, 0)
+    write_u16(buf, 184)
+    write_u16(buf, 0)
+    write_u16(buf, 0)
+    write_u16(buf, 0)
+    write_u16(buf, 64)
+    write_u16(buf, 0)
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    write_u16(buf, 0)
+    write_u16(buf, 0)
+    var r = 0
+    while r < 5:
+        write_u32(buf, 0)
+        r += 1
+    write_u32(buf, 128) // e_lfanew = 128
+
+    // 2. DOS Stub (64 bytes)
+    var stub = [
+        14, 31, 186, 14, 0, 180, 9, 205, 33, 184, 1, 76, 205, 33, 84, 104,
+        105, 115, 32, 112, 114, 111, 103, 114, 97, 109, 32, 99, 97, 110, 110, 111,
+        116, 32, 98, 101, 32, 114, 117, 110, 32, 105, 110, 32, 68, 79, 83, 32,
+        109, 111, 100, 101, 46, 13, 13, 10, 36, 0, 0, 0, 0, 0, 0, 0
+    ]
+    var si = 0
+    while si < stub.length():
+        buf.add(stub[si])
+        si += 1
+
+    // 3. PE Signature + COFF Header
+    buf.add(80) // 'P'
+    buf.add(69) // 'E'
+    buf.add(0)
+    buf.add(0)
+    write_u16(buf, 34404) // AMD64 (0x8664)
+    write_u16(buf, 3)     // NumberOfSections = 3 (.text, .idata, .reloc)
+    write_u32(buf, 0)     // TimeDateStamp = 0 (deterministe!)
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    write_u16(buf, 240)   // SizeOfOptionalHeader
+    write_u16(buf, 34)    // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+    // 4. Optional Header PE32+
+    write_u16(buf, 523)   // Magic PE32+ (0x20B)
+    write_u8(buf, 2)      // MajorLinkerVersion
+    write_u8(buf, 1)      // MinorLinkerVersion
+    write_u32(buf, text_raw_size)
+    write_u32(buf, idata_raw_size + reloc_raw_size)
+    write_u32(buf, 0)
+    write_u32(buf, TEXT_RVA) // AddressOfEntryPoint
+    write_u32(buf, TEXT_RVA) // BaseOfCode
+    write_u64(buf, IMAGE_BASE_LOW, IMAGE_BASE_HIGH)
+    write_u32(buf, SECTION_ALIGNMENT)
+    write_u32(buf, FILE_ALIGNMENT)
+    write_u16(buf, 6)
+    write_u16(buf, 0)
+    write_u16(buf, 0)
+    write_u16(buf, 0)
+    write_u16(buf, 6)
+    write_u16(buf, 0)
+    write_u32(buf, 0)
+    write_u32(buf, SIZE_OF_IMAGE)
+    write_u32(buf, HEADERS_RAW_SIZE)
+    write_u32(buf, 0)
+    write_u16(buf, 3)     // IMAGE_SUBSYSTEM_WINDOWS_CUI
+    // DllCharacteristics: HIGH_ENTROPY_VA (0x20) | DYNAMIC_BASE (0x40) | NX_COMPAT (0x100) | TERMINAL_SERVER_AWARE (0x8000) = 0x8160 = 33120
+    write_u16(buf, 33120)
+    write_u64(buf, 8388608, 0) // SizeOfStackReserve = 8 MB (permet recursion profonde)
+    write_u64(buf, 65536, 0)   // SizeOfStackCommit = 64 KB
+    write_u64(buf, 1048576, 0)
+    write_u64(buf, 4096, 0)
+    write_u32(buf, 0)
+    write_u32(buf, 16)    // NumberOfRvaAndSizes
+
+    // Data Directories (16)
+    var d = 0
+    while d < 16:
+        if d == 1: // Import Table
+            write_u32(buf, IDATA_RVA)
+            write_u32(buf, idata_info["idt_size"])
+        elif d == 5: // Base Relocation Table (.reloc)
+            write_u32(buf, RELOC_RVA)
+            write_u32(buf, reloc_len)
+        elif d == 12: // IAT
+            write_u32(buf, IDATA_RVA + idata_info["iat_off"])
+            write_u32(buf, idata_info["iat_size"])
+        else:
+            write_u32(buf, 0)
+            write_u32(buf, 0)
+        d += 1
+
+    // 5. Section Headers
+    // .text
+    write_str(buf, ".text")
+    buf.add(0)
+    buf.add(0)
+    buf.add(0)
+    write_u32(buf, text_len)
+    write_u32(buf, TEXT_RVA)
+    write_u32(buf, text_raw_size)
+    write_u32(buf, HEADERS_RAW_SIZE)
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    write_u16(buf, 0)
+    write_u16(buf, 0)
+    write_u32(buf, 1610612768) // 0x60000020 (CODE | EXECUTE | READ)
+
+    // .idata
+    write_str(buf, ".idata")
+    buf.add(0)
+    buf.add(0)
+    write_u32(buf, idata_len)
+    write_u32(buf, IDATA_RVA)
+    write_u32(buf, idata_raw_size)
+    write_u32(buf, HEADERS_RAW_SIZE + text_raw_size)
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    write_u16(buf, 0)
+    write_u16(buf, 0)
+    write_u32(buf, 3221225536) // 0xC0000040 (INITIALIZED_DATA | READ | WRITE)
+
+    // .reloc
+    write_str(buf, ".reloc")
+    buf.add(0)
+    buf.add(0)
+    write_u32(buf, reloc_len)
+    write_u32(buf, RELOC_RVA)
+    write_u32(buf, reloc_raw_size)
+    write_u32(buf, HEADERS_RAW_SIZE + text_raw_size + idata_raw_size)
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    write_u16(buf, 0)
+    write_u16(buf, 0)
+    write_u32(buf, 1107296320) // 0x42000040 (INITIALIZED_DATA | MEM_DISCARDABLE | MEM_READ)
+
+    pad_to(buf, HEADERS_RAW_SIZE)
+
+    // Copier .text
+    var ti = 0
+    while ti < text_len:
+        buf.add(text_bytes[ti])
+        ti += 1
+    pad_to(buf, HEADERS_RAW_SIZE + text_raw_size)
+
+    // Copier .idata
+    var idi = 0
+    while idi < idata_len:
+        buf.add(idata_bytes[idi])
+        idi += 1
+    pad_to(buf, HEADERS_RAW_SIZE + text_raw_size + idata_raw_size)
+
+    // Copier .reloc
+    var rli = 0
+    while rli < reloc_len:
+        buf.add(reloc_bytes[rli])
+        rli += 1
+    pad_to(buf, HEADERS_RAW_SIZE + text_raw_size + idata_raw_size + reloc_raw_size)
+
+    return file_write_bytes(output_filename, buf)

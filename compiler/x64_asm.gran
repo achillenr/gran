@@ -1,0 +1,682 @@
+// ===================================================================
+// COMPILER/X64_ASM.GRAN - Encodeur symbolique x86-64 + SSE2 + x87
+// 100% Gran Pur - Compatible Stage-0 (C) et Stage-2 (Self-Hosted)
+// ===================================================================
+
+// --- [1] UTILITAIRES BINAIRES LITTLE-ENDIAN ---
+
+fn align_up(val, align):
+    var rem = val % align
+    if rem == 0:
+        return val
+    return val + (align - rem)
+
+fn write_u8(buf, val):
+    var v = val % 256
+    if v < 0:
+        v += 256
+    buf.add(v)
+
+fn write_u16(buf, val):
+    var v = val
+    if v < 0:
+        v = 65536 + v
+    buf.add(v % 256)
+    buf.add(floor(v / 256) % 256)
+
+fn write_u32(buf, val):
+    var v = val
+    if v < 0:
+        v = 4294967296 + v
+    buf.add(v % 256)
+    buf.add(floor(v / 256) % 256)
+    buf.add(floor(v / 65536) % 256)
+    buf.add(floor(v / 16777216) % 256)
+
+fn write_u64(buf, low32, high32):
+    write_u32(buf, low32)
+    write_u32(buf, high32)
+
+fn write_i64(buf, val):
+    if val >= 0:
+        var hi = floor(val / 4294967296)
+        var lo = val - (hi * 4294967296)
+        write_u32(buf, lo)
+        write_u32(buf, hi)
+    else:
+        var pos_m1 = (-val) - 1
+        var hi_p = floor(pos_m1 / 4294967296)
+        var lo_p = pos_m1 - (hi_p * 4294967296)
+        write_u32(buf, 4294967295 - lo_p)
+        write_u32(buf, 4294967295 - hi_p)
+
+fn patch_u32(buf, pos, val):
+    var v = val
+    if v < 0:
+        v = 4294967296 + v
+    buf[pos] = v % 256
+    buf[pos + 1] = floor(v / 256) % 256
+    buf[pos + 2] = floor(v / 65536) % 256
+    buf[pos + 3] = floor(v / 16777216) % 256
+
+fn write_str(buf, s):
+    var i = 0
+    var l = s.length()
+    while i < l:
+        buf.add(ord(s[i]))
+        i += 1
+
+fn write_str_z(buf, s):
+    write_str(buf, s)
+    buf.add(0)
+
+fn pad_to(buf, target_size):
+    while buf.length() < target_size:
+        buf.add(0)
+
+// --- [2] REGISTRES ET CODES DE CONDITION ---
+
+fn reg_rax(): return 0
+fn reg_rcx(): return 1
+fn reg_rdx(): return 2
+fn reg_rbx(): return 3
+fn reg_rsp(): return 4
+fn reg_rbp(): return 5
+fn reg_rsi(): return 6
+fn reg_rdi(): return 7
+fn reg_r8():  return 8
+fn reg_r9():  return 9
+fn reg_r10(): return 10
+fn reg_r11(): return 11
+fn reg_r12(): return 12
+fn reg_r13(): return 13
+fn reg_r14(): return 14
+fn reg_r15(): return 15
+
+fn xmm0(): return 0
+fn xmm1(): return 1
+fn xmm2(): return 2
+fn xmm3(): return 3
+
+// Jcc (0F 8x)
+fn cond_jb():  return 130
+fn cond_jae(): return 131
+fn cond_je():  return 132
+fn cond_jne(): return 133
+fn cond_jbe(): return 134
+fn cond_ja():  return 135
+fn cond_js():  return 136
+fn cond_jns(): return 137
+fn cond_jp():  return 138
+fn cond_jnp(): return 139
+fn cond_jl():  return 140
+fn cond_jge(): return 141
+fn cond_jle(): return 142
+fn cond_jg():  return 143
+
+// SETcc (0F 9x)
+fn set_b():  return 146
+fn set_ae(): return 147
+fn set_e():  return 148
+fn set_ne(): return 149
+fn set_be(): return 150
+fn set_a():  return 151
+fn set_np(): return 155
+fn set_l():  return 156
+fn set_ge(): return 157
+fn set_le(): return 158
+fn set_g():  return 159
+
+fn emit_rex(w, r, x, b):
+    var rex = 64
+    if w == 1: rex += 8
+    if r == 1: rex += 4
+    if x == 1: rex += 2
+    if b == 1: rex += 1
+    return rex
+
+fn emit_modrm(mod, reg, rm):
+    return (mod * 64) + ((reg % 8) * 8) + (rm % 8)
+
+fn emit_sib(scale, index, base):
+    return (scale * 64) + ((index % 8) * 8) + (base % 8)
+
+// --- [3] HELPERS GENERIQUES D'ADRESSAGE MEMOIRE ---
+
+// Emet [base + disp] (gere automatiquement RSP/R12 SIB et RBP/R13 disp0, disp8 ou disp32)
+fn emit_mem_modrm(buf, reg_field, base, disp):
+    var base_low = base % 8
+    if disp == 0 and base_low != 5:
+        buf.add(emit_modrm(0, reg_field, base))
+        if base_low == 4:
+            buf.add(36) // SIB [rsp/r12]
+    elif disp >= -128 and disp <= 127:
+        buf.add(emit_modrm(1, reg_field, base))
+        if base_low == 4:
+            buf.add(36)
+        write_u8(buf, disp)
+    else:
+        buf.add(emit_modrm(2, reg_field, base))
+        if base_low == 4:
+            buf.add(36)
+        write_u32(buf, disp)
+
+// Emet [base + index * (1<<scale) + disp] (index != RSP)
+fn emit_idx_modrm(buf, reg_field, base, index, scale, disp):
+    var base_low = base % 8
+    if disp == 0 and base_low != 5:
+        buf.add(emit_modrm(0, reg_field, 4))
+        buf.add(emit_sib(scale, index, base))
+    elif disp >= -128 and disp <= 127:
+        buf.add(emit_modrm(1, reg_field, 4))
+        buf.add(emit_sib(scale, index, base))
+        write_u8(buf, disp)
+    else:
+        buf.add(emit_modrm(2, reg_field, 4))
+        buf.add(emit_sib(scale, index, base))
+        write_u32(buf, disp)
+
+fn emit_rex_rb(buf, w, reg_field, rm_reg):
+    var r = 0
+    if reg_field >= 8: r = 1
+    var b = 0
+    if rm_reg >= 8: b = 1
+    if w == 1 or r == 1 or b == 1:
+        buf.add(emit_rex(w, r, 0, b))
+
+fn emit_rex_rxb(buf, w, reg_field, idx_reg, base_reg):
+    var r = 0
+    if reg_field >= 8: r = 1
+    var x = 0
+    if idx_reg >= 8: x = 1
+    var b = 0
+    if base_reg >= 8: b = 1
+    if w == 1 or r == 1 or x == 1 or b == 1:
+        buf.add(emit_rex(w, r, x, b))
+
+// --- [4] MOV & LEA ---
+
+fn emit_mov_rr(buf, dst, src):
+    emit_rex_rb(buf, 1, src, dst)
+    buf.add(137) // 0x89
+    buf.add(emit_modrm(3, src, dst))
+
+// mov r64, imm32 (sign-extended to 64-bit!)
+fn emit_mov_ri32(buf, dst, imm32):
+    emit_rex_rb(buf, 1, 0, dst)
+    buf.add(199) // 0xC7 /0
+    buf.add(emit_modrm(3, 0, dst))
+    write_u32(buf, imm32)
+
+// mov r32, imm32 (zero-extended to 64-bit, utile pour constantes uint32 >= 2^31)
+fn emit_mov_r32i(buf, dst, imm32):
+    if dst >= 8:
+        buf.add(emit_rex(0, 0, 0, 1))
+    buf.add(184 + (dst % 8))
+    write_u32(buf, imm32)
+
+// mov r64, imm64 (choisit imm32 signe compact si dans [-2^31, 2^31-1])
+fn emit_mov_ri64(buf, dst, val):
+    if val >= -2147483648 and val <= 2147483647:
+        emit_mov_ri32(buf, dst, val)
+    else:
+        emit_rex_rb(buf, 1, 0, dst)
+        buf.add(184 + (dst % 8)) // 0xB8 + rd
+        write_i64(buf, val)
+
+fn emit_mov_rm(buf, dst, base, disp):
+    emit_rex_rb(buf, 1, dst, base)
+    buf.add(139) // 0x8B
+    emit_mem_modrm(buf, dst, base, disp)
+
+fn emit_mov_mr(buf, base, disp, src):
+    emit_rex_rb(buf, 1, src, base)
+    buf.add(137) // 0x89
+    emit_mem_modrm(buf, src, base, disp)
+
+fn emit_mov_rm32(buf, dst, base, disp):
+    emit_rex_rb(buf, 0, dst, base)
+    buf.add(139) // 0x8B (32-bit zero-extended)
+    emit_mem_modrm(buf, dst, base, disp)
+
+fn emit_mov_m32r(buf, base, disp, src):
+    emit_rex_rb(buf, 0, src, base)
+    buf.add(137) // 0x89 (32-bit store)
+    emit_mem_modrm(buf, src, base, disp)
+
+fn emit_mov_mi32(buf, base, disp, imm32):
+    emit_rex_rb(buf, 1, 0, base)
+    buf.add(199) // 0xC7 /0
+    emit_mem_modrm(buf, 0, base, disp)
+    write_u32(buf, imm32)
+
+fn emit_mov_m32i(buf, base, disp, imm32):
+    emit_rex_rb(buf, 0, 0, base)
+    buf.add(199) // 0xC7 /0 dword
+    emit_mem_modrm(buf, 0, base, disp)
+    write_u32(buf, imm32)
+
+fn emit_mov_m8i(buf, base, disp, imm8):
+    emit_rex_rb(buf, 0, 0, base)
+    buf.add(198) // 0xC6 /0 byte
+    emit_mem_modrm(buf, 0, base, disp)
+    write_u8(buf, imm8)
+
+fn emit_movzx_r_mb(buf, dst, base, disp):
+    emit_rex_rb(buf, 1, dst, base)
+    buf.add(15)
+    buf.add(182) // 0F B6
+    emit_mem_modrm(buf, dst, base, disp)
+
+fn emit_mov_mb_r(buf, base, disp, src):
+    var r = 0
+    if src >= 8: r = 1
+    var b = 0
+    if base >= 8: b = 1
+    if r == 1 or b == 1 or src >= 4:
+        buf.add(emit_rex(0, r, 0, b))
+    buf.add(136) // 0x88
+    emit_mem_modrm(buf, src, base, disp)
+
+fn emit_mov_rm_idx(buf, dst, base, index, scale, disp):
+    emit_rex_rxb(buf, 1, dst, index, base)
+    buf.add(139) // 0x8B
+    emit_idx_modrm(buf, dst, base, index, scale, disp)
+
+fn emit_mov_mr_idx(buf, base, index, scale, disp, src):
+    emit_rex_rxb(buf, 1, src, index, base)
+    buf.add(137) // 0x89
+    emit_idx_modrm(buf, src, base, index, scale, disp)
+
+fn emit_movzx_r_mb_idx(buf, dst, base, index, scale, disp):
+    emit_rex_rxb(buf, 1, dst, index, base)
+    buf.add(15)
+    buf.add(182) // 0F B6
+    emit_idx_modrm(buf, dst, base, index, scale, disp)
+
+fn emit_mov_mb_r_idx(buf, base, index, scale, disp, src):
+    var r = 0
+    if src >= 8: r = 1
+    var x = 0
+    if index >= 8: x = 1
+    var b = 0
+    if base >= 8: b = 1
+    if r == 1 or x == 1 or b == 1 or src >= 4:
+        buf.add(emit_rex(0, r, x, b))
+    buf.add(136) // 0x88
+    emit_idx_modrm(buf, src, base, index, scale, disp)
+
+fn emit_lea_rm(buf, dst, base, disp):
+    emit_rex_rb(buf, 1, dst, base)
+    buf.add(141) // 0x8D
+    emit_mem_modrm(buf, dst, base, disp)
+
+fn emit_lea_rm_idx(buf, dst, base, index, scale, disp):
+    emit_rex_rxb(buf, 1, dst, index, base)
+    buf.add(141) // 0x8D
+    emit_idx_modrm(buf, dst, base, index, scale, disp)
+
+fn emit_lea_rip(buf, dst, disp32):
+    emit_rex_rb(buf, 1, dst, 0)
+    buf.add(141) // 0x8D
+    buf.add(emit_modrm(0, dst, 5))
+    write_u32(buf, disp32)
+
+// --- [5] ALU, BITWISE, SHIFTS & COMPARAISONS ---
+
+fn emit_add_rr(buf, dst, src):
+    emit_rex_rb(buf, 1, src, dst)
+    buf.add(1) // 0x01
+    buf.add(emit_modrm(3, src, dst))
+
+fn emit_sub_rr(buf, dst, src):
+    emit_rex_rb(buf, 1, src, dst)
+    buf.add(41) // 0x29
+    buf.add(emit_modrm(3, src, dst))
+
+fn emit_and_rr(buf, dst, src):
+    emit_rex_rb(buf, 1, src, dst)
+    buf.add(33) // 0x21
+    buf.add(emit_modrm(3, src, dst))
+
+fn emit_or_rr(buf, dst, src):
+    emit_rex_rb(buf, 1, src, dst)
+    buf.add(9) // 0x09
+    buf.add(emit_modrm(3, src, dst))
+
+fn emit_xor_rr(buf, dst, src):
+    emit_rex_rb(buf, 1, src, dst)
+    buf.add(49) // 0x31
+    buf.add(emit_modrm(3, src, dst))
+
+fn emit_cmp_rr(buf, dst, src):
+    emit_rex_rb(buf, 1, src, dst)
+    buf.add(57) // 0x39
+    buf.add(emit_modrm(3, src, dst))
+
+fn emit_test_rr(buf, dst, src):
+    emit_rex_rb(buf, 1, src, dst)
+    buf.add(133) // 0x85
+    buf.add(emit_modrm(3, src, dst))
+
+fn emit_imul_rr(buf, dst, src):
+    emit_rex_rb(buf, 1, dst, src)
+    buf.add(15)
+    buf.add(175) // 0F AF
+    buf.add(emit_modrm(3, dst, src))
+
+fn emit_alu_ri(buf, ext, dst, imm):
+    emit_rex_rb(buf, 1, 0, dst)
+    if imm >= -128 and imm <= 127:
+        buf.add(131) // 0x83 /ext imm8
+        buf.add(emit_modrm(3, ext, dst))
+        write_u8(buf, imm)
+    else:
+        buf.add(129) // 0x81 /ext imm32
+        buf.add(emit_modrm(3, ext, dst))
+        write_u32(buf, imm)
+
+fn emit_add_ri(buf, dst, imm): emit_alu_ri(buf, 0, dst, imm)
+fn emit_or_ri(buf, dst, imm):  emit_alu_ri(buf, 1, dst, imm)
+fn emit_and_ri(buf, dst, imm): emit_alu_ri(buf, 4, dst, imm)
+fn emit_sub_ri(buf, dst, imm): emit_alu_ri(buf, 5, dst, imm)
+fn emit_xor_ri(buf, dst, imm): emit_alu_ri(buf, 6, dst, imm)
+fn emit_cmp_ri(buf, dst, imm): emit_alu_ri(buf, 7, dst, imm)
+
+fn emit_cmp_mi(buf, base, disp, imm):
+    emit_rex_rb(buf, 1, 0, base)
+    if imm >= -128 and imm <= 127:
+        buf.add(131) // 0x83 /7 imm8
+        emit_mem_modrm(buf, 7, base, disp)
+        write_u8(buf, imm)
+    else:
+        buf.add(129) // 0x81 /7 imm32
+        emit_mem_modrm(buf, 7, base, disp)
+        write_u32(buf, imm)
+
+fn emit_cmp_m32i(buf, base, disp, imm):
+    emit_rex_rb(buf, 0, 0, base)
+    if imm >= -128 and imm <= 127:
+        buf.add(131)
+        emit_mem_modrm(buf, 7, base, disp)
+        write_u8(buf, imm)
+    else:
+        buf.add(129)
+        emit_mem_modrm(buf, 7, base, disp)
+        write_u32(buf, imm)
+
+fn emit_test_ri(buf, dst, imm32):
+    emit_rex_rb(buf, 1, 0, dst)
+    buf.add(247) // 0xF7 /0 imm32
+    buf.add(emit_modrm(3, 0, dst))
+    write_u32(buf, imm32)
+
+fn emit_shl_ri(buf, dst, count):
+    emit_rex_rb(buf, 1, 0, dst)
+    buf.add(193) // 0xC1 /4
+    buf.add(emit_modrm(3, 4, dst))
+    write_u8(buf, count)
+
+fn emit_shr_ri(buf, dst, count):
+    emit_rex_rb(buf, 1, 0, dst)
+    buf.add(193) // 0xC1 /5
+    buf.add(emit_modrm(3, 5, dst))
+    write_u8(buf, count)
+
+fn emit_sar_ri(buf, dst, count):
+    emit_rex_rb(buf, 1, 0, dst)
+    buf.add(193) // 0xC1 /7
+    buf.add(emit_modrm(3, 7, dst))
+    write_u8(buf, count)
+
+fn emit_neg_r(buf, dst):
+    emit_rex_rb(buf, 1, 0, dst)
+    buf.add(247) // 0xF7 /3
+    buf.add(emit_modrm(3, 3, dst))
+
+fn emit_inc_r(buf, dst):
+    emit_rex_rb(buf, 1, 0, dst)
+    buf.add(255) // 0xFF /0
+    buf.add(emit_modrm(3, 0, dst))
+
+fn emit_dec_r(buf, dst):
+    emit_rex_rb(buf, 1, 0, dst)
+    buf.add(255) // 0xFF /1
+    buf.add(emit_modrm(3, 1, dst))
+
+fn emit_inc_m(buf, base, disp):
+    emit_rex_rb(buf, 1, 0, base)
+    buf.add(255) // 0xFF /0
+    emit_mem_modrm(buf, 0, base, disp)
+
+fn emit_dec_m(buf, base, disp):
+    emit_rex_rb(buf, 1, 0, base)
+    buf.add(255) // 0xFF /1
+    emit_mem_modrm(buf, 1, base, disp)
+
+fn emit_cqo(buf):
+    buf.add(72)
+    buf.add(153) // 48 99
+
+fn emit_idiv_r(buf, src):
+    emit_rex_rb(buf, 1, 0, src)
+    buf.add(247) // 0xF7 /7
+    buf.add(emit_modrm(3, 7, src))
+
+fn emit_div_r(buf, src):
+    emit_rex_rb(buf, 1, 0, src)
+    buf.add(247) // 0xF7 /6
+    buf.add(emit_modrm(3, 6, src))
+
+fn emit_setcc_al(buf, set_code):
+    buf.add(15)
+    buf.add(set_code)
+    buf.add(192) // al
+
+fn emit_movzx_rax_al(buf):
+    buf.add(72)
+    buf.add(15)
+    buf.add(182)
+    buf.add(192)
+
+fn emit_rep_movsb(buf):
+    buf.add(243)
+    buf.add(164)
+
+fn emit_rep_stosb(buf):
+    buf.add(243)
+    buf.add(170)
+
+fn emit_rep_stosq(buf):
+    buf.add(243)
+    buf.add(72)
+    buf.add(171)
+
+fn emit_repe_cmpsb(buf):
+    buf.add(243)
+    buf.add(166)
+
+// --- [6] PILE & FLUX DE CONTROLE ---
+
+fn emit_push_r(buf, reg):
+    if reg >= 8:
+        buf.add(emit_rex(0, 0, 0, 1))
+    buf.add(80 + (reg % 8))
+
+fn emit_pop_r(buf, reg):
+    if reg >= 8:
+        buf.add(emit_rex(0, 0, 0, 1))
+    buf.add(88 + (reg % 8))
+
+// Empile/depile en gardant TOUJOURS RSP aligne sur 16 octets (ABI Win64)
+// Utilise LEA afin de preserver RFLAGS (comme push/pop materiels)
+fn emit_push16(buf, reg):
+    emit_lea_rm(buf, reg_rsp(), reg_rsp(), -16)
+    emit_mov_mr(buf, reg_rsp(), 0, reg)
+
+fn emit_pop16(buf, reg):
+    emit_mov_rm(buf, reg, reg_rsp(), 0)
+    emit_lea_rm(buf, reg_rsp(), reg_rsp(), 16)
+
+fn emit_ret(buf):
+    buf.add(195)
+
+fn emit_jmp(buf, rel32):
+    buf.add(233)
+    write_u32(buf, rel32)
+
+fn emit_jcc(buf, cond_code, rel32):
+    buf.add(15)
+    buf.add(cond_code)
+    write_u32(buf, rel32)
+
+fn emit_jmp_ph(buf):
+    emit_jmp(buf, 0)
+    return buf.length() - 4
+
+fn emit_jcc_ph(buf, cond_code):
+    emit_jcc(buf, cond_code, 0)
+    return buf.length() - 4
+
+fn patch_here(buf, patch_pos):
+    patch_u32(buf, patch_pos, buf.length() - (patch_pos + 4))
+
+fn emit_jmp_to(buf, target_off):
+    emit_jmp(buf, target_off - (buf.length() + 5))
+
+fn emit_jcc_to(buf, cond_code, target_off):
+    emit_jcc(buf, cond_code, target_off - (buf.length() + 6))
+
+fn emit_call_rel32(buf, rel32):
+    buf.add(232)
+    write_u32(buf, rel32)
+
+fn emit_call_r(buf, reg):
+    if reg >= 8:
+        buf.add(emit_rex(0, 0, 0, 1))
+    buf.add(255) // 0xFF /2
+    buf.add(emit_modrm(3, 2, reg))
+
+// Appels IAT différés (patchés en 2e passe avec le vrai IDATA_RVA dynamique)
+fn emit_call_iat(buf, ctx, iat_name):
+    buf.add(255)
+    buf.add(21) // FF 15 disp32
+    var ppos = buf.length()
+    write_u32(buf, 0)
+    ctx["iat_patches"].add([ppos, iat_name])
+
+fn emit_jmp_iat(buf, ctx, iat_name):
+    buf.add(255)
+    buf.add(37) // FF 25 disp32
+    var ppos = buf.length()
+    write_u32(buf, 0)
+    ctx["iat_patches"].add([ppos, iat_name])
+
+// Appels runtime internes (direct si déjà défini, sinon patch différé)
+fn emit_call_rt(buf, ctx, rt_name):
+    var target = ctx["rt_table"][rt_name]
+    if target != null:
+        emit_call_rel32(buf, target - (buf.length() + 5))
+    else:
+        var ppos = buf.length()
+        emit_call_rel32(buf, 0)
+        ctx["rt_patches"].add([ppos, rt_name])
+
+fn emit_jmp_rt(buf, ctx, rt_name):
+    var target = ctx["rt_table"][rt_name]
+    if target != null:
+        emit_jmp(buf, target - (buf.length() + 5))
+    else:
+        var ppos = buf.length()
+        emit_jmp(buf, 0)
+        ctx["rt_patches"].add([ppos, rt_name])
+
+// --- [7] INSTRUCTIONS SSE2 (DOUBLE 64-BIT) & x87 (SIN/COS) ---
+
+fn emit_movq_xmm_r(buf, xmm, gp):
+    buf.add(102) // 0x66
+    emit_rex_rb(buf, 1, xmm, gp)
+    buf.add(15)
+    buf.add(110) // 0F 6E
+    buf.add(emit_modrm(3, xmm, gp))
+
+fn emit_movq_r_xmm(buf, gp, xmm):
+    buf.add(102) // 0x66
+    emit_rex_rb(buf, 1, xmm, gp)
+    buf.add(15)
+    buf.add(126) // 0F 7E
+    buf.add(emit_modrm(3, xmm, gp))
+
+fn emit_cvtsi2sd(buf, xmm, gp):
+    buf.add(242) // 0xF2
+    emit_rex_rb(buf, 1, xmm, gp)
+    buf.add(15)
+    buf.add(42) // 0F 2A
+    buf.add(emit_modrm(3, xmm, gp))
+
+fn emit_cvttsd2si(buf, gp, xmm):
+    buf.add(242) // 0xF2
+    emit_rex_rb(buf, 1, gp, xmm)
+    buf.add(15)
+    buf.add(44) // 0F 2C
+    buf.add(emit_modrm(3, gp, xmm))
+
+fn emit_addsd(buf, dst_x, src_x):
+    buf.add(242)
+    emit_rex_rb(buf, 0, dst_x, src_x)
+    buf.add(15)
+    buf.add(88) // 0F 58
+    buf.add(emit_modrm(3, dst_x, src_x))
+
+fn emit_subsd(buf, dst_x, src_x):
+    buf.add(242)
+    emit_rex_rb(buf, 0, dst_x, src_x)
+    buf.add(15)
+    buf.add(92) // 0F 5C
+    buf.add(emit_modrm(3, dst_x, src_x))
+
+fn emit_mulsd(buf, dst_x, src_x):
+    buf.add(242)
+    emit_rex_rb(buf, 0, dst_x, src_x)
+    buf.add(15)
+    buf.add(89) // 0F 59
+    buf.add(emit_modrm(3, dst_x, src_x))
+
+fn emit_divsd(buf, dst_x, src_x):
+    buf.add(242)
+    emit_rex_rb(buf, 0, dst_x, src_x)
+    buf.add(15)
+    buf.add(94) // 0F 5E
+    buf.add(emit_modrm(3, dst_x, src_x))
+
+fn emit_sqrtsd(buf, dst_x, src_x):
+    buf.add(242)
+    emit_rex_rb(buf, 0, dst_x, src_x)
+    buf.add(15)
+    buf.add(81) // 0F 51
+    buf.add(emit_modrm(3, dst_x, src_x))
+
+fn emit_ucomisd(buf, x1, x2):
+    buf.add(102)
+    emit_rex_rb(buf, 0, x1, x2)
+    buf.add(15)
+    buf.add(46) // 0F 2E
+    buf.add(emit_modrm(3, x1, x2))
+
+fn emit_fld_m64(buf, base, disp):
+    emit_rex_rb(buf, 0, 0, base)
+    buf.add(221) // 0xDD /0
+    emit_mem_modrm(buf, 0, base, disp)
+
+fn emit_fstp_m64(buf, base, disp):
+    emit_rex_rb(buf, 0, 0, base)
+    buf.add(221) // 0xDD /3
+    emit_mem_modrm(buf, 3, base, disp)
+
+fn emit_fsin(buf):
+    buf.add(217)
+    buf.add(254) // D9 FE
+
+fn emit_fcos(buf):
+    buf.add(217)
+    buf.add(255) // D9 FF

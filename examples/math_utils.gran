@@ -1,4 +1,9 @@
-// Module d'utilitaires mathematiques et de combat pour Gran
+// Module d'utilitaires mathematiques et de combat pour Gran v2.1
+
+struct Resultat:
+    ok = true
+    valeur = 0
+    erreur = ""
 
 entity Sort:
     var nom = "Boule de feu"
@@ -6,11 +11,11 @@ entity Sort:
     var puissance = 50
 
 fn division_securisee(a, b):
-    if b == 0:
-        throw "Erreur: Division par zero impossible dans division_securisee"
-    return a / b
+    if b == 0 or b == 0.0:
+        return Resultat(ok: false, valeur: 0.0, erreur: "Division par zero impossible dans division_securisee")
+    return Resultat(ok: true, valeur: float(a) / float(b), erreur: "")
 
 fn lancer_sort(sort, mana_dispo):
     if mana_dispo < sort.mana_cout:
-        throw "Mana insuffisant pour lancer " + sort.nom
-    return sort.puissance
+        return Resultat(ok: false, valeur: 0, erreur: "Mana insuffisant pour lancer " + sort.nom)
+    return Resultat(ok: true, valeur: sort.puissance, erreur: "")

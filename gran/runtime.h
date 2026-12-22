@@ -10,6 +10,8 @@
 #include <stdarg.h>
 #include <time.h>
 #include <setjmp.h>
+#include <limits.h>
+#include <stdint.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -123,11 +125,13 @@ GranValue gran_list_slice(GranValue list_val, GranValue start_val, GranValue end
 
 // Dictionnaires / Maps
 GranValue gran_val_map(size_t count, ...);
+GranValue gran_val_map_kv(size_t count, ...);
 GranValue gran_map_get(GranValue map_val, GranValue key_val);
 GranValue gran_map_set(GranValue map_val, GranValue key_val, GranValue val);
 GranValue gran_map_keys(GranValue map_val);
 GranValue gran_map_values(GranValue map_val);
 GranValue gran_map_has(GranValue map_val, GranValue key_val);
+GranValue gran_contains(GranValue obj_val, GranValue item_val);
 GranValue gran_map_remove(GranValue map_val, GranValue key_val);
 GranValue gran_map_length(GranValue map_val);
 

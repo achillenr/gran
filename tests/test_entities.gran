@@ -1,6 +1,5 @@
 // ===================================================================
-// TEST_ENTITIES.GRAN - Validation des Entités & Objets Pur Machine PE32+
-// Option 1 : Définition, Instanciation, Lecture et Écriture de membres
+// TEST_ENTITIES.GRAN - Validation des Entites & Objets Pur Machine PE32+
 // ===================================================================
 
 entity Point:
@@ -13,39 +12,34 @@ entity Player:
     var hp
     var score
 
-gran:
-    print("=== TEST ENTITES ET OBJETS PUR MACHINE PE32+ ===")
-    print("----------------------------------------")
-    print("Test 1 : Creation de Point(10, 20)")
-    var pt = Point(10, 20)
-    print("Point x :")
-    print(pt.x)
-    print("Point y :")
-    print(pt.y)
+fn check(label, actual, expected):
+    if actual == expected:
+        return 0
+    print("[ECHEC]", label, "attendu:", expected, "obtenu:", actual)
+    return 1
 
-    print("----------------------------------------")
-    print("Test 2 : Modification directe pt.x = 42, pt.y = 84")
+gran:
+    var err = 0
+
+    var pt = Point(10, 20)
+    err += check("pt_x", pt.x, 10)
+    err += check("pt_y", pt.y, 20)
+
     pt.x = 42
     pt.y = 84
-    print("Nouveau x :")
-    print(pt.x)
-    print("Nouveau y :")
-    print(pt.y)
+    err += check("pt_x_mut", pt.x, 42)
+    err += check("pt_y_mut", pt.y, 84)
 
-    print("----------------------------------------")
-    print("Test 3 : Creation de Player(100, 200, 50, 0)")
     var hero = Player(100, 200, 50, 0)
-    print("Hero HP initial :")
-    print(hero.hp)
+    err += check("hero_hp_init", hero.hp, 50)
 
-    print("----------------------------------------")
-    print("Test 4 : Incrementation hero.hp += 25, hero.score += 1000")
     hero.hp += 25
     hero.score += 1000
-    print("Hero HP apres soin (attendu 75) :")
-    print(hero.hp)
-    print("Hero Score (attendu 1000) :")
-    print(hero.score)
+    err += check("hero_hp_after", hero.hp, 75)
+    err += check("hero_score", hero.score, 1000)
 
-    print("----------------------------------------")
-    print("=== TEST ENTITES REUSSI AVEC SUCCES ===")
+    if err == 0:
+        print("[OK] TEST ENTITES REUSSI")
+        return 0
+    print("[ECHEC] Nombre d'erreurs :", err)
+    return 1

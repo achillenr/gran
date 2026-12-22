@@ -1,0 +1,1371 @@
+// ===================================================================
+// COMPILER/RT_CONTAINERS_SYS.GRAN - Listes, Dictionnaires dynamiques,
+// Dispatchers polymorphes, CLI args, Fichiers I/O & GUI Win32 2D
+// ===================================================================
+
+fn emit_rt_containers_sys(buf, ctx):
+    // -------------------------------------------------------------
+    // 26. LISTES (type_id = -5, 40 octets : [0]=rc, [8]=-5, [16]=len, [24]=items_ptr, [32]=cap)
+    // -------------------------------------------------------------
+    // rt_list_new(rcx = raw_cap) -> rax = GranList*
+    var f_ln = rt_begin(buf, ctx, "rt_list_new", [reg_rbx(), reg_rsi()], 32)
+    emit_mov_rr(buf, reg_rbx(), reg_rcx())
+    emit_cmp_ri(buf, reg_rbx(), 4)
+    var jge_ln_cap = emit_jcc_ph(buf, cond_jge())
+    emit_mov_ri32(buf, reg_rbx(), 4)
+    patch_here(buf, jge_ln_cap)
+    emit_mov_ri32(buf, reg_rcx(), 40)
+    emit_call_rt(buf, ctx, "rt_alloc")
+    emit_mov_rr(buf, reg_rsi(), reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_shl_ri(buf, reg_rcx(), 3)
+    emit_call_rt(buf, ctx, "rt_alloc")
+    emit_mov_mi32(buf, reg_rsi(), 0, 1)  // ref_count
+    emit_mov_mi32(buf, reg_rsi(), 8, -5) // type = list
+    emit_mov_mi32(buf, reg_rsi(), 16, 0) // len = 0
+    emit_mov_mr(buf, reg_rsi(), 24, reg_rax()) // items_ptr
+    emit_mov_mr(buf, reg_rsi(), 32, reg_rbx()) // cap
+    emit_mov_rr(buf, reg_rax(), reg_rsi())
+    rt_end(buf, f_ln)
+
+    // rt_list_add(rcx = list, rdx = tagged_val) -> rax = list
+    // Libere l'ancien buffer lors d'une reallocation + retient la valeur ajoutee !
+    var f_la = rt_begin(buf, ctx, "rt_list_add", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 32)
+    emit_mov_rr(buf, reg_rbx(), reg_rcx()) // list
+    emit_mov_rr(buf, reg_r14(), reg_rdx()) // val
+    emit_mov_rr(buf, reg_rcx(), reg_r14())
+    emit_call_rt(buf, ctx, "rt_retain")
+
+    emit_mov_rm(buf, reg_rax(), reg_rbx(), 16) // len
+    emit_mov_rm(buf, reg_rcx(), reg_rbx(), 32) // cap
+    emit_cmp_rr(buf, reg_rax(), reg_rcx())
+    var jl_la_space = emit_jcc_ph(buf, cond_jl())
+
+    // Agrandir : new_cap = cap * 2
+    emit_shl_ri(buf, reg_rcx(), 1)
+    emit_mov_mr(buf, reg_rbx(), 32, reg_rcx())
+    emit_shl_ri(buf, reg_rcx(), 3) // bytes
+    emit_call_rt(buf, ctx, "rt_alloc")
+    emit_mov_rr(buf, reg_rdi(), reg_rax()) // new_items
+    emit_mov_rm(buf, reg_rsi(), reg_rbx(), 24) // old_items
+    emit_mov_rm(buf, reg_rcx(), reg_rbx(), 16) // len
+    emit_shl_ri(buf, reg_rcx(), 3) // len * 8 bytes
+    emit_push16(buf, reg_rdi())
+    emit_push16(buf, reg_rsi())
+    emit_rep_movsb(buf)
+    emit_pop16(buf, reg_rcx()) // old_items
+    emit_pop16(buf, reg_rdi()) // new_items
+    emit_mov_mr(buf, reg_rbx(), 24, reg_rdi())
+    emit_call_rt(buf, ctx, "rt_free") // Libere l'ancien buffer items !
+
+    patch_here(buf, jl_la_space)
+    emit_mov_rm(buf, reg_rax(), reg_rbx(), 16) // len
+    emit_mov_rm(buf, reg_rdx(), reg_rbx(), 24) // items
+    emit_mov_mr_idx(buf, reg_rdx(), reg_rax(), 3, 0, reg_r14())
+    emit_inc_m(buf, reg_rbx(), 16)
+    emit_mov_rr(buf, reg_rax(), reg_rbx())
+    rt_end(buf, f_la)
+
+    // rt_list_get(rcx = list, rdx = tagged_idx) -> rax = val ou null (bounds checked + idx negatif)
+    ctx["rt_table"]["rt_list_get"] = buf.length()
+    emit_sar_ri(buf, reg_rdx(), 1)
+    emit_mov_rm(buf, reg_r8(), reg_rcx(), 16) // len
+    emit_cmp_ri(buf, reg_rdx(), 0)
+    var jge_lg_pos = emit_jcc_ph(buf, cond_jge())
+    emit_add_rr(buf, reg_rdx(), reg_r8())
+    patch_here(buf, jge_lg_pos)
+    emit_cmp_ri(buf, reg_rdx(), 0)
+    var jl_lg_oob = emit_jcc_ph(buf, cond_jl())
+    emit_cmp_rr(buf, reg_rdx(), reg_r8())
+    var jge_lg_oob = emit_jcc_ph(buf, cond_jge())
+    emit_mov_rm(buf, reg_rax(), reg_rcx(), 24)
+    emit_mov_rm_idx(buf, reg_rax(), reg_rax(), reg_rdx(), 3, 0)
+    emit_ret(buf)
+    patch_here(buf, jl_lg_oob)
+    patch_here(buf, jge_lg_oob)
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    emit_ret(buf)
+
+    // rt_list_set(rcx = list, rdx = tagged_idx, r8 = tagged_val)
+    var f_ls = rt_begin(buf, ctx, "rt_list_set", [reg_rbx(), reg_rsi(), reg_rdi()], 32)
+    emit_mov_rr(buf, reg_rbx(), reg_rcx())
+    emit_mov_rr(buf, reg_rsi(), reg_rdx())
+    emit_sar_ri(buf, reg_rsi(), 1)
+    emit_mov_rr(buf, reg_rdi(), reg_r8())
+    emit_mov_rm(buf, reg_rax(), reg_rbx(), 16) // len
+    emit_cmp_ri(buf, reg_rsi(), 0)
+    var jge_ls_pos = emit_jcc_ph(buf, cond_jge())
+    emit_add_rr(buf, reg_rsi(), reg_rax())
+    patch_here(buf, jge_ls_pos)
+    emit_cmp_ri(buf, reg_rsi(), 0)
+    var jl_ls_oob = emit_jcc_ph(buf, cond_jl())
+    emit_cmp_rr(buf, reg_rsi(), reg_rax())
+    var jge_ls_oob = emit_jcc_ph(buf, cond_jge())
+    // Retain new first (safe for self-assign), then release old
+    emit_mov_rr(buf, reg_rcx(), reg_rdi())
+    emit_call_rt(buf, ctx, "rt_retain")
+    emit_mov_rm(buf, reg_rax(), reg_rbx(), 24)
+    emit_mov_rm_idx(buf, reg_rcx(), reg_rax(), reg_rsi(), 3, 0)
+    emit_call_rt(buf, ctx, "rt_release")
+    emit_mov_rm(buf, reg_rax(), reg_rbx(), 24)
+    emit_mov_mr_idx(buf, reg_rax(), reg_rsi(), 3, 0, reg_rdi())
+    patch_here(buf, jl_ls_oob)
+    patch_here(buf, jge_ls_oob)
+    emit_mov_rr(buf, reg_rax(), reg_rdi())
+    rt_end(buf, f_ls)
+
+    // rt_len(rcx = list/dict/str) -> rax = tagged int
+    ctx["rt_table"]["rt_len"] = buf.length()
+    emit_test_rr(buf, reg_rcx(), reg_rcx())
+    var jz_len_z = emit_jcc_ph(buf, cond_je())
+    emit_test_ri(buf, reg_rcx(), 7)
+    var jnz_len_z = emit_jcc_ph(buf, cond_jne())
+    emit_mov_rm(buf, reg_rax(), reg_rcx(), 16)
+    emit_shl_ri(buf, reg_rax(), 1)
+    emit_or_ri(buf, reg_rax(), 1)
+    emit_ret(buf)
+    patch_here(buf, jz_len_z)
+    patch_here(buf, jnz_len_z)
+    emit_mov_ri32(buf, reg_rax(), 1) // tagged 0
+    emit_ret(buf)
+
+    // rt_list_first(rcx = list) -> rax = val ou null
+    ctx["rt_table"]["rt_list_first"] = buf.length()
+    emit_test_rr(buf, reg_rcx(), reg_rcx())
+    var jz_lf_z = emit_jcc_ph(buf, cond_je())
+    emit_cmp_mi(buf, reg_rcx(), 16, 0)
+    var jle_lf_z = emit_jcc_ph(buf, cond_jle())
+    emit_mov_rm(buf, reg_rax(), reg_rcx(), 24)
+    emit_mov_rm(buf, reg_rax(), reg_rax(), 0)
+    emit_ret(buf)
+    patch_here(buf, jz_lf_z)
+    patch_here(buf, jle_lf_z)
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    emit_ret(buf)
+
+    // rt_list_last(rcx = list) -> rax = val ou null
+    ctx["rt_table"]["rt_list_last"] = buf.length()
+    emit_test_rr(buf, reg_rcx(), reg_rcx())
+    var jz_ll_z = emit_jcc_ph(buf, cond_je())
+    emit_mov_rm(buf, reg_rdx(), reg_rcx(), 16)
+    emit_cmp_ri(buf, reg_rdx(), 0)
+    var jle_ll_z = emit_jcc_ph(buf, cond_jle())
+    emit_dec_r(buf, reg_rdx())
+    emit_mov_rm(buf, reg_rax(), reg_rcx(), 24)
+    emit_mov_rm_idx(buf, reg_rax(), reg_rax(), reg_rdx(), 3, 0)
+    emit_ret(buf)
+    patch_here(buf, jz_ll_z)
+    patch_here(buf, jle_ll_z)
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    emit_ret(buf)
+
+    // rt_list_remove(rcx = list, rdx = tagged_idx) -> rax = removed (ownership transfere)
+    ctx["rt_table"]["rt_list_remove"] = buf.length()
+    emit_sar_ri(buf, reg_rdx(), 1)
+    emit_mov_rm(buf, reg_r8(), reg_rcx(), 16) // len
+    emit_cmp_ri(buf, reg_rdx(), 0)
+    var jge_lr_pos = emit_jcc_ph(buf, cond_jge())
+    emit_add_rr(buf, reg_rdx(), reg_r8())
+    patch_here(buf, jge_lr_pos)
+    emit_cmp_ri(buf, reg_rdx(), 0)
+    var jl_lr_oob = emit_jcc_ph(buf, cond_jl())
+    emit_cmp_rr(buf, reg_rdx(), reg_r8())
+    var jge_lr_oob = emit_jcc_ph(buf, cond_jge())
+    emit_mov_rm(buf, reg_r9(), reg_rcx(), 24) // items
+    emit_mov_rm_idx(buf, reg_rax(), reg_r9(), reg_rdx(), 3, 0) // removed
+    emit_dec_r(buf, reg_r8())
+    emit_mov_mr(buf, reg_rcx(), 16, reg_r8())
+    var lr_loop = buf.length()
+    emit_cmp_rr(buf, reg_rdx(), reg_r8())
+    var jge_lr_done = emit_jcc_ph(buf, cond_jge())
+    emit_mov_rm_idx(buf, reg_r10(), reg_r9(), reg_rdx(), 3, 8)
+    emit_mov_mr_idx(buf, reg_r9(), reg_rdx(), 3, 0, reg_r10())
+    emit_inc_r(buf, reg_rdx())
+    emit_jmp_to(buf, lr_loop)
+    patch_here(buf, jl_lr_oob)
+    patch_here(buf, jge_lr_oob)
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    patch_here(buf, jge_lr_done)
+    emit_ret(buf)
+
+    // rt_list_slice(rcx = list, rdx = start_tagged_or_null, r8 = end_tagged_or_null)
+    var f_lsl = rt_begin(buf, ctx, "rt_list_slice", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 32)
+    emit_mov_rr(buf, reg_rbx(), reg_rcx()) // src list
+    emit_mov_rm(buf, reg_r9(), reg_rbx(), 16) // len
+    // start
+    emit_test_rr(buf, reg_rdx(), reg_rdx())
+    var jz_lsl_s0 = emit_jcc_ph(buf, cond_je())
+    emit_sar_ri(buf, reg_rdx(), 1)
+    emit_cmp_ri(buf, reg_rdx(), 0)
+    var jge_lsl_sp = emit_jcc_ph(buf, cond_jge())
+    emit_add_rr(buf, reg_rdx(), reg_r9())
+    patch_here(buf, jge_lsl_sp)
+    emit_cmp_ri(buf, reg_rdx(), 0)
+    var jge_lsl_s1 = emit_jcc_ph(buf, cond_jge())
+    patch_here(buf, jz_lsl_s0)
+    emit_xor_rr(buf, reg_rdx(), reg_rdx())
+    patch_here(buf, jge_lsl_s1)
+    emit_cmp_rr(buf, reg_rdx(), reg_r9())
+    var jle_lsl_s2 = emit_jcc_ph(buf, cond_jle())
+    emit_mov_rr(buf, reg_rdx(), reg_r9())
+    patch_here(buf, jle_lsl_s2)
+    emit_mov_rr(buf, reg_rsi(), reg_rdx()) // rsi = start
+    // end
+    emit_test_rr(buf, reg_r8(), reg_r8())
+    var jnz_lsl_en = emit_jcc_ph(buf, cond_jne())
+    emit_mov_rr(buf, reg_r8(), reg_r9())
+    var jmp_lsl_ec = emit_jmp_ph(buf)
+    patch_here(buf, jnz_lsl_en)
+    emit_sar_ri(buf, reg_r8(), 1)
+    emit_cmp_ri(buf, reg_r8(), 0)
+    var jge_lsl_ep = emit_jcc_ph(buf, cond_jge())
+    emit_add_rr(buf, reg_r8(), reg_r9())
+    patch_here(buf, jge_lsl_ep)
+    emit_cmp_ri(buf, reg_r8(), 0)
+    var jge_lsl_e1 = emit_jcc_ph(buf, cond_jge())
+    emit_xor_rr(buf, reg_r8(), reg_r8())
+    patch_here(buf, jge_lsl_e1)
+    emit_cmp_rr(buf, reg_r8(), reg_r9())
+    var jle_lsl_e2 = emit_jcc_ph(buf, cond_jle())
+    emit_mov_rr(buf, reg_r8(), reg_r9())
+    patch_here(buf, jle_lsl_e2)
+    patch_here(buf, jmp_lsl_ec)
+    emit_mov_rr(buf, reg_rdi(), reg_r8()) // rdi = end
+    emit_cmp_rr(buf, reg_rdi(), reg_rsi())
+    var jge_lsl_ok = emit_jcc_ph(buf, cond_jge())
+    emit_mov_rr(buf, reg_rdi(), reg_rsi())
+    patch_here(buf, jge_lsl_ok)
+    emit_mov_rr(buf, reg_rcx(), reg_rdi())
+    emit_sub_rr(buf, reg_rcx(), reg_rsi())
+    emit_call_rt(buf, ctx, "rt_list_new")
+    emit_mov_rr(buf, reg_r14(), reg_rax()) // dst list
+    var lsl_loop = buf.length()
+    emit_cmp_rr(buf, reg_rsi(), reg_rdi())
+    var jge_lsl_done = emit_jcc_ph(buf, cond_jge())
+    emit_mov_rm(buf, reg_rax(), reg_rbx(), 24)
+    emit_mov_rm_idx(buf, reg_rdx(), reg_rax(), reg_rsi(), 3, 0)
+    emit_mov_rr(buf, reg_rcx(), reg_r14())
+    emit_call_rt(buf, ctx, "rt_list_add")
+    emit_inc_r(buf, reg_rsi())
+    emit_jmp_to(buf, lsl_loop)
+    patch_here(buf, jge_lsl_done)
+    emit_mov_rr(buf, reg_rax(), reg_r14())
+    rt_end(buf, f_lsl)
+
+    // rt_list_contains(rcx = list, rdx = val) -> tagged bool (2/6)
+    var f_lc = rt_begin(buf, ctx, "rt_list_contains", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 32)
+    emit_mov_rr(buf, reg_rbx(), reg_rcx())
+    emit_mov_rr(buf, reg_r14(), reg_rdx())
+    emit_xor_rr(buf, reg_rsi(), reg_rsi())
+    emit_mov_rm(buf, reg_rdi(), reg_rbx(), 16)
+    var lc_loop = buf.length()
+    emit_cmp_rr(buf, reg_rsi(), reg_rdi())
+    var jge_lc_f = emit_jcc_ph(buf, cond_jge())
+    emit_mov_rm(buf, reg_rax(), reg_rbx(), 24)
+    emit_mov_rm_idx(buf, reg_rcx(), reg_rax(), reg_rsi(), 3, 0)
+    emit_mov_rr(buf, reg_rdx(), reg_r14())
+    emit_call_rt(buf, ctx, "rt_eq")
+    emit_cmp_ri(buf, reg_rax(), 6)
+    var je_lc_t = emit_jcc_ph(buf, cond_je())
+    emit_inc_r(buf, reg_rsi())
+    emit_jmp_to(buf, lc_loop)
+    patch_here(buf, jge_lc_f)
+    emit_mov_ri32(buf, reg_rax(), 2)
+    patch_here(buf, je_lc_t)
+    rt_end(buf, f_lc)
+
+    // rt_list_join(rcx = list, rdx = sep GranStr*) -> rax = GranStr*
+    var f_lj = rt_begin(buf, ctx, "rt_list_join", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 48)
+    emit_mov_rr(buf, reg_rbx(), reg_rcx()) // list
+    emit_mov_mr(buf, reg_rsp(), 32, reg_rdx()) // sep
+    emit_xor_rr(buf, reg_rcx(), reg_rcx())
+    emit_call_rt(buf, ctx, "rt_str_new")
+    emit_mov_rr(buf, reg_r14(), reg_rax()) // acc = ""
+    emit_xor_rr(buf, reg_rsi(), reg_rsi()) // i = 0
+    emit_mov_rm(buf, reg_rdi(), reg_rbx(), 16) // len
+    var lj_loop = buf.length()
+    emit_cmp_rr(buf, reg_rsi(), reg_rdi())
+    var jge_lj_done = emit_jcc_ph(buf, cond_jge())
+    emit_test_rr(buf, reg_rsi(), reg_rsi())
+    var jz_lj_nosep = emit_jcc_ph(buf, cond_je())
+    emit_mov_rr(buf, reg_rcx(), reg_r14())
+    emit_mov_rm(buf, reg_rdx(), reg_rsp(), 32)
+    emit_call_rt(buf, ctx, "rt_str_concat")
+    emit_mov_rr(buf, reg_rcx(), reg_r14())
+    emit_mov_rr(buf, reg_r14(), reg_rax())
+    emit_call_rt(buf, ctx, "rt_release")
+    patch_here(buf, jz_lj_nosep)
+    emit_mov_rm(buf, reg_rax(), reg_rbx(), 24)
+    emit_mov_rm_idx(buf, reg_rcx(), reg_rax(), reg_rsi(), 3, 0)
+    emit_call_rt(buf, ctx, "rt_to_str")
+    emit_mov_mr(buf, reg_rsp(), 40, reg_rax()) // elem_str
+    emit_mov_rr(buf, reg_rcx(), reg_r14())
+    emit_mov_rr(buf, reg_rdx(), reg_rax())
+    emit_call_rt(buf, ctx, "rt_str_concat")
+    emit_mov_rr(buf, reg_rcx(), reg_r14())
+    emit_mov_rr(buf, reg_r14(), reg_rax())
+    emit_call_rt(buf, ctx, "rt_release")
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 40)
+    emit_call_rt(buf, ctx, "rt_release")
+    emit_inc_r(buf, reg_rsi())
+    emit_jmp_to(buf, lj_loop)
+    patch_here(buf, jge_lj_done)
+    emit_mov_rr(buf, reg_rax(), reg_r14())
+    rt_end(buf, f_lj)
+
+    // -------------------------------------------------------------
+    // 27. DICTIONNAIRES DYNAMIQUES (type_id = -3, 48 octets)
+    // [0]=rc, [8]=-3, [16]=count, [24]=cap (pow2), [32]=buckets_ptr, [40]=used
+    // Bucket (24 octets): [0]=hash (0=vide, -1=tombstone, >0=actif), [8]=key, [16]=val
+    // -------------------------------------------------------------
+    // rt_dict_new() -> rax = GranDict*
+    var f_dn = rt_begin(buf, ctx, "rt_dict_new", [reg_rbx(), reg_rdi()], 32)
+    emit_mov_ri32(buf, reg_rcx(), 48)
+    emit_call_rt(buf, ctx, "rt_alloc")
+    emit_mov_rr(buf, reg_rbx(), reg_rax())
+    emit_mov_mi32(buf, reg_rbx(), 0, 1)
+    emit_mov_mi32(buf, reg_rbx(), 8, -3)
+    emit_mov_mi32(buf, reg_rbx(), 16, 0)  // count
+    emit_mov_mi32(buf, reg_rbx(), 24, 16) // cap
+    emit_mov_mi32(buf, reg_rbx(), 40, 0)  // used
+    emit_mov_ri32(buf, reg_rcx(), 384)    // 16 * 24
+    emit_call_rt(buf, ctx, "rt_alloc")
+    emit_mov_mr(buf, reg_rbx(), 32, reg_rax())
+    emit_mov_rr(buf, reg_rdi(), reg_rax())
+    emit_mov_ri32(buf, reg_rcx(), 48) // 48 qwords = 384 bytes
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    emit_rep_stosq(buf)
+    emit_mov_rr(buf, reg_rax(), reg_rbx())
+    rt_end(buf, f_dn)
+
+    // rt_hash_key(rcx = tagged_key) -> rax = hash (> 0, 63-bit positif)
+    // ZERO heuristique de pointeur : test rcx, 7 exact !
+    var f_hk = rt_begin(buf, ctx, "rt_hash_key", [reg_rsi()], 0)
+    // FNV-1a offset basis = 0xcbf29ce484222325, prime = 0x100000001b3
+    // On charge les constantes exactes en 2 moities ou octets directs
+    emit_test_rr(buf, reg_rcx(), reg_rcx())
+    var jz_hk_scal = emit_jcc_ph(buf, cond_je())
+    emit_test_ri(buf, reg_rcx(), 7)
+    var jnz_hk_scal = emit_jcc_ph(buf, cond_jne())
+    emit_cmp_mi(buf, reg_rcx(), 8, -2) // string ?
+    var jne_hk_scal = emit_jcc_ph(buf, cond_jne())
+
+    // Hash FNV-1a chaine
+    emit_mov_rm(buf, reg_r8(), reg_rcx(), 16) // len
+    emit_lea_rm(buf, reg_rsi(), reg_rcx(), 24) // chars
+    // mov rax, 0xcbf29ce484222325
+    buf.add(72)
+    buf.add(184)
+    buf.add(37)
+    buf.add(35)
+    buf.add(34)
+    buf.add(132)
+    buf.add(228)
+    buf.add(156)
+    buf.add(242)
+    buf.add(203)
+    // mov r9, 0x100000001b3
+    buf.add(73)
+    buf.add(185)
+    buf.add(179)
+    buf.add(1)
+    buf.add(0)
+    buf.add(0)
+    buf.add(1)
+    buf.add(0)
+    buf.add(0)
+    buf.add(0)
+    var hk_loop = buf.length()
+    emit_test_rr(buf, reg_r8(), reg_r8())
+    var jz_hk_mask = emit_jcc_ph(buf, cond_je())
+    emit_movzx_r_mb(buf, reg_rdx(), reg_rsi(), 0)
+    emit_xor_rr(buf, reg_rax(), reg_rdx())
+    emit_imul_rr(buf, reg_rax(), reg_r9())
+    emit_inc_r(buf, reg_rsi())
+    emit_dec_r(buf, reg_r8())
+    emit_jmp_to(buf, hk_loop)
+
+    // Hash scalaire (int/bool/null/float/obj)
+    patch_here(buf, jz_hk_scal)
+    patch_here(buf, jnz_hk_scal)
+    patch_here(buf, jne_hk_scal)
+    // Normaliser bool true(6)->3, false(2)->1 pour que d[true] == d[1]
+    emit_cmp_ri(buf, reg_rcx(), 6)
+    var jne_hk_b1 = emit_jcc_ph(buf, cond_jne())
+    emit_mov_ri32(buf, reg_rcx(), 3)
+    patch_here(buf, jne_hk_b1)
+    emit_cmp_ri(buf, reg_rcx(), 2)
+    var jne_hk_b2 = emit_jcc_ph(buf, cond_jne())
+    emit_mov_ri32(buf, reg_rcx(), 1)
+    patch_here(buf, jne_hk_b2)
+    buf.add(72)
+    buf.add(184)
+    buf.add(37)
+    buf.add(35)
+    buf.add(34)
+    buf.add(132)
+    buf.add(228)
+    buf.add(156)
+    buf.add(242)
+    buf.add(203)
+    buf.add(73)
+    buf.add(185)
+    buf.add(179)
+    buf.add(1)
+    buf.add(0)
+    buf.add(0)
+    buf.add(1)
+    buf.add(0)
+    buf.add(0)
+    buf.add(0)
+    emit_xor_rr(buf, reg_rax(), reg_rcx())
+    emit_imul_rr(buf, reg_rax(), reg_r9())
+
+    patch_here(buf, jz_hk_mask)
+    // Masquer positif 63 bits et non nul (> 0)
+    emit_shl_ri(buf, reg_rax(), 1)
+    emit_shr_ri(buf, reg_rax(), 1)
+    emit_test_rr(buf, reg_rax(), reg_rax())
+    var jnz_hk_ok = emit_jcc_ph(buf, cond_jne())
+    emit_mov_ri32(buf, reg_rax(), 1)
+    patch_here(buf, jnz_hk_ok)
+    rt_end(buf, f_hk)
+
+    // rt_dict_rehash(rcx = dict) : double la capacite, purge les tombstones, libere les anciens buckets
+    var f_drh = rt_begin(buf, ctx, "rt_dict_rehash", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 64)
+    emit_mov_rr(buf, reg_rbx(), reg_rcx()) // dict
+    emit_mov_rm(buf, reg_rsi(), reg_rbx(), 24) // old_cap
+    emit_mov_rm(buf, reg_r14(), reg_rbx(), 32) // old_buckets
+    emit_mov_mr(buf, reg_rsp(), 32, reg_rsi()) // save old_cap
+    emit_mov_mr(buf, reg_rsp(), 40, reg_r14()) // save old_buckets
+
+    // new_cap = old_cap * 2
+    emit_mov_rr(buf, reg_rax(), reg_rsi())
+    emit_shl_ri(buf, reg_rax(), 1)
+    emit_mov_mr(buf, reg_rbx(), 24, reg_rax())
+    emit_mov_mr(buf, reg_rsp(), 48, reg_rax()) // save new_cap
+
+    // Alloc new_cap * 24 bytes
+    emit_lea_rm_idx(buf, reg_rcx(), reg_rax(), reg_rax(), 1, 0) // new_cap * 3
+    emit_shl_ri(buf, reg_rcx(), 3) // new_cap * 24
+    emit_push16(buf, reg_rcx())
+    emit_call_rt(buf, ctx, "rt_alloc")
+    emit_pop16(buf, reg_rcx())
+    emit_mov_mr(buf, reg_rbx(), 32, reg_rax()) // new_buckets
+    // Zero new_buckets (rcx / 8 qwords)
+    emit_mov_rr(buf, reg_rdi(), reg_rax())
+    emit_shr_ri(buf, reg_rcx(), 3)
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    emit_rep_stosq(buf)
+
+    // Re-inserer toutes les entrees actives (hash > 0)
+    emit_mov_rm(buf, reg_rdi(), reg_rsp(), 48) // new_cap
+    emit_dec_r(buf, reg_rdi()) // new_mask = new_cap - 1
+    emit_xor_rr(buf, reg_rsi(), reg_rsi()) // i = 0
+    var drh_outer = buf.length()
+    emit_mov_rm(buf, reg_rax(), reg_rsp(), 32) // old_cap
+    emit_cmp_rr(buf, reg_rsi(), reg_rax())
+    var jge_drh_done = emit_jcc_ph(buf, cond_jge())
+
+    // old_entry = old_buckets + i*24
+    emit_lea_rm_idx(buf, reg_rax(), reg_rsi(), reg_rsi(), 1, 0)
+    emit_shl_ri(buf, reg_rax(), 3)
+    emit_mov_rm(buf, reg_r8(), reg_rsp(), 40) // old_buckets
+    emit_add_rr(buf, reg_r8(), reg_rax())     // r8 = old_entry
+    emit_mov_rm(buf, reg_r9(), reg_r8(), 0)   // hash
+    emit_cmp_ri(buf, reg_r9(), 0)
+    var jle_drh_skip = emit_jcc_ph(buf, cond_jle())
+
+    // Sonde dans new_buckets : slot = hash & new_mask
+    emit_mov_rr(buf, reg_r10(), reg_r9())
+    emit_and_rr(buf, reg_r10(), reg_rdi()) // r10 = slot
+    emit_mov_rm(buf, reg_r14(), reg_rbx(), 32) // new_buckets
+    var drh_probe = buf.length()
+    emit_lea_rm_idx(buf, reg_rax(), reg_r10(), reg_r10(), 1, 0)
+    emit_shl_ri(buf, reg_rax(), 3)
+    emit_add_rr(buf, reg_rax(), reg_r14()) // rax = dst entry
+    emit_cmp_mi(buf, reg_rax(), 0, 0)
+    var je_drh_put = emit_jcc_ph(buf, cond_je())
+    emit_inc_r(buf, reg_r10())
+    emit_and_rr(buf, reg_r10(), reg_rdi())
+    emit_jmp_to(buf, drh_probe)
+
+    patch_here(buf, je_drh_put)
+    emit_mov_mr(buf, reg_rax(), 0, reg_r9())
+    emit_mov_rm(buf, reg_rcx(), reg_r8(), 8)
+    emit_mov_mr(buf, reg_rax(), 8, reg_rcx())
+    emit_mov_rm(buf, reg_rcx(), reg_r8(), 16)
+    emit_mov_mr(buf, reg_rax(), 16, reg_rcx())
+
+    patch_here(buf, jle_drh_skip)
+    emit_inc_r(buf, reg_rsi())
+    emit_jmp_to(buf, drh_outer)
+
+    patch_here(buf, jge_drh_done)
+    // used = count (plus aucun tombstone)
+    emit_mov_rm(buf, reg_rax(), reg_rbx(), 16)
+    emit_mov_mr(buf, reg_rbx(), 40, reg_rax())
+    // Liberer old_buckets
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 40)
+    emit_call_rt(buf, ctx, "rt_free")
+    rt_end(buf, f_drh)
+
+    // rt_dict_find(rcx = dict, rdx = key) -> rax = entry_ptr ou 0 (helper interne pour get/contains/remove)
+    var f_df = rt_begin(buf, ctx, "rt_dict_find", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 48)
+    emit_mov_rr(buf, reg_rbx(), reg_rcx()) // dict
+    emit_mov_rr(buf, reg_r14(), reg_rdx()) // key
+    emit_mov_rr(buf, reg_rcx(), reg_rdx())
+    emit_call_rt(buf, ctx, "rt_hash_key")
+    emit_mov_mr(buf, reg_rsp(), 32, reg_rax()) // save hash
+    emit_mov_rm(buf, reg_rdi(), reg_rbx(), 24) // cap
+    emit_mov_mr(buf, reg_rsp(), 40, reg_rdi()) // steps remaining = cap
+    emit_dec_r(buf, reg_rdi()) // mask = cap - 1
+    emit_mov_rr(buf, reg_rsi(), reg_rax())
+    emit_and_rr(buf, reg_rsi(), reg_rdi()) // slot = hash & mask
+
+    var df_probe = buf.length()
+    emit_cmp_mi(buf, reg_rsp(), 40, 0)
+    var jle_df_nf0 = emit_jcc_ph(buf, cond_jle())
+    emit_dec_m(buf, reg_rsp(), 40)
+    emit_lea_rm_idx(buf, reg_rax(), reg_rsi(), reg_rsi(), 1, 0)
+    emit_shl_ri(buf, reg_rax(), 3)
+    emit_mov_rm(buf, reg_rcx(), reg_rbx(), 32)
+    emit_add_rr(buf, reg_rcx(), reg_rax()) // rcx = entry ptr
+    emit_mov_rm(buf, reg_rdx(), reg_rcx(), 0) // entry_hash
+    emit_test_rr(buf, reg_rdx(), reg_rdx())
+    var jz_df_nf1 = emit_jcc_ph(buf, cond_je()) // vide (0) -> non trouve
+    emit_mov_rm(buf, reg_rax(), reg_rsp(), 32) // hash
+    emit_cmp_rr(buf, reg_rdx(), reg_rax())
+    var jne_df_next = emit_jcc_ph(buf, cond_jne())
+    // Hash egal : verifier egalite de cle via rt_eq
+    emit_push16(buf, reg_rcx())
+    emit_mov_rm(buf, reg_rdx(), reg_rcx(), 8)
+    emit_mov_rr(buf, reg_rcx(), reg_r14())
+    emit_call_rt(buf, ctx, "rt_eq")
+    emit_pop16(buf, reg_rcx())
+    emit_cmp_ri(buf, reg_rax(), 6)
+    var jne_df_next2 = emit_jcc_ph(buf, cond_jne())
+    emit_mov_rr(buf, reg_rax(), reg_rcx()) // TROUVE !
+    var jmp_df_done = emit_jmp_ph(buf)
+
+    patch_here(buf, jne_df_next)
+    patch_here(buf, jne_df_next2)
+    emit_inc_r(buf, reg_rsi())
+    emit_and_rr(buf, reg_rsi(), reg_rdi())
+    emit_jmp_to(buf, df_probe)
+
+    patch_here(buf, jle_df_nf0)
+    patch_here(buf, jz_df_nf1)
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    patch_here(buf, jmp_df_done)
+    rt_end(buf, f_df)
+
+    // rt_dict_get(rcx = dict, rdx = key) -> rax = val ou null(0)
+    var f_dg = rt_begin(buf, ctx, "rt_dict_get", [], 32)
+    emit_call_rt(buf, ctx, "rt_dict_find")
+    emit_test_rr(buf, reg_rax(), reg_rax())
+    var jz_dg_nf = emit_jcc_ph(buf, cond_je())
+    emit_mov_rm(buf, reg_rax(), reg_rax(), 16)
+    patch_here(buf, jz_dg_nf)
+    rt_end(buf, f_dg)
+
+    // rt_dict_contains(rcx = dict, rdx = key) -> rax = true(6) ou false(2)
+    // CORRIGE : verifie la presence du slot, fonctionne meme si val == 0/false/null !
+    var f_dc = rt_begin(buf, ctx, "rt_dict_contains", [], 32)
+    emit_call_rt(buf, ctx, "rt_dict_find")
+    emit_test_rr(buf, reg_rax(), reg_rax())
+    emit_setcc_al(buf, set_ne())
+    emit_movzx_rax_al(buf)
+    emit_shl_ri(buf, reg_rax(), 2)
+    emit_or_ri(buf, reg_rax(), 2)
+    rt_end(buf, f_dc)
+
+    // rt_dict_remove(rcx = dict, rdx = key) -> rax = removed_val ou null
+    var f_dr = rt_begin(buf, ctx, "rt_dict_remove", [reg_rbx(), reg_rsi()], 32)
+    emit_mov_rr(buf, reg_rbx(), reg_rcx())
+    emit_call_rt(buf, ctx, "rt_dict_find")
+    emit_test_rr(buf, reg_rax(), reg_rax())
+    var jz_dr_nf = emit_jcc_ph(buf, cond_je())
+    emit_mov_rr(buf, reg_rsi(), reg_rax()) // entry ptr
+    emit_mov_mi32(buf, reg_rsi(), 0, -1)   // tombstone
+    emit_dec_m(buf, reg_rbx(), 16)         // count--
+    emit_mov_rm(buf, reg_rcx(), reg_rsi(), 8) // key
+    emit_call_rt(buf, ctx, "rt_release")
+    emit_mov_rm(buf, reg_rax(), reg_rsi(), 16) // val (transfere ownership)
+    emit_mov_mi32(buf, reg_rsi(), 8, 0)
+    emit_mov_mi32(buf, reg_rsi(), 16, 0)
+    patch_here(buf, jz_dr_nf)
+    rt_end(buf, f_dr)
+
+    // rt_dict_set(rcx = dict, rdx = key, r8 = val)
+    // CORRIGE : rehashing dynamique a 75% + parcours complet au-dela des tombstones !
+    var f_ds = rt_begin(buf, ctx, "rt_dict_set", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 64)
+    emit_mov_rr(buf, reg_rbx(), reg_rcx()) // dict
+    emit_mov_rr(buf, reg_r14(), reg_rdx()) // key
+    emit_mov_mr(buf, reg_rsp(), 32, reg_r8()) // save val
+
+    // Verifier charge : (used + 1) * 4 >= cap * 3 -> rehash !
+    emit_mov_rm(buf, reg_rax(), reg_rbx(), 40) // used
+    emit_inc_r(buf, reg_rax())
+    emit_shl_ri(buf, reg_rax(), 2) // (used + 1) * 4
+    emit_mov_rm(buf, reg_rcx(), reg_rbx(), 24) // cap
+    emit_lea_rm_idx(buf, reg_rcx(), reg_rcx(), reg_rcx(), 1, 0) // cap * 3
+    emit_cmp_rr(buf, reg_rax(), reg_rcx())
+    var jl_ds_norehash = emit_jcc_ph(buf, cond_jl())
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_call_rt(buf, ctx, "rt_dict_rehash")
+    patch_here(buf, jl_ds_norehash)
+
+    // Calculer hash
+    emit_mov_rr(buf, reg_rcx(), reg_r14())
+    emit_call_rt(buf, ctx, "rt_hash_key")
+    emit_mov_mr(buf, reg_rsp(), 40, reg_rax()) // save hash
+    emit_mov_mi32(buf, reg_rsp(), 48, 0)       // first_tombstone = 0 (aucun)
+    emit_mov_rm(buf, reg_rdi(), reg_rbx(), 24) // cap
+    emit_dec_r(buf, reg_rdi())                 // mask
+    emit_mov_rr(buf, reg_rsi(), reg_rax())
+    emit_and_rr(buf, reg_rsi(), reg_rdi())     // slot
+
+    var ds_probe = buf.length()
+    emit_lea_rm_idx(buf, reg_rax(), reg_rsi(), reg_rsi(), 1, 0)
+    emit_shl_ri(buf, reg_rax(), 3)
+    emit_mov_rm(buf, reg_rcx(), reg_rbx(), 32)
+    emit_add_rr(buf, reg_rcx(), reg_rax())     // rcx = entry ptr
+    emit_mov_rm(buf, reg_rdx(), reg_rcx(), 0)  // entry_hash
+    emit_test_rr(buf, reg_rdx(), reg_rdx())
+    var jz_ds_empty = emit_jcc_ph(buf, cond_je()) // fin de chaine -> inserer
+    emit_cmp_ri(buf, reg_rdx(), -1)
+    var jne_ds_chk = emit_jcc_ph(buf, cond_jne())
+    // Tombstone : memoriser le premier uniquement, et CONTINUER la sonde !
+    emit_cmp_mi(buf, reg_rsp(), 48, 0)
+    var jne_ds_next1 = emit_jcc_ph(buf, cond_jne())
+    emit_mov_mr(buf, reg_rsp(), 48, reg_rcx())
+    var jmp_ds_next2 = emit_jmp_ph(buf)
+
+    patch_here(buf, jne_ds_chk)
+    emit_mov_rm(buf, reg_rax(), reg_rsp(), 40) // hash
+    emit_cmp_rr(buf, reg_rdx(), reg_rax())
+    var jne_ds_next3 = emit_jcc_ph(buf, cond_jne())
+    emit_push16(buf, reg_rcx())
+    emit_mov_rm(buf, reg_rdx(), reg_rcx(), 8)
+    emit_mov_rr(buf, reg_rcx(), reg_r14())
+    emit_call_rt(buf, ctx, "rt_eq")
+    emit_pop16(buf, reg_rcx())
+    emit_cmp_ri(buf, reg_rax(), 6)
+    var jne_ds_next4 = emit_jcc_ph(buf, cond_jne())
+
+    // Cle existante trouvee : retain new_val, release old_val, store new_val
+    emit_mov_rr(buf, reg_rsi(), reg_rcx())
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 32)
+    emit_call_rt(buf, ctx, "rt_retain")
+    emit_mov_rm(buf, reg_rcx(), reg_rsi(), 16)
+    emit_call_rt(buf, ctx, "rt_release")
+    emit_mov_rm(buf, reg_rax(), reg_rsp(), 32)
+    emit_mov_mr(buf, reg_rsi(), 16, reg_rax())
+    var jmp_ds_done1 = emit_jmp_ph(buf)
+
+    patch_here(buf, jne_ds_next1)
+    patch_here(buf, jmp_ds_next2)
+    patch_here(buf, jne_ds_next3)
+    patch_here(buf, jne_ds_next4)
+    emit_inc_r(buf, reg_rsi())
+    emit_and_rr(buf, reg_rsi(), reg_rdi())
+    emit_jmp_to(buf, ds_probe)
+
+    // Insertion nouvelle cle : utiliser first_tombstone si != 0, sinon slot vide rcx
+    patch_here(buf, jz_ds_empty)
+    emit_mov_rm(buf, reg_rax(), reg_rsp(), 48)
+    emit_test_rr(buf, reg_rax(), reg_rax())
+    var jz_ds_use_empty = emit_jcc_ph(buf, cond_je())
+    emit_mov_rr(buf, reg_rsi(), reg_rax()) // recycle tombstone (used inchange)
+    var jmp_ds_write = emit_jmp_ph(buf)
+    patch_here(buf, jz_ds_use_empty)
+    emit_mov_rr(buf, reg_rsi(), reg_rcx())
+    emit_inc_m(buf, reg_rbx(), 40) // used++
+    patch_here(buf, jmp_ds_write)
+    emit_mov_rm(buf, reg_rax(), reg_rsp(), 40)
+    emit_mov_mr(buf, reg_rsi(), 0, reg_rax()) // hash
+    emit_mov_mr(buf, reg_rsi(), 8, reg_r14()) // key
+    emit_mov_rr(buf, reg_rcx(), reg_r14())
+    emit_call_rt(buf, ctx, "rt_retain")
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 32)
+    emit_mov_mr(buf, reg_rsi(), 16, reg_rcx()) // val
+    emit_call_rt(buf, ctx, "rt_retain")
+    emit_inc_m(buf, reg_rbx(), 16) // count++
+
+    patch_here(buf, jmp_ds_done1)
+    emit_mov_rm(buf, reg_rax(), reg_rsp(), 32)
+    rt_end(buf, f_ds)
+
+    // rt_dict_keys(rcx = dict) / rt_dict_values(rcx = dict)
+    var f_dk = rt_begin(buf, ctx, "rt_dict_keys", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 32)
+    emit_mov_rr(buf, reg_rbx(), reg_rcx())
+    emit_mov_rm(buf, reg_rcx(), reg_rbx(), 16)
+    emit_call_rt(buf, ctx, "rt_list_new")
+    emit_mov_rr(buf, reg_r14(), reg_rax())
+    emit_xor_rr(buf, reg_rsi(), reg_rsi())
+    emit_mov_rm(buf, reg_rdi(), reg_rbx(), 24)
+    var dk_loop = buf.length()
+    emit_cmp_rr(buf, reg_rsi(), reg_rdi())
+    var jge_dk_done = emit_jcc_ph(buf, cond_jge())
+    emit_lea_rm_idx(buf, reg_rax(), reg_rsi(), reg_rsi(), 1, 0)
+    emit_shl_ri(buf, reg_rax(), 3)
+    emit_mov_rm(buf, reg_rdx(), reg_rbx(), 32)
+    emit_add_rr(buf, reg_rdx(), reg_rax())
+    emit_cmp_mi(buf, reg_rdx(), 0, 0)
+    var jle_dk_skip = emit_jcc_ph(buf, cond_jle())
+    emit_mov_rm(buf, reg_rdx(), reg_rdx(), 8)
+    emit_mov_rr(buf, reg_rcx(), reg_r14())
+    emit_call_rt(buf, ctx, "rt_list_add")
+    patch_here(buf, jle_dk_skip)
+    emit_inc_r(buf, reg_rsi())
+    emit_jmp_to(buf, dk_loop)
+    patch_here(buf, jge_dk_done)
+    emit_mov_rr(buf, reg_rax(), reg_r14())
+    rt_end(buf, f_dk)
+
+    var f_dv = rt_begin(buf, ctx, "rt_dict_values", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 32)
+    emit_mov_rr(buf, reg_rbx(), reg_rcx())
+    emit_mov_rm(buf, reg_rcx(), reg_rbx(), 16)
+    emit_call_rt(buf, ctx, "rt_list_new")
+    emit_mov_rr(buf, reg_r14(), reg_rax())
+    emit_xor_rr(buf, reg_rsi(), reg_rsi())
+    emit_mov_rm(buf, reg_rdi(), reg_rbx(), 24)
+    var dv_loop = buf.length()
+    emit_cmp_rr(buf, reg_rsi(), reg_rdi())
+    var jge_dv_done = emit_jcc_ph(buf, cond_jge())
+    emit_lea_rm_idx(buf, reg_rax(), reg_rsi(), reg_rsi(), 1, 0)
+    emit_shl_ri(buf, reg_rax(), 3)
+    emit_mov_rm(buf, reg_rdx(), reg_rbx(), 32)
+    emit_add_rr(buf, reg_rdx(), reg_rax())
+    emit_cmp_mi(buf, reg_rdx(), 0, 0)
+    var jle_dv_skip = emit_jcc_ph(buf, cond_jle())
+    emit_mov_rm(buf, reg_rdx(), reg_rdx(), 16)
+    emit_mov_rr(buf, reg_rcx(), reg_r14())
+    emit_call_rt(buf, ctx, "rt_list_add")
+    patch_here(buf, jle_dv_skip)
+    emit_inc_r(buf, reg_rsi())
+    emit_jmp_to(buf, dv_loop)
+    patch_here(buf, jge_dv_done)
+    emit_mov_rr(buf, reg_rax(), reg_r14())
+    rt_end(buf, f_dv)
+
+    // -------------------------------------------------------------
+    // 28. DISPATCHERS POLYMORPHES : index_get/set, slice, contains, remove
+    // -------------------------------------------------------------
+    ctx["rt_table"]["rt_index_get"] = buf.length()
+    emit_test_rr(buf, reg_rcx(), reg_rcx())
+    var jz_ig_null = emit_jcc_ph(buf, cond_je())
+    emit_test_ri(buf, reg_rcx(), 7)
+    var jnz_ig_null = emit_jcc_ph(buf, cond_jne())
+    emit_mov_rm(buf, reg_rax(), reg_rcx(), 8)
+    emit_cmp_ri(buf, reg_rax(), -3)
+    var jne_ig_nd = emit_jcc_ph(buf, cond_jne())
+    emit_jmp_rt(buf, ctx, "rt_dict_get")
+    patch_here(buf, jne_ig_nd)
+    emit_cmp_ri(buf, reg_rax(), -2)
+    var jne_ig_ns = emit_jcc_ph(buf, cond_jne())
+    emit_jmp_rt(buf, ctx, "rt_str_get_char")
+    patch_here(buf, jne_ig_ns)
+    emit_cmp_ri(buf, reg_rax(), -5)
+    var jne_ig_null2 = emit_jcc_ph(buf, cond_jne())
+    emit_jmp_rt(buf, ctx, "rt_list_get")
+    patch_here(buf, jz_ig_null)
+    patch_here(buf, jnz_ig_null)
+    patch_here(buf, jne_ig_null2)
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    emit_ret(buf)
+
+    ctx["rt_table"]["rt_index_set"] = buf.length()
+    emit_test_rr(buf, reg_rcx(), reg_rcx())
+    var jz_is_null = emit_jcc_ph(buf, cond_je())
+    emit_test_ri(buf, reg_rcx(), 7)
+    var jnz_is_null = emit_jcc_ph(buf, cond_jne())
+    emit_mov_rm(buf, reg_rax(), reg_rcx(), 8)
+    emit_cmp_ri(buf, reg_rax(), -3)
+    var jne_is_nd = emit_jcc_ph(buf, cond_jne())
+    emit_jmp_rt(buf, ctx, "rt_dict_set")
+    patch_here(buf, jne_is_nd)
+    emit_cmp_ri(buf, reg_rax(), -5)
+    var jne_is_null2 = emit_jcc_ph(buf, cond_jne())
+    emit_jmp_rt(buf, ctx, "rt_list_set")
+    patch_here(buf, jz_is_null)
+    patch_here(buf, jnz_is_null)
+    patch_here(buf, jne_is_null2)
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    emit_ret(buf)
+
+    ctx["rt_table"]["rt_slice_dispatch"] = buf.length()
+    emit_test_rr(buf, reg_rcx(), reg_rcx())
+    var jz_sl_null = emit_jcc_ph(buf, cond_je())
+    emit_test_ri(buf, reg_rcx(), 7)
+    var jnz_sl_null = emit_jcc_ph(buf, cond_jne())
+    emit_mov_rm(buf, reg_rax(), reg_rcx(), 8)
+    emit_cmp_ri(buf, reg_rax(), -2)
+    var jne_sl_ns = emit_jcc_ph(buf, cond_jne())
+    emit_jmp_rt(buf, ctx, "rt_str_slice")
+    patch_here(buf, jne_sl_ns)
+    emit_cmp_ri(buf, reg_rax(), -5)
+    var jne_sl_null2 = emit_jcc_ph(buf, cond_jne())
+    emit_jmp_rt(buf, ctx, "rt_list_slice")
+    patch_here(buf, jz_sl_null)
+    patch_here(buf, jnz_sl_null)
+    patch_here(buf, jne_sl_null2)
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    emit_ret(buf)
+
+    ctx["rt_table"]["rt_contains_dispatch"] = buf.length()
+    emit_test_rr(buf, reg_rcx(), reg_rcx())
+    var jz_cd_f = emit_jcc_ph(buf, cond_je())
+    emit_test_ri(buf, reg_rcx(), 7)
+    var jnz_cd_f = emit_jcc_ph(buf, cond_jne())
+    emit_mov_rm(buf, reg_rax(), reg_rcx(), 8)
+    emit_cmp_ri(buf, reg_rax(), -3)
+    var jne_cd_nd = emit_jcc_ph(buf, cond_jne())
+    emit_jmp_rt(buf, ctx, "rt_dict_contains")
+    patch_here(buf, jne_cd_nd)
+    emit_cmp_ri(buf, reg_rax(), -2)
+    var jne_cd_ns = emit_jcc_ph(buf, cond_jne())
+    emit_jmp_rt(buf, ctx, "rt_str_contains")
+    patch_here(buf, jne_cd_ns)
+    emit_cmp_ri(buf, reg_rax(), -5)
+    var jne_cd_f2 = emit_jcc_ph(buf, cond_jne())
+    emit_jmp_rt(buf, ctx, "rt_list_contains")
+    patch_here(buf, jz_cd_f)
+    patch_here(buf, jnz_cd_f)
+    patch_here(buf, jne_cd_f2)
+    emit_mov_ri32(buf, reg_rax(), 2)
+    emit_ret(buf)
+
+    ctx["rt_table"]["rt_remove_dispatch"] = buf.length()
+    emit_test_rr(buf, reg_rcx(), reg_rcx())
+    var jz_rd_n = emit_jcc_ph(buf, cond_je())
+    emit_test_ri(buf, reg_rcx(), 7)
+    var jnz_rd_n = emit_jcc_ph(buf, cond_jne())
+    emit_mov_rm(buf, reg_rax(), reg_rcx(), 8)
+    emit_cmp_ri(buf, reg_rax(), -3)
+    var jne_rd_nd = emit_jcc_ph(buf, cond_jne())
+    emit_jmp_rt(buf, ctx, "rt_dict_remove")
+    patch_here(buf, jne_rd_nd)
+    emit_cmp_ri(buf, reg_rax(), -5)
+    var jne_rd_n2 = emit_jcc_ph(buf, cond_jne())
+    emit_jmp_rt(buf, ctx, "rt_list_remove")
+    patch_here(buf, jz_rd_n)
+    patch_here(buf, jnz_rd_n)
+    patch_here(buf, jne_rd_n2)
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    emit_ret(buf)
+
+    // -------------------------------------------------------------
+    // 29. ARGUMENTS CLI (GetCommandLineA)
+    // -------------------------------------------------------------
+    var f_ia = rt_begin(buf, ctx, "rt_init_args", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 32)
+    emit_mov_ri32(buf, reg_rcx(), 8)
+    emit_call_rt(buf, ctx, "rt_list_new")
+    emit_mov_rr(buf, reg_rbx(), reg_rax())
+    emit_call_iat(buf, ctx, "iat_getcmdline")
+    emit_mov_rr(buf, reg_rsi(), reg_rax())
+
+    var ia_loop = buf.length()
+    emit_movzx_r_mb(buf, reg_rax(), reg_rsi(), 0)
+    emit_test_rr(buf, reg_rax(), reg_rax())
+    var jz_ia_done = emit_jcc_ph(buf, cond_je())
+    emit_cmp_ri(buf, reg_rax(), 32)
+    var je_ia_ws = emit_jcc_ph(buf, cond_je())
+    emit_cmp_ri(buf, reg_rax(), 9)
+    var je_ia_ws2 = emit_jcc_ph(buf, cond_je())
+    var jmp_ia_tok = emit_jmp_ph(buf)
+    patch_here(buf, je_ia_ws)
+    patch_here(buf, je_ia_ws2)
+    emit_inc_r(buf, reg_rsi())
+    emit_jmp_to(buf, ia_loop)
+
+    patch_here(buf, jmp_ia_tok)
+    emit_cmp_ri(buf, reg_rax(), 34) // '"'
+    var jne_ia_unq = emit_jcc_ph(buf, cond_jne())
+    emit_inc_r(buf, reg_rsi())
+    emit_mov_rr(buf, reg_rdi(), reg_rsi())
+    var ia_qscan = buf.length()
+    emit_movzx_r_mb(buf, reg_rax(), reg_rsi(), 0)
+    emit_test_rr(buf, reg_rax(), reg_rax())
+    var jz_ia_qe1 = emit_jcc_ph(buf, cond_je())
+    emit_cmp_ri(buf, reg_rax(), 34)
+    var je_ia_qe2 = emit_jcc_ph(buf, cond_je())
+    emit_inc_r(buf, reg_rsi())
+    emit_jmp_to(buf, ia_qscan)
+    patch_here(buf, jz_ia_qe1)
+    patch_here(buf, je_ia_qe2)
+    emit_mov_rr(buf, reg_r14(), reg_rsi())
+    emit_sub_rr(buf, reg_r14(), reg_rdi())
+    emit_cmp_ri(buf, reg_rax(), 34)
+    var jne_ia_em1 = emit_jcc_ph(buf, cond_jne())
+    emit_inc_r(buf, reg_rsi())
+    var jmp_ia_em1 = emit_jmp_ph(buf)
+
+    patch_here(buf, jne_ia_unq)
+    emit_mov_rr(buf, reg_rdi(), reg_rsi())
+    var ia_uscan = buf.length()
+    emit_movzx_r_mb(buf, reg_rax(), reg_rsi(), 0)
+    emit_test_rr(buf, reg_rax(), reg_rax())
+    var jz_ia_ue1 = emit_jcc_ph(buf, cond_je())
+    emit_cmp_ri(buf, reg_rax(), 32)
+    var je_ia_ue2 = emit_jcc_ph(buf, cond_je())
+    emit_cmp_ri(buf, reg_rax(), 9)
+    var je_ia_ue3 = emit_jcc_ph(buf, cond_je())
+    emit_inc_r(buf, reg_rsi())
+    emit_jmp_to(buf, ia_uscan)
+    patch_here(buf, jz_ia_ue1)
+    patch_here(buf, je_ia_ue2)
+    patch_here(buf, je_ia_ue3)
+    emit_mov_rr(buf, reg_r14(), reg_rsi())
+    emit_sub_rr(buf, reg_r14(), reg_rdi())
+
+    patch_here(buf, jne_ia_em1)
+    patch_here(buf, jmp_ia_em1)
+    emit_mov_rr(buf, reg_rcx(), reg_rdi())
+    emit_mov_rr(buf, reg_rdx(), reg_r14())
+    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_push16(buf, reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_mov_rr(buf, reg_rdx(), reg_rax())
+    emit_call_rt(buf, ctx, "rt_list_add")
+    emit_pop16(buf, reg_rcx())
+    emit_call_rt(buf, ctx, "rt_release")
+    emit_jmp_to(buf, ia_loop)
+
+    patch_here(buf, jz_ia_done)
+    emit_mov_rr(buf, reg_rax(), reg_rbx())
+    rt_end(buf, f_ia)
+
+    // -------------------------------------------------------------
+    // 30. FICHIERS I/O WIN32 : exists, read, write, write_bytes, remove
+    // -------------------------------------------------------------
+    var f_fe = rt_begin(buf, ctx, "rt_file_exists", [], 32)
+    emit_lea_rm(buf, reg_rcx(), reg_rcx(), 24)
+    emit_call_iat(buf, ctx, "iat_getfileattr")
+    emit_mov_r32i(buf, reg_rdx(), 4294967295) // INVALID_FILE_ATTRIBUTES (0xFFFFFFFF)
+    emit_cmp_rr(buf, reg_rax(), reg_rdx())
+    emit_setcc_al(buf, set_ne())
+    emit_movzx_rax_al(buf)
+    emit_shl_ri(buf, reg_rax(), 2)
+    emit_or_ri(buf, reg_rax(), 2)
+    rt_end(buf, f_fe)
+
+    var f_fr = rt_begin(buf, ctx, "rt_file_read", [reg_rbx(), reg_rsi(), reg_rdi()], 64)
+    emit_lea_rm(buf, reg_rcx(), reg_rcx(), 24)
+    emit_mov_r32i(buf, reg_rdx(), 2147483648) // GENERIC_READ (0x80000000)
+    emit_mov_r32i(buf, reg_r8(), 1)           // FILE_SHARE_READ
+    emit_xor_rr(buf, reg_r9(), reg_r9())
+    emit_mov_mi32(buf, reg_rsp(), 32, 3)      // OPEN_EXISTING
+    emit_mov_mi32(buf, reg_rsp(), 40, 128)    // FILE_ATTRIBUTE_NORMAL
+    emit_mov_mi32(buf, reg_rsp(), 48, 0)
+    emit_call_iat(buf, ctx, "iat_createfile")
+    emit_cmp_ri(buf, reg_rax(), -1)
+    var je_fr_fail = emit_jcc_ph(buf, cond_je())
+    emit_mov_rr(buf, reg_rbx(), reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_xor_rr(buf, reg_rdx(), reg_rdx())
+    emit_call_iat(buf, ctx, "iat_getfilesize")
+    emit_mov_rr(buf, reg_rdi(), reg_rax())
+    emit_mov_r32i(buf, reg_rdx(), 4294967295)
+    emit_cmp_rr(buf, reg_rdi(), reg_rdx())
+    var je_fr_cfail = emit_jcc_ph(buf, cond_je())
+    emit_mov_rr(buf, reg_rcx(), reg_rdi())
+    emit_call_rt(buf, ctx, "rt_str_new")
+    emit_mov_rr(buf, reg_rsi(), reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_lea_rm(buf, reg_rdx(), reg_rsi(), 24)
+    emit_mov_rr(buf, reg_r8(), reg_rdi())
+    emit_lea_rm(buf, reg_r9(), reg_rsp(), 56)
+    emit_mov_mi32(buf, reg_rsp(), 32, 0)
+    emit_call_iat(buf, ctx, "iat_readfile")
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_call_iat(buf, ctx, "iat_closehandle")
+    emit_mov_rr(buf, reg_rax(), reg_rsi())
+    var jmp_fr_done = emit_jmp_ph(buf)
+    patch_here(buf, je_fr_cfail)
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_call_iat(buf, ctx, "iat_closehandle")
+    patch_here(buf, je_fr_fail)
+    emit_xor_rr(buf, reg_rcx(), reg_rcx())
+    emit_call_rt(buf, ctx, "rt_str_new")
+    patch_here(buf, jmp_fr_done)
+    rt_end(buf, f_fr)
+
+    var f_fw = rt_begin(buf, ctx, "rt_file_write", [reg_rbx(), reg_rsi(), reg_rdi()], 64)
+    emit_mov_rr(buf, reg_rsi(), reg_rdx())
+    emit_lea_rm(buf, reg_rcx(), reg_rcx(), 24)
+    emit_mov_r32i(buf, reg_rdx(), 1073741824) // GENERIC_WRITE
+    emit_xor_rr(buf, reg_r8(), reg_r8())
+    emit_xor_rr(buf, reg_r9(), reg_r9())
+    emit_mov_mi32(buf, reg_rsp(), 32, 2)      // CREATE_ALWAYS
+    emit_mov_mi32(buf, reg_rsp(), 40, 128)
+    emit_mov_mi32(buf, reg_rsp(), 48, 0)
+    emit_call_iat(buf, ctx, "iat_createfile")
+    emit_cmp_ri(buf, reg_rax(), -1)
+    var je_fw_fail = emit_jcc_ph(buf, cond_je())
+    emit_mov_rr(buf, reg_rbx(), reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_lea_rm(buf, reg_rdx(), reg_rsi(), 24)
+    emit_mov_rm(buf, reg_r8(), reg_rsi(), 16)
+    emit_lea_rm(buf, reg_r9(), reg_rsp(), 56)
+    emit_mov_mi32(buf, reg_rsp(), 32, 0)
+    emit_call_iat(buf, ctx, "iat_write")
+    emit_mov_rr(buf, reg_rdi(), reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_call_iat(buf, ctx, "iat_closehandle")
+    emit_test_rr(buf, reg_rdi(), reg_rdi())
+    emit_setcc_al(buf, set_ne())
+    emit_movzx_rax_al(buf)
+    emit_shl_ri(buf, reg_rax(), 2)
+    emit_or_ri(buf, reg_rax(), 2)
+    var jmp_fw_done = emit_jmp_ph(buf)
+    patch_here(buf, je_fw_fail)
+    emit_mov_ri32(buf, reg_rax(), 2)
+    patch_here(buf, jmp_fw_done)
+    rt_end(buf, f_fw)
+
+    // rt_file_write_bytes(rcx = path, rdx = GranList* d'entiers tagges) -> tagged bool
+    var f_fwb = rt_begin(buf, ctx, "rt_file_write_bytes", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 64)
+    emit_mov_rr(buf, reg_rbx(), reg_rcx())
+    emit_mov_rr(buf, reg_rsi(), reg_rdx())
+    emit_mov_rm(buf, reg_r14(), reg_rsi(), 16) // len
+    emit_mov_rr(buf, reg_rcx(), reg_r14())
+    emit_test_rr(buf, reg_rcx(), reg_rcx())
+    var jnz_fwb_a = emit_jcc_ph(buf, cond_jne())
+    emit_mov_ri32(buf, reg_rcx(), 1)
+    patch_here(buf, jnz_fwb_a)
+    emit_call_rt(buf, ctx, "rt_alloc")
+    emit_mov_rr(buf, reg_rdi(), reg_rax()) // raw byte buffer
+    emit_mov_rm(buf, reg_rdx(), reg_rsi(), 24) // items
+    emit_xor_rr(buf, reg_rcx(), reg_rcx())
+    var fwb_cp = buf.length()
+    emit_cmp_rr(buf, reg_rcx(), reg_r14())
+    var jge_fwb_cpd = emit_jcc_ph(buf, cond_jge())
+    // IMPORTANT : les elements de liste sont des entiers tagges -> sar rax, 1 !
+    emit_mov_rm_idx(buf, reg_rax(), reg_rdx(), reg_rcx(), 3, 0)
+    emit_sar_ri(buf, reg_rax(), 1)
+    emit_mov_mb_r_idx(buf, reg_rdi(), reg_rcx(), 0, 0, reg_rax())
+    emit_inc_r(buf, reg_rcx())
+    emit_jmp_to(buf, fwb_cp)
+    patch_here(buf, jge_fwb_cpd)
+
+    emit_lea_rm(buf, reg_rcx(), reg_rbx(), 24)
+    emit_mov_r32i(buf, reg_rdx(), 1073741824)
+    emit_xor_rr(buf, reg_r8(), reg_r8())
+    emit_xor_rr(buf, reg_r9(), reg_r9())
+    emit_mov_mi32(buf, reg_rsp(), 32, 2)
+    emit_mov_mi32(buf, reg_rsp(), 40, 128)
+    emit_mov_mi32(buf, reg_rsp(), 48, 0)
+    emit_call_iat(buf, ctx, "iat_createfile")
+    emit_cmp_ri(buf, reg_rax(), -1)
+    var je_fwb_fail = emit_jcc_ph(buf, cond_je())
+    emit_mov_rr(buf, reg_rbx(), reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_mov_rr(buf, reg_rdx(), reg_rdi())
+    emit_mov_rr(buf, reg_r8(), reg_r14())
+    emit_lea_rm(buf, reg_r9(), reg_rsp(), 56)
+    emit_mov_mi32(buf, reg_rsp(), 32, 0)
+    emit_call_iat(buf, ctx, "iat_write")
+    emit_mov_rr(buf, reg_rsi(), reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_call_iat(buf, ctx, "iat_closehandle")
+    emit_mov_rr(buf, reg_rcx(), reg_rdi())
+    emit_call_rt(buf, ctx, "rt_free")
+    emit_test_rr(buf, reg_rsi(), reg_rsi())
+    emit_setcc_al(buf, set_ne())
+    emit_movzx_rax_al(buf)
+    emit_shl_ri(buf, reg_rax(), 2)
+    emit_or_ri(buf, reg_rax(), 2)
+    var jmp_fwb_done = emit_jmp_ph(buf)
+    patch_here(buf, je_fwb_fail)
+    emit_mov_rr(buf, reg_rcx(), reg_rdi())
+    emit_call_rt(buf, ctx, "rt_free")
+    emit_mov_ri32(buf, reg_rax(), 2)
+    patch_here(buf, jmp_fwb_done)
+    rt_end(buf, f_fwb)
+
+    var f_frem = rt_begin(buf, ctx, "rt_file_remove", [], 32)
+    emit_lea_rm(buf, reg_rcx(), reg_rcx(), 24)
+    emit_call_iat(buf, ctx, "iat_deletefile")
+    emit_test_rr(buf, reg_rax(), reg_rax())
+    emit_setcc_al(buf, set_ne())
+    emit_movzx_rax_al(buf)
+    emit_shl_ri(buf, reg_rax(), 2)
+    emit_or_ri(buf, reg_rax(), 2)
+    rt_end(buf, f_frem)
+
+    // -------------------------------------------------------------
+    // 31. SYSTEME & GUI WIN32 2D (ABI aligne + ReleaseDC + PeekMessageA fixe)
+    // -------------------------------------------------------------
+    var f_slp = rt_begin(buf, ctx, "rt_sleep", [], 32)
+    emit_sar_ri(buf, reg_rcx(), 1)
+    emit_call_iat(buf, ctx, "iat_sleep")
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    rt_end(buf, f_slp)
+
+    var f_tks = rt_begin(buf, ctx, "rt_get_ticks", [], 32)
+    emit_call_iat(buf, ctx, "iat_ticks")
+    emit_shl_ri(buf, reg_rax(), 1)
+    emit_or_ri(buf, reg_rax(), 1)
+    rt_end(buf, f_tks)
+
+    var f_gk = rt_begin(buf, ctx, "rt_get_key", [], 32)
+    emit_sar_ri(buf, reg_rcx(), 1)
+    emit_call_iat(buf, ctx, "iat_asynckey")
+    emit_test_ri(buf, reg_rax(), 32768)
+    emit_setcc_al(buf, set_ne())
+    emit_movzx_rax_al(buf)
+    emit_shl_ri(buf, reg_rax(), 2)
+    emit_or_ri(buf, reg_rax(), 2)
+    rt_end(buf, f_gk)
+
+    // rt_mini_wndproc(rcx=hwnd, edx=uMsg, r8=wParam, r9=lParam)
+    ctx["rt_table"]["rt_mini_wndproc"] = buf.length()
+    emit_cmp_ri(buf, reg_rdx(), 2) // WM_DESTROY
+    var jne_mwp = emit_jcc_ph(buf, cond_jne())
+    emit_sub_ri(buf, reg_rsp(), 40)
+    emit_xor_rr(buf, reg_rcx(), reg_rcx())
+    emit_call_iat(buf, ctx, "iat_postquit")
+    emit_add_ri(buf, reg_rsp(), 40)
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    emit_ret(buf)
+    patch_here(buf, jne_mwp)
+    emit_jmp_iat(buf, ctx, "iat_defwndproc")
+
+    // rt_window_create(rcx=title GranStr*, rdx=w_tagged, r8=h_tagged) -> rax=tagged_hwnd
+    var f_wc = rt_begin(buf, ctx, "rt_window_create", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 160)
+    emit_lea_rm(buf, reg_rbx(), reg_rcx(), 24) // title cstr
+    emit_mov_rr(buf, reg_rsi(), reg_rdx())
+    emit_sar_ri(buf, reg_rsi(), 1) // w
+    emit_mov_rr(buf, reg_rdi(), reg_r8())
+    emit_sar_ri(buf, reg_rdi(), 1) // h
+    emit_load_cstr(buf, ctx, reg_r14(), "GranWin") // class name
+
+    // WNDCLASSA a [rsp+40] (72 bytes)
+    emit_mov_m32i(buf, reg_rsp(), 40, 35) // CS_HREDRAW|CS_VREDRAW|CS_OWNDC
+    var lea_wpp = buf.length()
+    emit_lea_rip(buf, reg_rax(), 0)
+    patch_u32(buf, lea_wpp + 3, ctx["rt_table"]["rt_mini_wndproc"] - (lea_wpp + 7))
+    emit_mov_mr(buf, reg_rsp(), 48, reg_rax()) // lpfnWndProc
+    emit_mov_mi32(buf, reg_rsp(), 56, 0)
+    emit_mov_mi32(buf, reg_rsp(), 64, 0)
+    emit_mov_mi32(buf, reg_rsp(), 72, 0)
+    emit_mov_mi32(buf, reg_rsp(), 80, 0)
+    emit_mov_mi32(buf, reg_rsp(), 88, 0)
+    emit_mov_mi32(buf, reg_rsp(), 96, 0)
+    emit_mov_mr(buf, reg_rsp(), 104, reg_r14()) // lpszClassName
+    emit_lea_rm(buf, reg_rcx(), reg_rsp(), 40)
+    emit_call_iat(buf, ctx, "iat_regclass")
+
+    // CreateWindowExA(0, "GranWin", title, WS_OVERLAPPEDWINDOW|WS_VISIBLE, 100, 100, w, h, 0, 0, 0, 0)
+    emit_xor_rr(buf, reg_rcx(), reg_rcx())
+    emit_mov_rr(buf, reg_rdx(), reg_r14())
+    emit_mov_rr(buf, reg_r8(), reg_rbx())
+    emit_mov_r32i(buf, reg_r9(), 282001408) // 0x10CF0000
+    emit_mov_mi32(buf, reg_rsp(), 32, 100)
+    emit_mov_mi32(buf, reg_rsp(), 40, 100)
+    emit_mov_mr(buf, reg_rsp(), 48, reg_rsi())
+    emit_mov_mr(buf, reg_rsp(), 56, reg_rdi())
+    emit_mov_mi32(buf, reg_rsp(), 64, 0)
+    emit_mov_mi32(buf, reg_rsp(), 72, 0)
+    emit_mov_mi32(buf, reg_rsp(), 80, 0)
+    emit_mov_mi32(buf, reg_rsp(), 88, 0)
+    emit_call_iat(buf, ctx, "iat_createwin")
+    emit_mov_rr(buf, reg_rbx(), reg_rax()) // raw hwnd
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_mov_ri32(buf, reg_rdx(), 5) // SW_SHOW
+    emit_call_iat(buf, ctx, "iat_showwin")
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_call_iat(buf, ctx, "iat_updatewin")
+    // Retourner hwnd en entier tagge (hwnd est un handle 32-bit/64-bit)
+    emit_mov_rr(buf, reg_rax(), reg_rbx())
+    emit_shl_ri(buf, reg_rax(), 1)
+    emit_or_ri(buf, reg_rax(), 1)
+    rt_end(buf, f_wc)
+
+    // rt_window_poll(rcx = tagged_hwnd) -> tagged bool (6=ouvert, 2=ferme)
+    // CORRIGE : MSG place a [rsp+40..87], [rsp+32] reserve au 5e arg wRemoveMsg !
+    var f_wp = rt_begin(buf, ctx, "rt_window_poll", [reg_rbx()], 96)
+    emit_mov_rr(buf, reg_rbx(), reg_rcx())
+    emit_sar_ri(buf, reg_rbx(), 1) // raw hwnd
+    var wp_loop = buf.length()
+    emit_lea_rm(buf, reg_rcx(), reg_rsp(), 40) // lpMsg = [rsp+40]
+    emit_xor_rr(buf, reg_rdx(), reg_rdx())
+    emit_xor_rr(buf, reg_r8(), reg_r8())
+    emit_xor_rr(buf, reg_r9(), reg_r9())
+    emit_mov_mi32(buf, reg_rsp(), 32, 1) // wRemoveMsg = PM_REMOVE
+    emit_call_iat(buf, ctx, "iat_peekmsg")
+    emit_test_rr(buf, reg_rax(), reg_rax())
+    var jz_wp_alive = emit_jcc_ph(buf, cond_je())
+    emit_cmp_m32i(buf, reg_rsp(), 48, 18) // msg.message == WM_QUIT (offset 8 dans MSG => rsp+48)
+    var je_wp_quit1 = emit_jcc_ph(buf, cond_je())
+    emit_lea_rm(buf, reg_rcx(), reg_rsp(), 40)
+    emit_call_iat(buf, ctx, "iat_translatemsg")
+    emit_lea_rm(buf, reg_rcx(), reg_rsp(), 40)
+    emit_call_iat(buf, ctx, "iat_dispatchmsg")
+    emit_jmp_to(buf, wp_loop)
+
+    patch_here(buf, jz_wp_alive)
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_call_iat(buf, ctx, "iat_iswindow")
+    emit_test_rr(buf, reg_rax(), reg_rax())
+    var jz_wp_quit2 = emit_jcc_ph(buf, cond_je())
+    emit_mov_ri32(buf, reg_rax(), 6) // true
+    var jmp_wp_done = emit_jmp_ph(buf)
+    patch_here(buf, je_wp_quit1)
+    patch_here(buf, jz_wp_quit2)
+    emit_mov_ri32(buf, reg_rax(), 2) // false
+    patch_here(buf, jmp_wp_done)
+    rt_end(buf, f_wp)
+
+    // rt_window_clear(rcx = tagged_hwnd, rdx = tagged_rgb) - avec ReleaseDC !
+    var f_wcl = rt_begin(buf, ctx, "rt_window_clear", [reg_rbx(), reg_rsi(), reg_rdi()], 64)
+    emit_mov_rr(buf, reg_rbx(), reg_rcx())
+    emit_sar_ri(buf, reg_rbx(), 1) // raw hwnd
+    emit_sar_ri(buf, reg_rdx(), 1) // raw 0xRRGGBB
+    // Convertir 0xRRGGBB -> COLORREF 0x00BBGGRR
+    emit_mov_rr(buf, reg_rax(), reg_rdx())
+    emit_shr_ri(buf, reg_rax(), 16)
+    emit_and_ri(buf, reg_rax(), 255) // R
+    emit_mov_rr(buf, reg_rcx(), reg_rdx())
+    emit_and_ri(buf, reg_rcx(), 65280) // G << 8
+    emit_or_rr(buf, reg_rax(), reg_rcx())
+    emit_mov_rr(buf, reg_rcx(), reg_rdx())
+    emit_and_ri(buf, reg_rcx(), 255) // B
+    emit_shl_ri(buf, reg_rcx(), 16)
+    emit_or_rr(buf, reg_rax(), reg_rcx())
+    emit_mov_rr(buf, reg_rcx(), reg_rax())
+    emit_call_iat(buf, ctx, "iat_createbrush")
+    emit_mov_rr(buf, reg_rsi(), reg_rax()) // hBrush
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_call_iat(buf, ctx, "iat_getdc")
+    emit_mov_rr(buf, reg_rdi(), reg_rax()) // hdc
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_lea_rm(buf, reg_rdx(), reg_rsp(), 32) // RECT
+    emit_call_iat(buf, ctx, "iat_getclientrect")
+    emit_mov_rr(buf, reg_rcx(), reg_rdi())
+    emit_lea_rm(buf, reg_rdx(), reg_rsp(), 32)
+    emit_mov_rr(buf, reg_r8(), reg_rsi())
+    emit_call_iat(buf, ctx, "iat_fillrect")
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_mov_rr(buf, reg_rdx(), reg_rdi())
+    emit_call_iat(buf, ctx, "iat_releasedc") // CORRIGE : libere le DC !
+    emit_mov_rr(buf, reg_rcx(), reg_rsi())
+    emit_call_iat(buf, ctx, "iat_deleteobj")
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    rt_end(buf, f_wcl)
+
+    // rt_rgb(rcx=r, rdx=g, r8=b) -> tagged 0xRRGGBB (accepte int ou float)
+    var f_rgb = rt_begin(buf, ctx, "rt_rgb", [reg_rbx(), reg_rsi(), reg_rdi()], 32)
+    emit_mov_rr(buf, reg_rsi(), reg_rdx())
+    emit_mov_rr(buf, reg_rdi(), reg_r8())
+    emit_call_rt(buf, ctx, "rt_to_int")
+    emit_sar_ri(buf, reg_rax(), 1)
+    emit_cmp_ri(buf, reg_rax(), 0)
+    var jge_rg_r0 = emit_jcc_ph(buf, cond_jge())
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    patch_here(buf, jge_rg_r0)
+    emit_cmp_ri(buf, reg_rax(), 255)
+    var jle_rg_r1 = emit_jcc_ph(buf, cond_jle())
+    emit_mov_ri32(buf, reg_rax(), 255)
+    patch_here(buf, jle_rg_r1)
+    emit_shl_ri(buf, reg_rax(), 16)
+    emit_mov_rr(buf, reg_rbx(), reg_rax())
+
+    emit_mov_rr(buf, reg_rcx(), reg_rsi())
+    emit_call_rt(buf, ctx, "rt_to_int")
+    emit_sar_ri(buf, reg_rax(), 1)
+    emit_cmp_ri(buf, reg_rax(), 0)
+    var jge_rg_g0 = emit_jcc_ph(buf, cond_jge())
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    patch_here(buf, jge_rg_g0)
+    emit_cmp_ri(buf, reg_rax(), 255)
+    var jle_rg_g1 = emit_jcc_ph(buf, cond_jle())
+    emit_mov_ri32(buf, reg_rax(), 255)
+    patch_here(buf, jle_rg_g1)
+    emit_shl_ri(buf, reg_rax(), 8)
+    emit_or_rr(buf, reg_rbx(), reg_rax())
+
+    emit_mov_rr(buf, reg_rcx(), reg_rdi())
+    emit_call_rt(buf, ctx, "rt_to_int")
+    emit_sar_ri(buf, reg_rax(), 1)
+    emit_cmp_ri(buf, reg_rax(), 0)
+    var jge_rg_b0 = emit_jcc_ph(buf, cond_jge())
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    patch_here(buf, jge_rg_b0)
+    emit_cmp_ri(buf, reg_rax(), 255)
+    var jle_rg_b1 = emit_jcc_ph(buf, cond_jle())
+    emit_mov_ri32(buf, reg_rax(), 255)
+    patch_here(buf, jle_rg_b1)
+    emit_or_rr(buf, reg_rbx(), reg_rax())
+    emit_mov_rr(buf, reg_rax(), reg_rbx())
+    emit_shl_ri(buf, reg_rax(), 1)
+    emit_or_ri(buf, reg_rax(), 1)
+    rt_end(buf, f_rgb)
+
+    // rt_draw_rect(rcx=hwnd, rdx=x, r8=y, r9=w, [rsp+40]=h, [rsp+48]=rgb) - avec ReleaseDC et support float/int !
+    var f_dr2 = rt_begin(buf, ctx, "rt_draw_rect", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 80)
+    var stack_delta = (4 * 8) + f_dr2["stack"]
+    emit_mov_rr(buf, reg_rbx(), reg_rcx())
+    emit_sar_ri(buf, reg_rbx(), 1) // hwnd
+    emit_mov_mr(buf, reg_rsp(), 48, reg_rdx()) // x_val
+    emit_mov_mr(buf, reg_rsp(), 56, reg_r8())  // y_val
+    emit_mov_mr(buf, reg_rsp(), 64, reg_r9())  // w_val
+
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 48)
+    emit_call_rt(buf, ctx, "rt_to_int")
+    emit_sar_ri(buf, reg_rax(), 1)
+    emit_mov_m32r(buf, reg_rsp(), 32, reg_rax()) // left = x
+    emit_mov_rr(buf, reg_r14(), reg_rax())       // r14 = x
+
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 64)
+    emit_call_rt(buf, ctx, "rt_to_int")
+    emit_sar_ri(buf, reg_rax(), 1)
+    emit_add_rr(buf, reg_rax(), reg_r14())
+    emit_mov_m32r(buf, reg_rsp(), 40, reg_rax()) // right = x + w
+
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 56)
+    emit_call_rt(buf, ctx, "rt_to_int")
+    emit_sar_ri(buf, reg_rax(), 1)
+    emit_mov_m32r(buf, reg_rsp(), 36, reg_rax()) // top = y
+    emit_mov_rr(buf, reg_r14(), reg_rax())       // r14 = y
+
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), stack_delta + 40) // h_val
+    emit_call_rt(buf, ctx, "rt_to_int")
+    emit_sar_ri(buf, reg_rax(), 1)
+    emit_add_rr(buf, reg_rax(), reg_r14())
+    emit_mov_m32r(buf, reg_rsp(), 44, reg_rax()) // bottom = y + h
+
+    // Color
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), stack_delta + 48) // rgb_val
+    emit_call_rt(buf, ctx, "rt_to_int")
+    emit_mov_rr(buf, reg_rdx(), reg_rax())
+    emit_sar_ri(buf, reg_rdx(), 1)
+    emit_mov_rr(buf, reg_rax(), reg_rdx())
+    emit_shr_ri(buf, reg_rax(), 16)
+    emit_and_ri(buf, reg_rax(), 255)
+    emit_mov_rr(buf, reg_rcx(), reg_rdx())
+    emit_and_ri(buf, reg_rcx(), 65280)
+    emit_or_rr(buf, reg_rax(), reg_rcx())
+    emit_mov_rr(buf, reg_rcx(), reg_rdx())
+    emit_and_ri(buf, reg_rcx(), 255)
+    emit_shl_ri(buf, reg_rcx(), 16)
+    emit_or_rr(buf, reg_rax(), reg_rcx())
+    emit_mov_rr(buf, reg_rcx(), reg_rax())
+    emit_call_iat(buf, ctx, "iat_createbrush")
+    emit_mov_rr(buf, reg_rsi(), reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_call_iat(buf, ctx, "iat_getdc")
+    emit_mov_rr(buf, reg_rdi(), reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_rdi())
+    emit_lea_rm(buf, reg_rdx(), reg_rsp(), 32)
+    emit_mov_rr(buf, reg_r8(), reg_rsi())
+    emit_call_iat(buf, ctx, "iat_fillrect")
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_mov_rr(buf, reg_rdx(), reg_rdi())
+    emit_call_iat(buf, ctx, "iat_releasedc") // CORRIGE : libere le DC !
+    emit_mov_rr(buf, reg_rcx(), reg_rsi())
+    emit_call_iat(buf, ctx, "iat_deleteobj")
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    rt_end(buf, f_dr2)

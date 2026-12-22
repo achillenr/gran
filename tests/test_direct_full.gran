@@ -1,4 +1,6 @@
-// Test complet du compilateur direct pure machine x86-64
+// ===================================================================
+// TEST_DIRECT_FULL.GRAN - Validation globale machine x86-64
+// ===================================================================
 
 fn multiplier(a, b):
     return a * b
@@ -6,49 +8,44 @@ fn multiplier(a, b):
 fn soustraire(a, b):
     return a - b
 
+fn check(label, actual, expected):
+    if actual == expected:
+        return 0
+    print("[ECHEC]", label, "attendu:", expected, "obtenu:", actual)
+    return 1
+
 gran:
-    print("==========================================")
-    print("  TEST COMPLET COMPILATEUR DIRECT MACHINE")
-    print("==========================================")
+    var err = 0
+    var z = 15 + 27
+    err += check("add", z, 42)
 
-    // 1. Variables et Arithmétique
-    var x = 15
-    var y = 27
-    var z = x + y
-    print("1. Addition 15 + 27 =")
-    print(z)
-
-    // 2. Conditions IF / ELSE
+    var cond_ok = 0
     if z == 42:
-        print("2. Test IF (z == 42) : REUSSI")
-    else:
-        print("2. Test IF (z == 42) : ECHEC")
+        cond_ok = 1
+    err += check("if_eq", cond_ok, 1)
 
+    var x = 10
+    var y = 20
+    var cmp_ok = 0
     if x > y:
-        print("3. Test IF ELSE (x > y) : ECHEC")
+        cmp_ok = 0
     else:
-        print("3. Test IF ELSE (x <= y) : REUSSI")
+        cmp_ok = 1
+    err += check("if_else", cmp_ok, 1)
 
-    // 3. Boucle WHILE
-    print("4. Test Boucle WHILE (0 a 3) :")
+    var count = 0
     var i = 0
     while i < 3:
-        print(i)
+        count += i
         i += 1
+    err += check("while_sum", count, 3)
 
-    // 4. Fonctions Utilisateur & Convention d'appel Win64
-    var produit = multiplier(6, 7)
-    print("5. Test Fonction multiplier(6, 7) =")
-    print(produit)
+    err += check("mul_fn", multiplier(6, 7), 42)
+    err += check("sub_fn", soustraire(100, 58), 42)
+    sleep(10)
 
-    var diff = soustraire(100, 58)
-    print("6. Test Fonction soustraire(100, 58) =")
-    print(diff)
-
-    // 5. Primitives Système
-    print("7. Test Sleep(20ms)...")
-    sleep(20)
-
-    print("==========================================")
-    print("  TOUS LES TESTS MACHINE DIRECTS REUSSIS  ")
-    print("==========================================")
+    if err == 0:
+        print("[OK] TEST DIRECT FULL REUSSI")
+        return 0
+    print("[ECHEC] Nombre d'erreurs :", err)
+    return 1

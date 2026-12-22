@@ -1,9 +1,9 @@
-// Exemple Gran v2.0 — Compilé directement en exécutable natif Windows x86-64 (PE32+)
+// Exemple Gran v2.1 — Compilé directement en exécutable natif Windows x86-64 (PE32+)
 
 entity Hero:
-    var name
-    var hp
-    var xp
+    var name = "Sans-nom"
+    var hp = 100
+    var xp = 0
 
     fn take_damage(self, dmg):
         self.hp -= dmg
@@ -18,7 +18,7 @@ fn factorial(n):
     return n * factorial(n - 1)
 
 gran:
-    print("=== Gran v2.0 - Native x86-64 PE32+ ===")
+    print("=== Gran v2.1 - Native x86-64 PE32+ ===")
 
     var h = Hero("Arthur", 100, 0)
     h.take_damage(25)

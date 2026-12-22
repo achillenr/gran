@@ -1,33 +1,37 @@
-// Exemple 04 : Structure canonique avec point d'entrée 'gran:'
-// Déclarations en haut (entity, on), puis exécution dans le bloc 'gran:'
+// Exemple 04 : Structure canonique Gran v2.1 avec entites, methodes et enums
 
-// 1. DÉFINITION DES ENTITÉS
+enum Camp:
+    HEROS
+    BOSS
+
 entity Guerrier:
     var nom = "Arthur"
     var hp = 100
     var force = 25
+    var camp = Camp.HEROS
+
+    fn recoit_coup(self, dmg):
+        self.hp -= dmg
+        if self.hp < 0:
+            self.hp = 0
+        print("[Bouclier] " + self.nom + " encaisse " + str(dmg) + " degats ! (Reste : " + str(self.hp) + " PV)")
 
 entity Dragon:
     var nom = "Ignis"
     var hp = 120
     var souffle = 35
+    var camp = Camp.BOSS
 
-// 2. LOGIQUE RÉACTIVE ET ÉVÉNEMENTS (ON)
-on Dragon blessure(dmg):
-    self.hp = self.hp - dmg
-    print("🔥 " + self.nom + " rugit et perd " + dmg + " PV ! (Reste : " + self.hp + " PV)")
-    if self.hp <= 0:
-        self.hp = 0
-        emit self.trepas()
+    fn trepas(self):
+        print("[Victoire] Le grand " + self.nom + " s'effondre vaincu ! Le royaume est sauve !")
 
-on Dragon trepas():
-    print("✨ Le grand " + self.nom + " s'effondre vaincu ! Le royaume est sauvé !")
+    fn blessure(self, dmg):
+        self.hp -= dmg
+        print("[Feu] " + self.nom + " rugit et perd " + str(dmg) + " PV ! (Reste : " + str(self.hp) + " PV)")
+        if self.hp <= 0:
+            self.hp = 0
+            self.trepas()
 
-on Guerrier recoit_coup(dmg):
-    self.hp = self.hp - dmg
-    print("🛡 " + self.nom + " encaisse " + dmg + " dégâts ! (Reste : " + self.hp + " PV)")
-
-// 3. POINT D'ENTRÉE PRINCIPAL (GRAN:)
 gran:
     print("==========================================")
     print("   LANCEMENT DU JEU : L'ASSAUT DU DRAGON  ")
@@ -38,19 +42,24 @@ gran:
 
     print("Le brave " + heros.nom + " affronte le terrible " + boss.nom + " !")
 
-    // Attaque du héros avec dégâts aléatoires
+    // Attaque du heros avec degats aleatoires
     var frappe = random(20, heros.force + 15)
-    print("\n" + heros.nom + " charge avec son épée !")
-    emit boss.blessure(frappe)
+    print("")
+    print(heros.nom + " charge avec son epee !")
+    boss.blessure(frappe)
 
     // Contre-attaque du dragon
-    print("\n" + boss.nom + " crache une gerbe de flammes !")
-    emit heros.recoit_coup(30)
+    print("")
+    print(boss.nom + " crache une gerbe de flammes !")
+    heros.recoit_coup(boss.souffle)
 
-    // Coup de grâce
-    print("\n" + heros.nom + " porte le coup final !")
-    emit boss.blessure(100)
+    // Coup de grace
+    print("")
+    print(heros.nom + " porte le coup final !")
+    boss.blessure(100)
 
-    var en_vie? = heros.hp > 0
-    print("\nVictoire du héros :", en_vie?)
+    var en_vie = heros.hp > 0
+    print("")
+    print("Victoire du heros :", en_vie)
     print("Fin de l'aventure Gran.")
+    return 0

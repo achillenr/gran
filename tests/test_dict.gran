@@ -2,71 +2,50 @@
 // TEST_DICT.GRAN - Validation des Dictionnaires Pur Machine & ARC
 // ===================================================================
 
+fn check(label, actual, expected):
+    if actual == expected:
+        return 0
+    print("[ECHEC]", label, "attendu:", expected, "obtenu:", actual)
+    return 1
+
 gran:
-    print("=== TEST DICTIONNAIRES PUR MACHINE (TABLES DE HACHAGE) ===")
+    var err = 0
 
-    // Test 1 : Littéral de dictionnaire et lecture
     var hero = { "name": "Arthur", "hp": 100, "score": 950 }
-    print("Nom du hero :")
-    print(hero["name"])
-    print("HP initiaux (attendu 100) :")
-    print(hero["hp"])
-    print("Score initial (attendu 950) :")
-    print(hero["score"])
+    err += check("name", hero["name"], "Arthur")
+    err += check("hp", hero["hp"], 100)
+    err += check("score", hero["score"], 950)
 
-    // Test 2 : Modification d'une valeur existante
     hero["hp"] = 75
-    print("HP modifies (attendu 75) :")
-    print(hero["hp"])
+    err += check("hp_mod", hero["hp"], 75)
 
-    // Test 3 : Insertion d'une nouvelle clef
     hero["mana"] = 50
-    print("Mana insere (attendu 50) :")
-    print(hero["mana"])
+    err += check("mana", hero["mana"], 50)
+    err += check("len_4", hero.length(), 4)
 
-    // Test 4 : Nombre d'elements (length)
-    // hero contient : "name", "hp", "score", "mana" = 4 elements
-    print("Taille du dictionnaire (attendu 4) :")
-    print(hero.length())
+    err += check("contains_mana", hero.contains("mana"), true)
+    err += check("contains_gold", hero.contains("gold"), false)
 
-    // Test 5 : Verification d'existence (contains)
-    print("Contient 'mana' (attendu 1) :")
-    if hero.contains("mana"):
-        print(1)
-    else:
-        print(0)
-
-    print("Contient 'gold' (attendu 0) :")
-    if hero.contains("gold"):
-        print(1)
-    else:
-        print(0)
-
-    // Test 6 : Suppression de clef (remove)
     hero.remove("score")
-    print("Apres suppression, contient 'score' (attendu 0) :")
-    if hero.contains("score"):
-        print(1)
-    else:
-        print(0)
+    err += check("removed_score", hero.contains("score"), false)
+    err += check("len_3", hero.length(), 3)
 
-    print("Taille apres suppression (attendu 3) :")
-    print(hero.length())
-
-    // Test 7 : Clefs entieres
     var ranks = { 1: 1000, 2: 500, 3: 250 }
-    print("Rang 1 (attendu 1000) :")
-    print(ranks[1])
-    print("Rang 2 (attendu 500) :")
-    print(ranks[2])
+    err += check("rank_1", ranks[1], 1000)
+    err += check("rank_2", ranks[2], 500)
+    err += check("rank_3", ranks[3], 250)
 
-    // Test 8 : Boucle d'allocation dynamique et ARC (stress test)
     var i = 0
     while i < 100:
         var temp_dict = { "step": i, "double": i * 2 }
         temp_dict["bonus"] = i + 10
+        if temp_dict["bonus"] != i + 10:
+            err += 1
         i += 1
+    err += check("loop_100", i, 100)
 
-    print("Boucle terminee, index final (attendu 100) :")
-    print(i)
-    print("=== TEST DICTIONNAIRES TERMINE AVEC SUCCES ===")
+    if err == 0:
+        print("[OK] TEST DICTIONNAIRES REUSSI")
+        return 0
+    print("[ECHEC] Nombre d'erreurs :", err)
+    return 1

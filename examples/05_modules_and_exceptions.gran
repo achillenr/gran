@@ -1,43 +1,42 @@
-// Demonstration de la Phase 2 : Modules multi-fichiers et Gestion des exceptions
+// Exemple 05 : Modules multi-fichiers et gestion d'erreurs typee (struct Resultat)
 
 import "math_utils.gran"
 
 gran:
-    print("=== TEST DES MODULES ET EXCEPTIONS EN GRAN ===")
+    print("=== TEST DES MODULES ET GESTION D'ERREURS EN GRAN v2.1 ===")
 
-    // 1. Utilisation de l'entite importee depuis math_utils.gran
+    // 1. Utilisation de l'entite importee avec arguments nommes
     var pyro = Sort(nom: "Inferno", mana_cout: 35, puissance: 120)
     print("Sort importe:", pyro.nom, "| Cout:", pyro.mana_cout, "mana | Puissance:", pyro.puissance)
 
-    // 2. Test du bloc try / catch avec appel reussi
-    try:
-        var res = division_securisee(100, 4)
-        print("Division 100 / 4 =", res)
-    catch err:
-        print("Erreur:", err)
+    // 2. Division securisee reussie
+    var r1 = division_securisee(100, 4)
+    if r1.ok:
+        print("Division 100 / 4 =", r1.valeur)
+    else:
+        print("Erreur:", r1.erreur)
 
-    // 3. Test de capture d'une exception levee par une fonction importee
-    try:
-        print("Tentative de division par 0...")
-        var bad = division_securisee(50, 0)
-        print("Ne s'affiche jamais:", bad)
-    catch err:
-        print("Succes de capture:", err)
+    // 3. Division securisee par zero (sans crash)
+    print("Tentative de division par 0...")
+    var r2 = division_securisee(50, 0)
+    if r2.ok:
+        print("Resultat:", r2.valeur)
+    else:
+        print("Erreur capturee proprement:", r2.erreur)
 
-    // 4. Test de gestion du mana avec throw et interpolation de chaines
+    // 4. Lancement de sort avec mana insuffisant puis suffisant
     var mana_joueur = 25
-    try:
-        print("Tentative de lancement avec", mana_joueur, "mana...")
-        var degats = lancer_sort(pyro, mana_joueur)
-        print("Degats infliges:", degats)
-    catch err:
-        print("Exception attrapée:", err)
+    print("Tentative de lancement avec", mana_joueur, "mana...")
+    var r3 = lancer_sort(pyro, mana_joueur)
+    if r3.ok:
+        print("Degats infliges:", r3.valeur)
+    else:
+        print("Echec controle:", r3.erreur)
 
-    // 5. Syntaxe alternative avec accolades
-    try {
-        throw "Exception levee manuellement avec syntaxe { }"
-    } catch (e) {
-        print("Capture bloc { }:", e)
-    }
+    mana_joueur = 50
+    var r4 = lancer_sort(pyro, mana_joueur)
+    if r4.ok:
+        print("Avec", mana_joueur, "mana -> Degats infliges:", r4.valeur)
 
     print("=== FIN DU PROGRAMME SANS CRASH ===")
+    return 0

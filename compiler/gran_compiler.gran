@@ -20,7 +20,7 @@ fn is_alnum(c):
 
 fn is_keyword(w):
     var kw = [
-        "var", "const", "fn", "entity", "if", "elif", "else", "while",
+        "var", "const", "fn", "entity", "struct", "enum", "import", "if", "elif", "else", "while",
         "for", "in", "return", "break", "continue", "print",
         "true", "false", "null", "and", "or", "not"
     ]
@@ -113,12 +113,13 @@ fn tokenize(source):
             var num_str = source[start:pos]
             tokens.add({ "type": "NUMBER", "val": num_str, "line": line })
 
-        // Chaînes de caractères "..."
-        elif c == "\"":
+        // Chaînes de caractères "..." ou '...'
+        elif c == "\"" or c == "'":
+            var qchar = c
             pos += 1
             var start = pos
             var str_val = ""
-            while pos < len and source[pos] != "\"":
+            while pos < len and source[pos] != qchar:
                 if source[pos] == "\\" and pos + 1 < len:
                     var next_c = source[pos + 1]
                     if next_c == "n":
@@ -133,6 +134,9 @@ fn tokenize(source):
                     elif next_c == "\"":
                         str_val += "\""
                         pos += 2
+                    elif next_c == "'":
+                        str_val += "'"
+                        pos += 2
                     elif next_c == "\\":
                         str_val += "\\"
                         pos += 2
@@ -142,7 +146,7 @@ fn tokenize(source):
                 else:
                     str_val += source[pos]
                     pos += 1
-            if pos < len and source[pos] == "\"":
+            if pos < len and source[pos] == qchar:
                 pos += 1
             tokens.add({ "type": "STRING", "val": str_val, "line": line })
 
@@ -170,6 +174,9 @@ fn tokenize(source):
             pos += 2
         elif c == "/" and pos + 1 < len and source[pos + 1] == "=":
             tokens.add({ "type": "SLASH_EQ", "val": "/=", "line": line })
+            pos += 2
+        elif c == "%" and pos + 1 < len and source[pos + 1] == "=":
+            tokens.add({ "type": "PERCENT_EQ", "val": "%=", "line": line })
             pos += 2
         elif c == "+" and pos + 1 < len and source[pos + 1] == "+":
             tokens.add({ "type": "PLUS_PLUS", "val": "++", "line": line })
@@ -585,6 +592,11 @@ fn parse_statement(p):
     if p_match(p, "CONTINUE"):
         return { "kind": "ContinueStmt" }
 
+    // import "module.gran"
+    if p_match(p, "IMPORT"):
+        var imp_tok = p_advance(p)
+        return { "kind": "ImportStmt", "path": imp_tok["val"] }
+
     // gran:
     if p_match(p, "GRAN_MAIN"):
         var body = parse_block(p)
@@ -611,6 +623,9 @@ fn parse_statement(p):
     if p_match(p, "SLASH_EQ"):
         var val = parse_expression(p)
         return { "kind": "AssignStmt", "target": expr, "val": { "kind": "BinaryOp", "op": "/", "left": expr, "right": val } }
+    if p_match(p, "PERCENT_EQ"):
+        var val = parse_expression(p)
+        return { "kind": "AssignStmt", "target": expr, "val": { "kind": "BinaryOp", "op": "%", "left": expr, "right": val } }
 
     if p_match(p, "PLUS_PLUS"):
         return { "kind": "AssignStmt", "target": expr, "val": { "kind": "BinaryOp", "op": "+", "left": expr, "right": { "kind": "LiteralNumber", "val": "1" } } }
@@ -629,6 +644,65 @@ fn parse_program(tokens):
             stmts.add(s)
         p_skip_newlines(p)
     return stmts
+
+fn norm_path_s0(p):
+    return p.replace("\\", "/")
+
+fn parent_dir_s0(p):
+    var np = norm_path_s0(p)
+    var last_slash = -1
+    var i = 0
+    while i < np.length():
+        if np[i] == "/":
+            last_slash = i
+        i += 1
+    if last_slash >= 0:
+        return np[0 : last_slash + 1]
+    return ""
+
+fn expand_imports_s0(stmts, imported_map, base_dir):
+    var expanded = []
+    var si = 0
+    while si < stmts.length():
+        var st = stmts[si]
+        if st["kind"] == "ImportStmt":
+            var raw_path = norm_path_s0(st["path"])
+            var mod_path = ""
+            if base_dir != "":
+                if file_exists(base_dir + raw_path):
+                    mod_path = base_dir + raw_path
+                elif file_exists(base_dir + raw_path + ".gran"):
+                    mod_path = base_dir + raw_path + ".gran"
+            if mod_path == "":
+                if file_exists(raw_path):
+                    mod_path = raw_path
+                elif file_exists("stdlib/" + raw_path):
+                    mod_path = "stdlib/" + raw_path
+                elif file_exists("stdlib/" + raw_path + ".gran"):
+                    mod_path = "stdlib/" + raw_path + ".gran"
+                elif file_exists(raw_path + ".gran"):
+                    mod_path = raw_path + ".gran"
+            if mod_path != "" and file_exists(mod_path):
+                var norm_mod = norm_path_s0(mod_path)
+                if imported_map[norm_mod] == null:
+                    imported_map[norm_mod] = true
+                    var imp_code = file_read(mod_path)
+                    var imp_tokens = tokenize(imp_code)
+                    var imp_stmts = parse_program(imp_tokens)
+                    var child_dir = parent_dir_s0(norm_mod)
+                    var rec_stmts = expand_imports_s0(imp_stmts, imported_map, child_dir)
+                    var ri = 0
+                    while ri < rec_stmts.length():
+                        var item = rec_stmts[ri]
+                        if item["kind"] == "FnDecl":
+                            expanded.add(item)
+                        ri += 1
+            else:
+                print("Erreur : Module introuvable :", raw_path)
+        else:
+            expanded.add(st)
+        si += 1
+    return expanded
 
 // --- [4] GÉNÉRATEUR DE CODE C ---
 
@@ -739,9 +813,9 @@ fn gen_expr(e):
         while i < count:
             var key_code = gen_expr(e["keys"][i])
             var val_code = gen_expr(e["vals"][i])
-            pairs.add("gran_to_string(" + key_code + "), " + val_code)
+            pairs.add(key_code + ", " + val_code)
             i += 1
-        return "gran_val_map(" + count + ", " + pairs.join(", ") + ")"
+        return "gran_val_map_kv(" + count + ", " + pairs.join(", ") + ")"
 
     if k == "MemberAccess":
         var obj = gen_expr(e["object"])
@@ -777,7 +851,7 @@ fn gen_expr(e):
             if method == "to_lower" and arg_count == 0:
                 return "gran_string_to_lower(" + obj_code + ")"
             if method == "contains" and arg_count == 1:
-                return "gran_string_contains(" + obj_code + ", " + gen_expr(expr_args[0]) + ")"
+                return "gran_contains(" + obj_code + ", " + gen_expr(expr_args[0]) + ")"
             if method == "replace" and arg_count == 2:
                 return "gran_string_replace(" + obj_code + ", " + gen_expr(expr_args[0]) + ", " + gen_expr(expr_args[1]) + ")"
             if method == "substring":
@@ -1006,7 +1080,7 @@ fn gen_stmts(stmts, indent_str, is_main):
             if s["expr"] != null:
                 if is_main:
                     var ret_val = gen_expr(s["expr"])
-                    lines.add(indent_str + "return (int)(" + ret_val + ".type == GRAN_VAL_NUMBER ? " + ret_val + ".as.number : 0);")
+                    lines.add(indent_str + "{ GranValue _ret_v = " + ret_val + "; return (int)(_ret_v.type == GRAN_VAL_NUMBER ? _ret_v.as.number : 0); }")
                 else:
                     lines.add(indent_str + "return " + gen_expr(s["expr"]) + ";")
             else:
@@ -1118,9 +1192,10 @@ gran:
     var output_exe = "a.exe"
     var backend = "c"
 
-    // Déterminer le nom de sortie par défaut
-    if input_file.contains(".gran"):
-        output_exe = input_file.replace(".gran", ".exe")
+    // Déterminer le nom de sortie par défaut (remplace uniquement le suffixe .gran)
+    var in_len = input_file.length()
+    if in_len > 5 and input_file[in_len - 5 : in_len] == ".gran":
+        output_exe = input_file[0 : in_len - 5] + ".exe"
     else:
         output_exe = input_file + ".exe"
 
@@ -1148,7 +1223,10 @@ gran:
     if backend == "direct":
         print("[1/2] Mode binaire machine direct selectionne (Zero GCC, Zero NASM)")
         print("[2/2] Compilation binaire x86-64 vers :", output_exe)
-        var cmd = "gran_direct.exe " + input_file + " -o " + output_exe
+        var direct_bin = "build/gran_direct.exe"
+        if not file_exists(direct_bin):
+            direct_bin = "gran_direct.exe"
+        var cmd = "\"" + direct_bin + "\" \"" + input_file + "\" -o \"" + output_exe + "\""
         var res = system(cmd)
         if res == 0:
             print("\n[OK] Compilation directe reussie !")
@@ -1164,11 +1242,14 @@ gran:
     print("[2/4] Tokenisation et analyse syntaxique...")
     var tokens = tokenize(source_code)
     var ast = parse_program(tokens)
+    var imp_map = {}
+    imp_map[norm_path_s0(input_file)] = true
+    ast = expand_imports_s0(ast, imp_map, parent_dir_s0(input_file))
 
     print("[3/4] Génération du code C...")
     var c_code = compile_program_to_c(ast)
 
-    var temp_c = "_gran_build.c"
+    var temp_c = output_exe + ".tmp.c"
     file_write(temp_c, c_code)
 
     // Détection des fichiers runtime
@@ -1179,7 +1260,7 @@ gran:
         runtime_inc = "-I."
 
     print("[4/4] Compilation native avec GCC vers :", output_exe)
-    var gcc_cmd = "gcc -O2 " + temp_c + " " + runtime_c + " " + runtime_inc + " -lgdi32 -luser32 -lmsimg32 -lwinmm -o " + output_exe
+    var gcc_cmd = "gcc -O2 \"" + temp_c + "\" \"" + runtime_c + "\" " + runtime_inc + " -lgdi32 -luser32 -lmsimg32 -lwinmm -o \"" + output_exe + "\""
     var exit_code = system(gcc_cmd)
 
     // Nettoyer le fichier temporaire
@@ -1188,5 +1269,7 @@ gran:
     if exit_code == 0:
         print("\n[OK] Compilation native reussie !")
         print("Executable genere avec succes :", output_exe)
+        return 0
     else:
         print("\n[ERREUR] La compilation a echoue avec le code de sortie :", exit_code)
+        return 1

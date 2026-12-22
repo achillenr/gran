@@ -1,12 +1,18 @@
 import argparse
-import sys
+import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
+from typing import Optional
+
+from gran import __version__
+
 
 class CompilerError(Exception):
     """Erreur levée lors de la compilation native directe."""
     pass
+
 
 def _find_direct_compiler() -> Path:
     repo_root = Path(__file__).resolve().parent.parent
@@ -19,14 +25,56 @@ def _find_direct_compiler() -> Path:
     )
 
 
-def compile_source_to_exe(source: str, output_exe_path: str, source_path: str = None, backend: str = "direct", keep_c: bool = False) -> str:
+def _strip_strings_for_scan(line: str) -> str:
+    """Remplace le contenu des chaînes littérales pour éviter les faux positifs sur '='."""
+    out = []
+    in_quote = None
+    escaped = False
+    for ch in line:
+        if escaped:
+            escaped = False
+            continue
+        if in_quote:
+            if ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ('"', "'"):
+            in_quote = ch
+            out.append(" ")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _is_repl_declaration(block: str) -> bool:
+    """Détermine si une saisie REPL est une déclaration ou affectation persistante."""
+    first_line = block.lstrip().splitlines()[0].strip() if block.strip() else ""
+    if not first_line:
+        return False
+    decl_prefixes = ("var ", "const ", "fn ", "entity ", "struct ", "enum ", "import ")
+    if any(first_line.startswith(kw) for kw in decl_prefixes):
+        return True
+    if first_line.startswith(("if ", "while ", "for ", "print")):
+        return False
+    cleaned = _strip_strings_for_scan(first_line)
+    # Affectation (=, +=, -=, *=, /=, %=) mais PAS ==, !=, <=, >=
+    return bool(re.search(r"(?<![=!<>])=(?!=)", cleaned))
+
+
+def compile_source_to_exe(
+    source: Optional[str],
+    output_exe_path: str,
+    source_path: Optional[str] = None,
+) -> str:
     """Compile un code source Gran en exécutable PE32+ x86-64 pur machine via gran_direct.exe."""
     direct_compiler = _find_direct_compiler()
 
     temp_src = None
     if not source_path:
         with tempfile.NamedTemporaryFile(suffix=".gran", mode="w", encoding="utf-8", delete=False) as f:
-            f.write(source)
+            f.write(source or "")
             temp_src = f.name
         src_file = temp_src
     else:
@@ -46,24 +94,26 @@ def compile_source_to_exe(source: str, output_exe_path: str, source_path: str = 
             except OSError:
                 pass
 
+
 def cmd_compile(args):
     input_path = Path(args.input_file)
     if not input_path.exists():
         print(f"Erreur : Le fichier '{input_path}' n'existe pas.", file=sys.stderr)
         sys.exit(1)
 
-    source = input_path.read_text(encoding="utf-8")
     output_exe = Path(args.output) if args.output else input_path.with_suffix(".exe")
 
     try:
         exe_path = compile_source_to_exe(
-            source, str(output_exe),
-            source_path=str(input_path.resolve())
+            None,
+            str(output_exe),
+            source_path=str(input_path.resolve()),
         )
         print(f"[OK] Binaire exécutable PE32+ généré directement (100% Gran pur machine) : {exe_path}")
     except CompilerError as e:
         print(f"Erreur : {e}", file=sys.stderr)
         sys.exit(1)
+
 
 def cmd_run(args):
     input_path = Path(args.input_file)
@@ -71,16 +121,15 @@ def cmd_run(args):
         print(f"Erreur : Le fichier '{input_path}' n'existe pas.", file=sys.stderr)
         sys.exit(1)
 
-    source = input_path.read_text(encoding="utf-8")
     with tempfile.NamedTemporaryFile(suffix=".exe", delete=False) as tmp:
         temp_exe = tmp.name
 
     try:
         compile_source_to_exe(
-            source, temp_exe,
-            source_path=str(input_path.resolve())
+            None,
+            temp_exe,
+            source_path=str(input_path.resolve()),
         )
-        # Exécuter l'exécutable natif directement
         proc = subprocess.run([temp_exe] + args.extra_args)
         sys.exit(proc.returncode)
     except CompilerError as e:
@@ -93,63 +142,105 @@ def cmd_run(args):
             except OSError:
                 pass
 
+
+def _build_repl_program(session_decls: list, session_stmts: list, extra_stmt: str, is_top_decl: bool) -> str:
+    decls = list(session_decls)
+    stmts = list(session_stmts)
+    if is_top_decl:
+        decls.append(extra_stmt)
+    else:
+        stmts.append(extra_stmt)
+
+    parts = []
+    if decls:
+        parts.append("\n".join(decls))
+    if stmts:
+        indented = []
+        for s in stmts:
+            for ln in s.splitlines():
+                indented.append("    " + ln)
+        parts.append("gran:\n" + "\n".join(indented))
+    else:
+        parts.append("gran:\n    var _repl_noop = 0")
+    return "\n\n".join(parts) + "\n"
+
+
 def cmd_repl(args):
     print("╔════════════════════════════════════════════════════════╗")
-    print("║             Gran Interactive REPL v2.0                 ║")
+    print(f"║             Gran Interactive REPL v{__version__}               ║")
     print("║          100% Machine Natif - Zero GCC/NASM            ║")
     print("║  Tapez votre code Gran ou 'exit'/'quit' pour quitter.  ║")
     print("╚════════════════════════════════════════════════════════╝")
-    session_lines = []
+    session_decls = []
+    session_stmts = []
 
     while True:
         try:
-            line = input("gran> ").strip()
+            raw_line = input("gran> ")
         except (EOFError, KeyboardInterrupt):
             print("\nAu revoir!")
             break
 
+        line = raw_line.strip()
         if not line:
             continue
         if line.lower() in ("exit", "quit", "exit()", "quit()"):
             print("Au revoir!")
             break
         if line.lower() == "clear":
-            session_lines.clear()
+            session_decls.clear()
+            session_stmts.clear()
             print("Session réinitialisée.")
             continue
 
-        is_decl = any(line.startswith(kw) for kw in ["var ", "const ", "fn ", "entity "]) or ("=" in line and not line.startswith("print"))
+        # Support des blocs multi-lignes (fn, struct, entity, enum, if, while, for)
+        block_lines = [raw_line.rstrip()]
+        if line.endswith(":"):
+            while True:
+                try:
+                    cont = input("...   ")
+                except (EOFError, KeyboardInterrupt):
+                    break
+                if not cont.strip():
+                    break
+                block_lines.append(cont.rstrip())
+        block = "\n".join(block_lines)
 
-        test_line = line
-        if not is_decl and not line.startswith("print"):
-            test_line = f"print({line})"
+        is_top_decl = any(line.startswith(kw) for kw in ("fn ", "entity ", "struct ", "enum ", "import "))
+        is_decl = _is_repl_declaration(block)
+        is_control = any(line.startswith(kw) for kw in ("if ", "while ", "for ", "print"))
 
-        candidate_source = "\n".join(session_lines + [test_line])
+        test_block = block
+        if not is_decl and not is_control and len(block_lines) == 1:
+            test_block = f"print({line})"
+
+        candidate_source = _build_repl_program(session_decls, session_stmts, test_block, is_top_decl)
 
         with tempfile.NamedTemporaryFile(suffix=".exe", delete=False) as tmp:
             temp_exe = tmp.name
 
         try:
             compile_source_to_exe(candidate_source, temp_exe)
-            proc = subprocess.run([temp_exe], capture_output=True, text=True)
+            proc = subprocess.run([temp_exe], capture_output=True, encoding="utf-8", errors="replace")
             if proc.stdout:
                 print(proc.stdout, end="")
             if proc.stderr:
                 print(proc.stderr, end="", file=sys.stderr)
             if proc.returncode == 0 and is_decl:
-                session_lines.append(line)
+                if is_top_decl:
+                    session_decls.append(block)
+                else:
+                    session_stmts.append(block)
         except Exception as e:
-            if test_line != line:
+            if test_block != block:
                 try:
-                    candidate_source = "\n".join(session_lines + [line])
+                    candidate_source = _build_repl_program(session_decls, session_stmts, block, is_top_decl)
                     compile_source_to_exe(candidate_source, temp_exe)
-                    proc = subprocess.run([temp_exe], capture_output=True, text=True)
+                    proc = subprocess.run([temp_exe], capture_output=True, encoding="utf-8", errors="replace")
                     if proc.stdout:
                         print(proc.stdout, end="")
                     if proc.stderr:
                         print(proc.stderr, end="", file=sys.stderr)
-                    if proc.returncode == 0 and is_decl:
-                        session_lines.append(line)
                     continue
                 except Exception:
                     pass
@@ -161,11 +252,12 @@ def cmd_repl(args):
                 except OSError:
                     pass
 
+
 def cmd_bootstrap(args):
     from gran.bootstrap import bootstrap_compilers
     repo_root = Path(__file__).resolve().parent.parent
     try:
-        bootstrap_compilers(repo_root)
+        bootstrap_compilers(repo_root, verify_selfhost=args.verify_selfhost)
         print("[OK] Compilateurs gran.exe et gran_direct.exe construits avec succès.")
     except Exception as e:
         print(f"Erreur lors du bootstrap : {e}", file=sys.stderr)
@@ -180,32 +272,35 @@ def main():
 
     parser = argparse.ArgumentParser(
         prog="gran",
-        description="Gran CLI - Compilateur Pur Machine x86-64 Natif (PE32+ sans GCC ni NASM)"
+        description="Gran CLI - Compilateur Pur Machine x86-64 Natif (PE32+ sans GCC ni NASM)",
     )
+    parser.add_argument("--version", action="version", version=f"gran {__version__}")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    # Sous-commande bootstrap
     boot_parser = subparsers.add_parser("bootstrap", help="Construire gran.exe et gran_direct.exe depuis les sources")
+    boot_parser.add_argument(
+        "--verify-selfhost",
+        action="store_true",
+        help="Vérifier aussi l'auto-hébergement Stage-2 == Stage-3 (SHA-256 identique)",
+    )
     boot_parser.set_defaults(func=cmd_bootstrap)
 
-    # Sous-commande run
     run_parser = subparsers.add_parser("run", help="Compiler et exécuter immédiatement un fichier .gran")
     run_parser.add_argument("input_file", help="Chemin du fichier source .gran")
     run_parser.add_argument("extra_args", nargs="*", help="Arguments à passer au programme")
     run_parser.set_defaults(func=cmd_run)
 
-    # Sous-commande compile
     compile_parser = subparsers.add_parser("compile", help="Compiler un fichier .gran en exécutable Windows (.exe)")
     compile_parser.add_argument("input_file", help="Chemin du fichier source .gran")
     compile_parser.add_argument("-o", "--output", help="Chemin du fichier .exe de sortie")
     compile_parser.set_defaults(func=cmd_compile)
 
-    # Sous-commande repl
     repl_parser = subparsers.add_parser("repl", help="Lancer la boucle interactive REPL Gran")
     repl_parser.set_defaults(func=cmd_repl)
 
     parsed_args = parser.parse_args()
     parsed_args.func(parsed_args)
+
 
 if __name__ == "__main__":
     main()

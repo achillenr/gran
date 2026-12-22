@@ -1,46 +1,38 @@
 // ===================================================================
-// TEST_DYNAMIC_STRINGS.GRAN - Validation des chaînes dynamiques et ARC
+// TEST_DYNAMIC_STRINGS.GRAN - Validation des chaines dynamiques et ARC
 // ===================================================================
 
-gran:
-    print("=== TEST CHAINES DYNAMIQUES ET CONCATENATION PUR MACHINE ===")
+fn check(label, actual, expected):
+    if actual == expected:
+        return 0
+    print("[ECHEC]", label, "attendu:", expected, "obtenu:", actual)
+    return 1
 
-    // Test 1 : Concaténation de deux chaînes
+gran:
+    var err = 0
+
     var s1 = "Bonjour "
     var s2 = "le Monde !"
     var greeting = s1 + s2
-    print("Salutation :")
-    print(greeting)
+    err += check("concat", greeting, "Bonjour le Monde !")
 
-    // Test 2 : Conversion int vers str et concaténation
     var score = 42
     var msg = "Score : " + str(score)
-    print("Message :")
-    print(msg)
+    err += check("int_to_str_concat", msg, "Score : 42")
+    err += check("len_10", msg.length(), 10)
+    err += check("eq_true", msg == "Score : 42", true)
+    err += check("neq_true", msg != "Autre chose", true)
 
-    // Test 3 : Longueur de chaîne
-    print("Longueur du message (attendu 10) :")
-    print(msg.length())
-
-    // Test 4 : Comparaison de chaînes
-    print("Comparaison reussie (attendu 1) :")
-    if msg == "Score : 42":
-        print(1)
-    else:
-        print(0)
-
-    print("Comparaison inegale (attendu 1) :")
-    if msg != "Autre chose":
-        print(1)
-    else:
-        print(0)
-
-    // Test 5 : Boucle de concaténation et ARC (allocation dynamique sans fuite)
     var i = 0
     while i < 100:
         var temp_str = "Index_" + str(i)
+        if temp_str.length() < 7:
+            err += 1
         i += 1
+    err += check("loop_100", i, 100)
 
-    print("Boucle terminee, index final (attendu 100) :")
-    print(i)
-    print("=== TEST CHAINES TERMINE AVEC SUCCES ===")
+    if err == 0:
+        print("[OK] TEST CHAINES DYNAMIQUES REUSSI")
+        return 0
+    print("[ECHEC] Nombre d'erreurs :", err)
+    return 1

@@ -1,17 +1,22 @@
 // =======================================================
-// Démonstration Gran v0.9.5 : Système, Fichiers, JSON,
-// Mathématiques, Strings, Constantes & Arguments CLI
+// Demonstration Gran v2.1 : Systeme, Fichiers, Floats,
+// Mathematiques, Chaines, Constantes & Arguments CLI
 // =======================================================
+
+const PI = 3.141592653589793
+
+fn deg_to_rad(deg):
+    return float(deg) * PI / 180.0
 
 fn calculer_portee(vitesse, angle_deg, gravite):
     var rad = deg_to_rad(angle_deg)
     // R = (v^2 * sin(2 * theta)) / g
-    var portee = (pow(vitesse, 2) * sin(2 * rad)) / gravite
+    var portee = (pow(vitesse, 2) * sin(2.0 * rad)) / gravite
     return round(portee)
 
 gran:
     const APP_NAME = "Gran Forge Studio"
-    const APP_VERSION = "0.9.5"
+    const APP_VERSION = "2.1.0"
     const GRAVITY = 9.81
 
     print("==================================================")
@@ -19,35 +24,39 @@ gran:
     print("==================================================")
 
     // 1. ARGUMENTS LIGNE DE COMMANDE
-    print("\n--- [1] Arguments CLI ---")
+    print("")
+    print("--- [1] Arguments CLI ---")
     print("Nombre total d'arguments :", args.length())
     var i = 0
     while i < args.length():
-        print("  arg[" + i + "] =", args[i])
-        i = i + 1
+        print("  arg[" + str(i) + "] =", args[i])
+        i += 1
 
-    // 2. MATHÉMATIQUES & CONSTANTES
-    print("\n--- [2] Boîte à outils Mathématiques ---")
+    // 2. MATHEMATIQUES & FLOTTANTS IEEE-754
+    print("")
+    print("--- [2] Boite a outils Mathematiques ---")
     print("Constante PI :", PI)
-    print("Constante Gravité :", GRAVITY)
-    print("sin(PI / 2) =", round(sin(PI / 2)))
-    print("cos(0) =", cos(0))
-    print("sqrt(144) =", sqrt(144))
+    print("Constante Gravite :", GRAVITY)
+    print("sin(PI / 2) =", round(sin(PI / 2.0)))
+    print("cos(0) =", cos(0.0))
+    print("sqrt(144) =", sqrt(144.0))
     print("pow(2, 8) =", pow(2, 8))
     print("abs(-77.5) =", abs(-77.5))
     print("min(42, 99) =", min(42, 99))
     print("max(42, 99) =", max(42, 99))
     print("floor(4.8) =", floor(4.8))
     print("ceil(4.2) =", ceil(4.2))
+    print("clamp(150, 0, 100) =", clamp(150, 0, 100))
 
-    var tir_portee = calculer_portee(50, 45, GRAVITY)
-    print("Portée d'un tir balistique (v=50m/s, angle=45°) :", tir_portee, "mètres")
+    var tir_portee = calculer_portee(50.0, 45.0, GRAVITY)
+    print("Portee d'un tir balistique (v=50m/s, angle=45 deg) :", tir_portee, "metres")
 
-    // 3. MANIPULATION DE CHAÎNES & LISTES
-    print("\n--- [3] Manipulation de Chaînes & Listes ---")
+    // 3. MANIPULATION DE CHAINES & LISTES
+    print("")
+    print("--- [3] Manipulation de Chaines & Listes ---")
     var raw_input = "   Joueur_Un:Guerrier:Niveau_10   "
     var clean_input = raw_input.trim()
-    print("Texte nettoyé (trim) : [" + clean_input + "]")
+    print("Texte nettoye (trim) : [" + clean_input + "]")
     print("En majuscules (to_upper) :", clean_input.to_upper())
     print("En minuscules (to_lower) :", clean_input.to_lower())
     print("Contient 'Guerrier' (contains) :", clean_input.contains("Guerrier"))
@@ -56,44 +65,25 @@ gran:
     print("Remplacement (replace) :", replaced)
 
     var tags = clean_input.split(":")
-    print("Nombre d'éléments après split(':') :", tags.length())
-    print("Sous-chaîne tags[0].substring(0, 6) :", tags[0].substring(0, 6))
+    print("Nombre d'elements apres split(':') :", tags.length())
+    print("Sous-chaine tags[0][0:6] :", tags[0][0:6])
 
     var recombined = tags.join(" | ")
-    print("Liste recombinée (join) :", recombined)
+    print("Liste recombinee (join) :", recombined)
 
-    // 4. SÉRIALISATION JSON & FICHIERS (I/O)
-    print("\n--- [4] Sérialisation JSON & Système de Fichiers ---")
-    var save_data = {
-        "titre": APP_NAME,
-        "score_max": 9990,
-        "difficulte": "Difficile",
-        "actif": true,
-        "inventaire": ["Épée de feu", "Bouclier d'argent", "Potion de vie"]
-    }
-
-    var json_str = json_encode(save_data)
-    print("JSON encodé :")
-    print(json_str)
-
-    var fichier_sauvegarde = "savegame_demo.json"
-    print("\nÉcriture dans le fichier :", fichier_sauvegarde)
-    file_write(fichier_sauvegarde, json_str)
+    // 4. FICHIERS (I/O NATIF WIN32)
+    print("")
+    print("--- [4] Systeme de Fichiers Win32 ---")
+    var fichier_sauvegarde = "savegame_demo.txt"
+    var contenu_save = "titre=" + APP_NAME + "\nscore_max=9990\nactif=true\n"
+    file_write(fichier_sauvegarde, contenu_save)
     print("Le fichier existe-t-il ?", file_exists(fichier_sauvegarde))
 
     var contenu_lu = file_read(fichier_sauvegarde)
-    var donnees_chargees = json_decode(contenu_lu)
+    print("Contenu relu :")
+    print(contenu_lu)
 
-    print("\nDonnées rechargées depuis le JSON :")
-    print("  Titre :", donnees_chargees["titre"])
-    print("  Score :", donnees_chargees["score_max"])
-    print("  Difficulté :", donnees_chargees["difficulte"])
-
-    var inv = donnees_chargees["inventaire"]
-    print("  Inventaire (longueur=" + inv.length() + ") :", inv.join(", "))
-
-    // Nettoyage du fichier temporaire
     file_remove(fichier_sauvegarde)
-    print("\nFichier supprimé. Existe encore ?", file_exists(fichier_sauvegarde))
-
-    print("\n[SUCCÈS] Démonstration Option B & C terminée avec succès !")
+    print("Fichier supprime. Existe encore ?", file_exists(fichier_sauvegarde))
+    print("[SUCCES] Demonstration Gran v2.1 terminee avec succes !")
+    return 0

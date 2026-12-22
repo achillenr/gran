@@ -1,5 +1,5 @@
 // ===================================================================
-// TEST_OOP_METHODS.GRAN - Validation des méthodes d'entités et self
+// TEST_OOP_METHODS.GRAN - Validation des methodes d'entites et self
 // ===================================================================
 
 entity Player:
@@ -26,34 +26,31 @@ entity Point2D:
     fn manhattan(self):
         return self.x + self.y
 
+fn check(label, actual, expected):
+    if actual == expected:
+        return 0
+    print("[ECHEC]", label, "attendu:", expected, "obtenu:", actual)
+    return 1
+
 gran:
-    print("=== TEST OOP ET METHODES D'ENTITES PUR MACHINE ===")
+    var err = 0
 
     var hero = Player(50, 100)
-    print("Hero HP initial (attendu 50) :")
-    print(hero.hp)
-
+    err += check("hp_init", hero.hp, 50)
     hero.heal(30)
-    print("Hero HP apres heal(30) (attendu 80) :")
-    print(hero.hp)
-
+    err += check("hp_heal", hero.hp, 80)
     hero.add_score(500)
-    print("Hero score apres add_score(500) (attendu 600) :")
-    print(hero.score)
-
-    print("Hero is_alive (attendu 1) :")
-    if hero.is_alive():
-        print(1)
-    else:
-        print(0)
+    err += check("score_add", hero.score, 600)
+    err += check("is_alive", hero.is_alive(), true)
 
     var pt = Point2D(10, 20)
     pt.translate(5, 15)
-    print("Point x apres translate (attendu 15) :")
-    print(pt.x)
-    print("Point y apres translate (attendu 35) :")
-    print(pt.y)
-    print("Distance Manhattan (attendu 50) :")
-    print(pt.manhattan())
+    err += check("pt_x", pt.x, 15)
+    err += check("pt_y", pt.y, 35)
+    err += check("manhattan", pt.manhattan(), 50)
 
-    print("=== TEST OOP REUSSI AVEC SUCCES ===")
+    if err == 0:
+        print("[OK] TEST OOP METHODES REUSSI")
+        return 0
+    print("[ECHEC] Nombre d'erreurs :", err)
+    return 1

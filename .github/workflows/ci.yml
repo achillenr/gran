@@ -16,7 +16,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Bootstrap compilers from source
-        run: python -m gran.cli bootstrap
-      - name: Run native x86-64 test suite
+      - name: Check Stage-0 C runtime with strict GCC warnings
+        run: gcc -fsyntax-only -Wall -Wextra -Wshadow -Wundef -Igran gran/runtime.c
+      - name: Bootstrap compilers and verify Stage-2 == Stage-3 self-hosting
+        run: python -m gran.cli bootstrap --verify-selfhost
+      - name: Run full test suite (native, negative, examples, Python, self-host)
         run: python tests/run_tests.py

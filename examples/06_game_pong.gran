@@ -1,144 +1,133 @@
 // =======================================================
-// JEU PONG RETRO 2D EN LANGAGE GRAN (.gran)
-// Compile directement en executable natif Windows 64-bit
+// JEU PONG RETRO 2D EN LANGAGE GRAN v2.1 (.gran)
+// Compile directement en executable natif Windows x86-64 (PE32+)
 // =======================================================
 
-entity Raquette:
-    var x = 0
-    var y = 200
-    var w = 15
-    var h = 80
-    var score = 0
-    var vitesse = 320
+struct Raquette:
+    x = 0.0
+    y = 200.0
+    w = 15
+    h = 80
+    score = 0
+    vitesse = 320.0
 
-entity Balle:
-    var x = 400
-    var y = 300
-    var rayon = 8
-    var vx = 280
-    var vy = 200
+    fn monter(self, dt):
+        self.y -= self.vitesse * dt
+        if self.y < 10.0:
+            self.y = 10.0
 
-on Raquette monter(dt):
-    self.y -= self.vitesse * dt
-    if self.y < 10:
-        self.y = 10
+    fn descendre(self, dt):
+        self.y += self.vitesse * dt
+        if self.y > 510.0:
+            self.y = 510.0
 
-on Raquette descendre(dt):
-    self.y += self.vitesse * dt
-    if self.y > 510:
-        self.y = 510
+struct Balle:
+    x = 400.0
+    y = 300.0
+    taille = 14
+    vx = 280.0
+    vy = 200.0
 
-on Balle reinitialiser(sens):
-    self.x = 400
-    self.y = 300
-    self.vx = 280 * sens
-    self.vy = 180
+    fn reinitialiser(self, sens):
+        self.x = 400.0
+        self.y = 300.0
+        self.vx = 280.0 * sens
+        self.vy = 180.0
 
 gran:
-    var largeur = 800
-    var hauteur = 600
-    window_open("Gran Retro Pong 2D - 60 FPS", largeur, hauteur)
-    set_target_fps(60)
+    const LARGEUR = 800
+    const HAUTEUR = 600
+    const VK_ESC = 27
+    const VK_W = 87
+    const VK_Z = 90
+    const VK_S = 83
+    const VK_UP = 38
+    const VK_DOWN = 40
 
-    var p1 = Raquette(x: 30, y: 260)
-    var p2 = Raquette(x: 755, y: 260)
-    var balle = Balle(x: 400, y: 300)
+    var hwnd = window_create("Gran Retro Pong 2D - Native Win32", LARGEUR, HAUTEUR)
+    var p1 = Raquette(x: 30.0, y: 260.0)
+    var p2 = Raquette(x: 755.0, y: 260.0)
+    var balle = Balle()
 
-    print("Demarrage du jeu Pong en Gran...")
-    print("Controles : W/S (Joueur 1) | Fleches Haut/Bas (Joueur 2) | ECHAP pour quitter")
+    print("Demarrage du jeu Pong en Gran v2.1...")
+    print("Controles : W/Z/S (Joueur 1) | Fleches Haut/Bas (Joueur 2) | ECHAP pour quitter")
 
-    while window_is_open():
-        var dt = get_delta_time()
+    var last_ticks = get_ticks()
+    while window_poll(hwnd):
+        var now = get_ticks()
+        var dt = float(now - last_ticks) / 1000.0
+        last_ticks = now
         if dt > 0.05:
-            dt = 0.05 // Limite dt pour stabilite physique
+            dt = 0.05
 
         // 1. Quitter avec Echap
-        if is_key_down("ESCAPE"):
-            window_close()
+        if get_key(VK_ESC):
             break
 
-        // 2. Controles Joueur 1 (W / S ou Z / S)
-        if is_key_down("W") or is_key_down("Z"):
-            emit p1.monter(dt)
-        if is_key_down("S"):
-            emit p1.descendre(dt)
+        // 2. Controles Joueur 1
+        if get_key(VK_W) or get_key(VK_Z):
+            p1.monter(dt)
+        if get_key(VK_S):
+            p1.descendre(dt)
 
-        // 3. Controles Joueur 2 (Fleches Haut / Bas)
-        if is_key_down("UP"):
-            emit p2.monter(dt)
-        if is_key_down("DOWN"):
-            emit p2.descendre(dt)
-
-        // IA simple si les fleches ne sont pas utilisees
-        if not is_key_down("UP") and not is_key_down("DOWN"):
-            if balle.x > 450:
-                if balle.y < p2.y + 30:
-                    emit p2.monter(dt * 0.8)
-                else if balle.y > p2.y + 50:
-                    emit p2.descendre(dt * 0.8)
+        // 3. Controles Joueur 2 (ou IA simple)
+        var j2_up = get_key(VK_UP)
+        var j2_down = get_key(VK_DOWN)
+        if j2_up:
+            p2.monter(dt)
+        if j2_down:
+            p2.descendre(dt)
+        if not j2_up and not j2_down:
+            if balle.x > 450.0:
+                if balle.y < p2.y + 30.0:
+                    p2.monter(dt * 0.8)
+                elif balle.y > p2.y + 50.0:
+                    p2.descendre(dt * 0.8)
 
         // 4. Physique de la balle
         balle.x += balle.vx * dt
         balle.y += balle.vy * dt
 
-        // Rebond haut et bas
-        if balle.y <= 10:
-            balle.y = 10
+        if balle.y <= 10.0:
+            balle.y = 10.0
             balle.vy = -balle.vy
-            play_sound_beep(400, 10)
-        else if balle.y >= 580:
-            balle.y = 580
+        elif balle.y >= 576.0:
+            balle.y = 576.0
             balle.vy = -balle.vy
-            play_sound_beep(400, 10)
 
-        // Collision avec la raquette P1
-        if balle.vx < 0 and balle.x <= p1.x + p1.w and balle.x >= p1.x:
-            if balle.y >= p1.y and balle.y <= p1.y + p1.h:
-                balle.vx = -balle.vx * 1.05 // Acceleration progressive
-                balle.x = p1.x + p1.w + 1
-                play_sound_beep(650, 15)
-
-        // Collision avec la raquette P2
-        if balle.vx > 0 and balle.x + balle.rayon >= p2.x and balle.x <= p2.x + p2.w:
-            if balle.y >= p2.y and balle.y <= p2.y + p2.h:
+        // Collision raquette P1
+        if balle.vx < 0.0 and balle.x <= p1.x + p1.w and balle.x >= p1.x:
+            if balle.y + balle.taille >= p1.y and balle.y <= p1.y + p1.h:
                 balle.vx = -balle.vx * 1.05
-                balle.x = p2.x - balle.rayon - 1
-                play_sound_beep(750, 15)
+                balle.x = p1.x + p1.w + 1.0
+
+        // Collision raquette P2
+        if balle.vx > 0.0 and balle.x + balle.taille >= p2.x and balle.x <= p2.x + p2.w:
+            if balle.y + balle.taille >= p2.y and balle.y <= p2.y + p2.h:
+                balle.vx = -balle.vx * 1.05
+                balle.x = p2.x - balle.taille - 1.0
 
         // Points marques
-        if balle.x < 0:
+        if balle.x < 0.0:
             p2.score += 1
-            play_sound_beep(250, 100)
-            emit balle.reinitialiser(1)
-        else if balle.x > largeur:
+            print("Score -> J1:", p1.score, "| J2:", p2.score)
+            balle.reinitialiser(1.0)
+        elif balle.x > float(LARGEUR):
             p1.score += 1
-            play_sound_beep(250, 100)
-            emit balle.reinitialiser(-1)
+            print("Score -> J1:", p1.score, "| J2:", p2.score)
+            balle.reinitialiser(-1.0)
 
-        // 5. Rendu Graphique 2D (Double-buffer)
-        draw_clear(rgb(18, 22, 30))
-
-        // Ligne centrale en pointilles
+        // 5. Rendu 2D natif Win32 GDI
+        window_clear(hwnd, rgb(18, 22, 30))
         var ly = 10
-        while ly < hauteur - 10:
-            draw_rect_fill(398, ly, 4, 15, rgb(45, 55, 75))
+        while ly < HAUTEUR - 10:
+            draw_rect(hwnd, 398, ly, 4, 15, rgb(45, 55, 75))
             ly += 25
 
-        // Raquettes
-        draw_rect_fill(p1.x, p1.y, p1.w, p1.h, rgb(50, 200, 255))
-        draw_rect_fill(p2.x, p2.y, p2.w, p2.h, rgb(255, 100, 100))
+        draw_rect(hwnd, p1.x, p1.y, p1.w, p1.h, rgb(50, 200, 255))
+        draw_rect(hwnd, p2.x, p2.y, p2.w, p2.h, rgb(255, 100, 100))
+        draw_rect(hwnd, balle.x, balle.y, balle.taille, balle.taille, rgb(255, 255, 120))
+        sleep(16)
 
-        // Balle
-        draw_circle_fill(balle.x, balle.y, balle.rayon, rgb(255, 255, 120))
-
-        // Affichage des scores
-        draw_text(300, 30, "{p1.score}", 36, rgb(50, 200, 255))
-        draw_text(470, 30, "{p2.score}", 36, rgb(255, 100, 100))
-
-        // Titre et instructions
-        draw_text(250, 560, "W/S: J1 | Fleches: J2 | Echap: Quitter", 14, rgb(120, 140, 160))
-
-        // Synchronisation et affichage a 60 FPS
-        window_update()
-
-    print("Fin de la partie ! Score final : Joueur 1 = {p1.score} | Joueur 2 = {p2.score}")
+    print("Fin de la partie ! Score final : Joueur 1 =", p1.score, "| Joueur 2 =", p2.score)
+    return 0

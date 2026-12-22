@@ -6,6 +6,7 @@ __pycache__/
 *.obj
 *.asm
 _gran_build.c
+*.tmp.c
 tests/_tmp_*
 .venv/
 venv/

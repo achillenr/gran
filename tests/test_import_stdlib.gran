@@ -1,16 +1,48 @@
 // ===================================================================
-// TEST_IMPORT_STDLIB.GRAN - Validation de l'import depuis stdlib/
+// TEST_IMPORT_STDLIB.GRAN - Validation de l'import reel depuis stdlib/
 // ===================================================================
 
 import "stdlib/stream.gran"
+import "stdlib/strings.gran"
+
+fn check(label, actual, expected):
+    if actual == expected:
+        return 0
+    print("[ECHEC]", label, "attendu:", expected, "obtenu:", actual)
+    return 1
+
+fn gt_15(x):
+    return x > 15
+
+fn double_x(x):
+    return x * 2
+
+fn add_acc(a, b):
+    return a + b
 
 gran:
-    print("=== TEST IMPORT STDLIB PUR MACHINE ===")
+    var err = 0
     var list = [10, 20, 30, 40]
-    print("Taille de list (attendu 4) :")
-    print(list.length())
-    print("Premier element :")
-    print(list.first())
-    print("Dernier element :")
-    print(list.last())
-    print("=== TEST STDLIB REUSSI ===")
+    err += check("list_len", list.length(), 4)
+    err += check("list_first", list.first(), 10)
+    err += check("list_last", list.last(), 40)
+
+    var filtered = list_filter(list, gt_15)
+    err += check("stream_filter_len", filtered.length(), 3)
+    var doubled = list_map(filtered, double_x)
+    err += check("stream_map_first", doubled.first(), 40)
+    err += check("stream_reduce", list_reduce(doubled, add_acc, 0), 180)
+    err += check("stream_find", list_find(list, gt_15), 20)
+    err += check("stream_any", list_any(list, gt_15), true)
+    err += check("stream_all_f", list_all(list, gt_15), false)
+    err += check("stream_all_t", list_all(filtered, gt_15), true)
+
+    err += check("strings_repeat", str_repeat("ab", 3), "ababab")
+    err += check("strings_starts", str_starts_with("gran_v2", "gran"), true)
+    err += check("strings_ends", str_ends_with("gran_v2", "v2"), true)
+
+    if err == 0:
+        print("[OK] TEST STDLIB REUSSI")
+        return 0
+    print("[ECHEC] Nombre d'erreurs :", err)
+    return 1

@@ -1,7 +1,10 @@
-// Test des Listes, Méthodes, et Boucles For..In en Pur Code Machine Gran
+// Test des Listes, Methodes et Boucles For..In en Pur Code Machine Gran v2.1
 
-fn print_separator():
-    print("----------------------------------------")
+fn check(label, actual, expected):
+    if actual == expected:
+        return 0
+    print("[ECHEC]", label, "attendu:", expected, "obtenu:", actual)
+    return 1
 
 fn sum_list(items):
     var total = 0
@@ -10,51 +13,29 @@ fn sum_list(items):
     return total
 
 gran:
-    print("=== TEST LISTES PUR MACHINE PE32+ ===")
-
-    print_separator()
-    print("Test 1 : Creation de liste [10, 20, 30]")
+    var err = 0
     var l = [10, 20, 30]
+    err += check("len_init", l.length(), 3)
+    err += check("first", l.first(), 10)
+    err += check("last", l.last(), 30)
+    err += check("idx_0", l[0], 10)
+    err += check("idx_1", l[1], 20)
+    err += check("idx_2", l[2], 30)
 
-    print("Longueur de l :")
-    print(l.length())
-
-    print("Premier element :")
-    print(l.first())
-
-    print("Dernier element :")
-    print(l.last())
-
-    print_separator()
-    print("Test 2 : Indexation directe l[0], l[1], l[2]")
-    print(l[0])
-    print(l[1])
-    print(l[2])
-
-    print_separator()
-    print("Test 3 : Modification l[1] = 99")
     l[1] = 99
-    print("Nouveau l[1] :")
-    print(l[1])
+    err += check("mut_idx_1", l[1], 99)
 
-    print_separator()
-    print("Test 4 : Ajout dynamique l.add(500)")
     l.add(500)
-    print("Nouvelle longueur :")
-    print(l.length())
-    print("Nouveau dernier element :")
-    print(l.last())
+    err += check("len_after_add", l.length(), 4)
+    err += check("last_after_add", l.last(), 500)
 
-    print_separator()
-    print("Test 5 : Boucle for..in")
-    for elem in l:
-        print(elem)
-
-    print_separator()
-    print("Test 6 : Somme par fonction utilisateur")
     var total = sum_list(l)
-    print("Somme totale attendue (10 + 99 + 30 + 500 = 639) :")
-    print(total)
+    err += check("sum_for_in", total, 639)
+    // Reutilisation apres for..in (zero UAF)
+    err += check("still_alive", l.length(), 4)
 
-    print_separator()
-    print("=== TEST REUSSI AVEC SUCCES ===")
+    if err == 0:
+        print("[OK] TEST LISTES REUSSI")
+        return 0
+    print("[ECHEC] Nombre d'erreurs :", err)
+    return 1

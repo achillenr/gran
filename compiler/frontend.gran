@@ -1,0 +1,906 @@
+// ===================================================================
+// COMPILER/FRONTEND.GRAN - Lexer, Parser (v2.1) & Resolution d'Imports
+// Supporte : int63, float64, bool, null, string ("/" et '/'),
+//            list, dict, struct, entity (valeurs par defaut + args nommes),
+//            enum, fn, for..in, while, if/elif/else, import canonique
+// ===================================================================
+
+fn is_digit(c): return c >= "0" and c <= "9"
+fn is_alpha(c): return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or c == "_"
+fn is_alnum(c): return is_alpha(c) or is_digit(c)
+
+fn gran_str_to_int(s):
+    var res = 0
+    var i = 0
+    var is_neg = false
+    var l = s.length()
+    if l > 0 and s[0] == "-":
+        is_neg = true
+        i = 1
+    while i < l:
+        var digit = ord(s[i]) - 48
+        if digit >= 0 and digit <= 9:
+            res = (res * 10) + digit
+        i += 1
+    if is_neg: return -res
+    return res
+
+// --- [1] LEXER ---
+
+fn direct_tokenize(source, errors):
+    var tokens = []
+    var len = source.length()
+    var pos = 0
+    var line = 1
+    var paren_depth = 0
+    var indent_stack = [0]
+    var at_line_start = true
+
+    while pos < len:
+        if at_line_start:
+            var spaces = 0
+            while pos < len and (source[pos] == " " or source[pos] == "\t"):
+                if source[pos] == "\t":
+                    spaces += 4
+                else:
+                    spaces += 1
+                pos += 1
+
+            if pos < len and source[pos] == "\r":
+                pos += 1
+            if pos < len and source[pos] == "\n":
+                line += 1
+                pos += 1
+                continue
+            if pos + 1 < len and source[pos] == "/" and source[pos + 1] == "/":
+                while pos < len and source[pos] != "\n":
+                    pos += 1
+                if pos < len and source[pos] == "\n":
+                    line += 1
+                    pos += 1
+                continue
+            if pos >= len:
+                break
+
+            if paren_depth == 0:
+                var cur_indent = indent_stack.last()
+                if spaces > cur_indent:
+                    indent_stack.add(spaces)
+                    tokens.add({ "type": "INDENT", "val": str(spaces), "line": line })
+                elif spaces < cur_indent:
+                    while indent_stack.length() > 1 and spaces < indent_stack.last():
+                        indent_stack.remove(indent_stack.length() - 1)
+                        tokens.add({ "type": "DEDENT", "val": "", "line": line })
+                    if spaces != indent_stack.last():
+                        errors.add("Erreur lexicale [Ligne " + str(line) + "] : Indentation incoherente (" + str(spaces) + " espaces)")
+            at_line_start = false
+            continue
+
+        var c = source[pos]
+
+        if c == "\n":
+            if paren_depth == 0:
+                tokens.add({ "type": "NEWLINE", "val": "\n", "line": line })
+            line += 1
+            pos += 1
+            at_line_start = true
+        elif c == " " or c == "\t" or c == "\r":
+            pos += 1
+        elif c == "/" and pos + 1 < len and source[pos + 1] == "/":
+            while pos < len and source[pos] != "\n":
+                pos += 1
+
+        elif is_alpha(c):
+            var start = pos
+            while pos < len and is_alnum(source[pos]):
+                pos += 1
+            var word = source[start:pos]
+            if word == "gran" and pos < len and source[pos] == ":":
+                pos += 1
+                tokens.add({ "type": "GRAN_MAIN", "val": "gran:", "line": line })
+            elif word == "var": tokens.add({ "type": "VAR", "val": word, "line": line })
+            elif word == "const": tokens.add({ "type": "CONST", "val": word, "line": line })
+            elif word == "fn": tokens.add({ "type": "FN", "val": word, "line": line })
+            elif word == "return": tokens.add({ "type": "RETURN", "val": word, "line": line })
+            elif word == "if": tokens.add({ "type": "IF", "val": word, "line": line })
+            elif word == "elif": tokens.add({ "type": "ELIF", "val": word, "line": line })
+            elif word == "else": tokens.add({ "type": "ELSE", "val": word, "line": line })
+            elif word == "while": tokens.add({ "type": "WHILE", "val": word, "line": line })
+            elif word == "for": tokens.add({ "type": "FOR", "val": word, "line": line })
+            elif word == "in": tokens.add({ "type": "IN", "val": word, "line": line })
+            elif word == "print": tokens.add({ "type": "PRINT", "val": word, "line": line })
+            elif word == "true": tokens.add({ "type": "TRUE", "val": word, "line": line })
+            elif word == "false": tokens.add({ "type": "FALSE", "val": word, "line": line })
+            elif word == "null": tokens.add({ "type": "NULL", "val": word, "line": line })
+            elif word == "entity": tokens.add({ "type": "ENTITY", "val": word, "line": line })
+            elif word == "struct": tokens.add({ "type": "STRUCT", "val": word, "line": line })
+            elif word == "enum": tokens.add({ "type": "ENUM", "val": word, "line": line })
+            elif word == "import": tokens.add({ "type": "IMPORT", "val": word, "line": line })
+            elif word == "break": tokens.add({ "type": "BREAK", "val": word, "line": line })
+            elif word == "continue": tokens.add({ "type": "CONTINUE", "val": word, "line": line })
+            elif word == "not": tokens.add({ "type": "NOT", "val": word, "line": line })
+            elif word == "and": tokens.add({ "type": "AND", "val": word, "line": line })
+            elif word == "or": tokens.add({ "type": "OR", "val": word, "line": line })
+            else:
+                tokens.add({ "type": "IDENT", "val": word, "line": line })
+
+        elif is_digit(c):
+            var start = pos
+            var is_float = false
+            while pos < len and is_digit(source[pos]):
+                pos += 1
+            if pos + 1 < len and source[pos] == "." and is_digit(source[pos + 1]):
+                is_float = true
+                pos += 1
+                while pos < len and is_digit(source[pos]):
+                    pos += 1
+            if pos < len and (source[pos] == "e" or source[pos] == "E"):
+                var epos = pos + 1
+                if epos < len and (source[epos] == "+" or source[epos] == "-"):
+                    epos += 1
+                if epos < len and is_digit(source[epos]):
+                    is_float = true
+                    pos = epos
+                    while pos < len and is_digit(source[pos]):
+                        pos += 1
+            if is_float:
+                tokens.add({ "type": "FLOAT", "val": source[start:pos], "line": line })
+            else:
+                tokens.add({ "type": "NUMBER", "val": source[start:pos], "line": line })
+
+        elif c == "\"" or c == "'":
+            var qchar = c
+            var start_line = line
+            pos += 1
+            var str_val = ""
+            var closed = false
+            while pos < len:
+                if source[pos] == qchar:
+                    pos += 1
+                    closed = true
+                    break
+                if source[pos] == "\n":
+                    break
+                if source[pos] == "\\" and pos + 1 < len:
+                    var nc = source[pos + 1]
+                    if nc == "n": str_val += "\n"
+                    elif nc == "r": str_val += "\r"
+                    elif nc == "t": str_val += "\t"
+                    elif nc == "\"": str_val += "\""
+                    elif nc == "'": str_val += "'"
+                    elif nc == "\\": str_val += "\\"
+                    else: str_val += nc
+                    pos += 2
+                else:
+                    str_val += source[pos]
+                    pos += 1
+            if not closed:
+                errors.add("Erreur lexicale [Ligne " + str(start_line) + "] : Chaine de caracteres non fermee")
+            tokens.add({ "type": "STRING", "val": str_val, "line": start_line })
+
+        elif c == "=" and pos + 1 < len and source[pos + 1] == "=":
+            tokens.add({ "type": "EQ", "val": "==", "line": line })
+            pos += 2
+        elif c == "!" and pos + 1 < len and source[pos + 1] == "=":
+            tokens.add({ "type": "NEQ", "val": "!=", "line": line })
+            pos += 2
+        elif c == "<" and pos + 1 < len and source[pos + 1] == "=":
+            tokens.add({ "type": "LTE", "val": "<=", "line": line })
+            pos += 2
+        elif c == ">" and pos + 1 < len and source[pos + 1] == "=":
+            tokens.add({ "type": "GTE", "val": ">=", "line": line })
+            pos += 2
+        elif c == "+" and pos + 1 < len and source[pos + 1] == "=":
+            tokens.add({ "type": "PLUS_EQ", "val": "+=", "line": line })
+            pos += 2
+        elif c == "-" and pos + 1 < len and source[pos + 1] == "=":
+            tokens.add({ "type": "MINUS_EQ", "val": "-=", "line": line })
+            pos += 2
+        elif c == "*" and pos + 1 < len and source[pos + 1] == "=":
+            tokens.add({ "type": "STAR_EQ", "val": "*=", "line": line })
+            pos += 2
+        elif c == "/" and pos + 1 < len and source[pos + 1] == "=":
+            tokens.add({ "type": "SLASH_EQ", "val": "/=", "line": line })
+            pos += 2
+        elif c == "%" and pos + 1 < len and source[pos + 1] == "=":
+            tokens.add({ "type": "PERCENT_EQ", "val": "%=", "line": line })
+            pos += 2
+        elif c == "+" and pos + 1 < len and source[pos + 1] == "+":
+            tokens.add({ "type": "PLUS_PLUS", "val": "++", "line": line })
+            pos += 2
+        elif c == "-" and pos + 1 < len and source[pos + 1] == "-":
+            tokens.add({ "type": "MINUS_MINUS", "val": "--", "line": line })
+            pos += 2
+        elif c == "+":
+            tokens.add({ "type": "PLUS", "val": "+", "line": line })
+            pos += 1
+        elif c == "-":
+            tokens.add({ "type": "MINUS", "val": "-", "line": line })
+            pos += 1
+        elif c == "*":
+            tokens.add({ "type": "STAR", "val": "*", "line": line })
+            pos += 1
+        elif c == "/":
+            tokens.add({ "type": "SLASH", "val": "/", "line": line })
+            pos += 1
+        elif c == "%":
+            tokens.add({ "type": "PERCENT", "val": "%", "line": line })
+            pos += 1
+        elif c == "=":
+            tokens.add({ "type": "ASSIGN", "val": "=", "line": line })
+            pos += 1
+        elif c == "<":
+            tokens.add({ "type": "LT", "val": "<", "line": line })
+            pos += 1
+        elif c == ">":
+            tokens.add({ "type": "GT", "val": ">", "line": line })
+            pos += 1
+        elif c == "(":
+            paren_depth += 1
+            tokens.add({ "type": "LPAREN", "val": "(", "line": line })
+            pos += 1
+        elif c == ")":
+            if paren_depth > 0: paren_depth -= 1
+            tokens.add({ "type": "RPAREN", "val": ")", "line": line })
+            pos += 1
+        elif c == "[":
+            paren_depth += 1
+            tokens.add({ "type": "LBRACKET", "val": "[", "line": line })
+            pos += 1
+        elif c == "]":
+            if paren_depth > 0: paren_depth -= 1
+            tokens.add({ "type": "RBRACKET", "val": "]", "line": line })
+            pos += 1
+        elif c == "{":
+            paren_depth += 1
+            tokens.add({ "type": "LBRACE", "val": "{", "line": line })
+            pos += 1
+        elif c == "}":
+            if paren_depth > 0: paren_depth -= 1
+            tokens.add({ "type": "RBRACE", "val": "}", "line": line })
+            pos += 1
+        elif c == ".":
+            tokens.add({ "type": "DOT", "val": ".", "line": line })
+            pos += 1
+        elif c == ":":
+            tokens.add({ "type": "COLON", "val": ":", "line": line })
+            pos += 1
+        elif c == ",":
+            tokens.add({ "type": "COMMA", "val": ",", "line": line })
+            pos += 1
+        else:
+            errors.add("Erreur lexicale [Ligne " + str(line) + "] : Caractere non reconnu '" + c + "'")
+            pos += 1
+
+    if tokens.length() > 0 and tokens.last()["type"] != "NEWLINE":
+        tokens.add({ "type": "NEWLINE", "val": "\n", "line": line })
+    while indent_stack.length() > 1:
+        indent_stack.remove(indent_stack.length() - 1)
+        tokens.add({ "type": "DEDENT", "val": "", "line": line })
+    tokens.add({ "type": "EOF", "val": "", "line": line })
+    return tokens
+
+// --- [2] PARSER DESCENDANT RECURSIF ---
+
+fn make_direct_parser(tokens):
+    return { "tokens": tokens, "pos": 0, "len": tokens.length(), "errors": [] }
+
+fn dp_peek(p, offset):
+    var idx = p["pos"] + offset
+    if idx >= p["len"]:
+        return { "type": "EOF", "val": "", "line": 0 }
+    return p["tokens"][idx]
+
+fn dp_curr(p):
+    return dp_peek(p, 0)
+
+fn dp_adv(p):
+    var t = dp_curr(p)
+    if p["pos"] < p["len"]:
+        p["pos"] = p["pos"] + 1
+    return t
+
+fn dp_check(p, ttype): return dp_curr(p)["type"] == ttype
+
+fn dp_match(p, ttype):
+    if dp_check(p, ttype):
+        dp_adv(p)
+        return true
+    return false
+
+fn dp_expect(p, ttype, msg):
+    if dp_match(p, ttype):
+        return true
+    var t = dp_curr(p)
+    p["errors"].add("Erreur syntaxique [Ligne " + str(t["line"]) + "] : " + msg + " (trouve '" + t["val"] + "')")
+    return false
+
+fn dp_skip_nl(p):
+    while dp_check(p, "NEWLINE"):
+        dp_adv(p)
+
+fn dp_parse_call_arg(p):
+    if dp_check(p, "IDENT") and dp_peek(p, 1)["type"] == "COLON":
+        var ntok = dp_adv(p)
+        dp_adv(p) // consume ':'
+        var vexpr = dp_parse_expr(p)
+        return { "kind": "NamedArg", "name": ntok["val"], "val": vexpr, "line": ntok["line"] }
+    return dp_parse_expr(p)
+
+fn dp_parse_primary(p):
+    dp_skip_nl(p)
+    var t = dp_curr(p)
+    var ln = t["line"]
+
+    if t["type"] == "NUMBER":
+        dp_adv(p)
+        return { "kind": "LiteralNumber", "val": t["val"], "line": ln }
+    if t["type"] == "FLOAT":
+        dp_adv(p)
+        return { "kind": "LiteralFloat", "val": t["val"], "line": ln }
+    if t["type"] == "STRING":
+        dp_adv(p)
+        return { "kind": "LiteralString", "val": t["val"], "line": ln }
+    if t["type"] == "TRUE":
+        dp_adv(p)
+        return { "kind": "LiteralBool", "val": true, "line": ln }
+    if t["type"] == "FALSE":
+        dp_adv(p)
+        return { "kind": "LiteralBool", "val": false, "line": ln }
+    if t["type"] == "NULL":
+        dp_adv(p)
+        return { "kind": "LiteralNull", "line": ln }
+    if t["type"] == "IDENT":
+        dp_adv(p)
+        return { "kind": "Identifier", "name": t["val"], "line": ln }
+
+    if t["type"] == "LBRACKET":
+        dp_adv(p)
+        var items = []
+        dp_skip_nl(p)
+        if not dp_check(p, "RBRACKET"):
+            items.add(dp_parse_expr(p))
+            dp_skip_nl(p)
+            while dp_match(p, "COMMA"):
+                dp_skip_nl(p)
+                if dp_check(p, "RBRACKET"): break
+                items.add(dp_parse_expr(p))
+                dp_skip_nl(p)
+        dp_expect(p, "RBRACKET", "']' attendu")
+        return { "kind": "ListLiteral", "items": items, "line": ln }
+
+    if t["type"] == "LBRACE":
+        dp_adv(p)
+        var entries = []
+        dp_skip_nl(p)
+        if not dp_check(p, "RBRACE"):
+            var k_expr = null
+            if dp_check(p, "IDENT") and dp_peek(p, 1)["type"] == "COLON":
+                var ktok = dp_adv(p)
+                k_expr = { "kind": "LiteralString", "val": ktok["val"], "line": ktok["line"] }
+            else:
+                k_expr = dp_parse_expr(p)
+            dp_expect(p, "COLON", "':' attendu dans le dictionnaire")
+            var v_expr = dp_parse_expr(p)
+            entries.add({ "key": k_expr, "val": v_expr })
+            dp_skip_nl(p)
+            while dp_match(p, "COMMA"):
+                dp_skip_nl(p)
+                if dp_check(p, "RBRACE"): break
+                var ek = null
+                if dp_check(p, "IDENT") and dp_peek(p, 1)["type"] == "COLON":
+                    var ektok = dp_adv(p)
+                    ek = { "kind": "LiteralString", "val": ektok["val"], "line": ektok["line"] }
+                else:
+                    ek = dp_parse_expr(p)
+                dp_expect(p, "COLON", "':' attendu dans le dictionnaire")
+                var ev = dp_parse_expr(p)
+                entries.add({ "key": ek, "val": ev })
+                dp_skip_nl(p)
+        dp_expect(p, "RBRACE", "'}' attendu")
+        return { "kind": "DictLiteral", "entries": entries, "line": ln }
+
+    if t["type"] == "LPAREN":
+        dp_adv(p)
+        var expr = dp_parse_expr(p)
+        dp_expect(p, "RPAREN", "')' attendu")
+        return expr
+
+    p["errors"].add("Erreur syntaxique [Ligne " + str(ln) + "] : expression inattendue ('" + t["val"] + "')")
+    dp_adv(p)
+    return { "kind": "LiteralNull", "line": ln }
+
+fn dp_parse_calls(p):
+    var expr = dp_parse_primary(p)
+    while true:
+        var ln = dp_curr(p)["line"]
+        if dp_match(p, "LPAREN"):
+            var call_args = []
+            if not dp_check(p, "RPAREN"):
+                call_args.add(dp_parse_call_arg(p))
+                while dp_match(p, "COMMA"):
+                    if dp_check(p, "RPAREN"): break
+                    call_args.add(dp_parse_call_arg(p))
+            dp_expect(p, "RPAREN", "')' attendu apres les arguments")
+            expr = { "kind": "CallExpr", "callee": expr, "args": call_args, "line": ln }
+        elif dp_match(p, "LBRACKET"):
+            var start_expr = null
+            var is_slice = false
+            var end_expr = null
+            if dp_match(p, "COLON"):
+                is_slice = true
+                if not dp_check(p, "RBRACKET"):
+                    end_expr = dp_parse_expr(p)
+            else:
+                start_expr = dp_parse_expr(p)
+                if dp_match(p, "COLON"):
+                    is_slice = true
+                    if not dp_check(p, "RBRACKET"):
+                        end_expr = dp_parse_expr(p)
+            dp_expect(p, "RBRACKET", "']' attendu")
+            if is_slice:
+                expr = { "kind": "SliceExpr", "target": expr, "start": start_expr, "end": end_expr, "line": ln }
+            else:
+                expr = { "kind": "IndexExpr", "target": expr, "index": start_expr, "line": ln }
+        elif dp_match(p, "DOT"):
+            var mtok = dp_adv(p)
+            var method_name = mtok["val"]
+            if dp_match(p, "LPAREN"):
+                var call_args = []
+                if not dp_check(p, "RPAREN"):
+                    call_args.add(dp_parse_call_arg(p))
+                    while dp_match(p, "COMMA"):
+                        if dp_check(p, "RPAREN"): break
+                        call_args.add(dp_parse_call_arg(p))
+                dp_expect(p, "RPAREN", "')' attendu apres l'appel de methode")
+                expr = { "kind": "MethodCall", "target": expr, "method": method_name, "args": call_args, "line": mtok["line"] }
+            else:
+                expr = { "kind": "MemberExpr", "target": expr, "name": method_name, "line": mtok["line"] }
+        else:
+            break
+    return expr
+
+fn dp_parse_unary(p):
+    var ln = dp_curr(p)["line"]
+    if dp_match(p, "MINUS"):
+        return { "kind": "UnaryOp", "op": "-", "operand": dp_parse_unary(p), "line": ln }
+    if dp_match(p, "NOT"):
+        return { "kind": "UnaryOp", "op": "not", "operand": dp_parse_unary(p), "line": ln }
+    return dp_parse_calls(p)
+
+fn dp_parse_factor(p):
+    var left = dp_parse_unary(p)
+    while dp_check(p, "STAR") or dp_check(p, "SLASH") or dp_check(p, "PERCENT"):
+        var tok = dp_adv(p)
+        var right = dp_parse_unary(p)
+        left = { "kind": "BinaryOp", "op": tok["val"], "left": left, "right": right, "line": tok["line"] }
+    return left
+
+fn dp_parse_term(p):
+    var left = dp_parse_factor(p)
+    while dp_check(p, "PLUS") or dp_check(p, "MINUS"):
+        var tok = dp_adv(p)
+        var right = dp_parse_factor(p)
+        left = { "kind": "BinaryOp", "op": tok["val"], "left": left, "right": right, "line": tok["line"] }
+    return left
+
+fn dp_parse_comparison(p):
+    var left = dp_parse_term(p)
+    while dp_check(p, "LT") or dp_check(p, "LTE") or dp_check(p, "GT") or dp_check(p, "GTE"):
+        var tok = dp_adv(p)
+        var right = dp_parse_term(p)
+        left = { "kind": "BinaryOp", "op": tok["val"], "left": left, "right": right, "line": tok["line"] }
+    return left
+
+fn dp_parse_equality(p):
+    var left = dp_parse_comparison(p)
+    while dp_check(p, "EQ") or dp_check(p, "NEQ"):
+        var tok = dp_adv(p)
+        var right = dp_parse_comparison(p)
+        left = { "kind": "BinaryOp", "op": tok["val"], "left": left, "right": right, "line": tok["line"] }
+    return left
+
+fn dp_parse_and(p):
+    var left = dp_parse_equality(p)
+    while dp_check(p, "AND"):
+        var tok = dp_adv(p)
+        var right = dp_parse_equality(p)
+        left = { "kind": "BinaryOp", "op": "and", "left": left, "right": right, "line": tok["line"] }
+    return left
+
+fn dp_parse_or(p):
+    var left = dp_parse_and(p)
+    while dp_check(p, "OR"):
+        var tok = dp_adv(p)
+        var right = dp_parse_and(p)
+        left = { "kind": "BinaryOp", "op": "or", "left": left, "right": right, "line": tok["line"] }
+    return left
+
+fn dp_parse_expr(p):
+    return dp_parse_or(p)
+
+fn dp_parse_block(p):
+    var stmts = []
+    dp_skip_nl(p)
+    if dp_match(p, "INDENT"):
+        dp_skip_nl(p)
+        while not dp_check(p, "DEDENT") and not dp_check(p, "EOF"):
+            var prev_pos = p["pos"]
+            var s = dp_parse_stmt(p)
+            if s != null: stmts.add(s)
+            dp_skip_nl(p)
+            if p["pos"] <= prev_pos:
+                dp_adv(p)
+        dp_match(p, "DEDENT")
+    else:
+        var single = dp_parse_stmt(p)
+        if single != null: stmts.add(single)
+    return stmts
+
+fn dp_parse_if_tail(p):
+    var ln = dp_curr(p)["line"]
+    var cond = dp_parse_expr(p)
+    dp_expect(p, "COLON", "':' attendu apres la condition")
+    var then_body = dp_parse_block(p)
+    var else_body = null
+    dp_skip_nl(p)
+    if dp_match(p, "ELIF"):
+        else_body = [dp_parse_if_tail(p)]
+    elif dp_match(p, "ELSE"):
+        dp_skip_nl(p)
+        if dp_match(p, "IF"):
+            else_body = [dp_parse_if_tail(p)]
+        else:
+            dp_expect(p, "COLON", "':' attendu apres 'else'")
+            else_body = dp_parse_block(p)
+    return { "kind": "IfStmt", "cond": cond, "then": then_body, "else": else_body, "line": ln }
+
+fn dp_parse_type_decl(p, is_struct):
+    var ln = dp_curr(p)["line"]
+    var name_tok = dp_adv(p)
+    var entity_name = name_tok["val"]
+    dp_expect(p, "COLON", "':' attendu apres le nom du type")
+    var fields = []
+    var defaults = []
+    var methods = []
+    dp_skip_nl(p)
+    if dp_match(p, "INDENT"):
+        dp_skip_nl(p)
+        while not dp_check(p, "DEDENT") and not dp_check(p, "EOF"):
+            var prev_fpos = p["pos"]
+            if dp_match(p, "VAR") or dp_check(p, "IDENT"):
+                var fname = dp_adv(p)["val"]
+                // Optionnel : annotation de type (ex: x: float = 0.0)
+                if dp_match(p, "COLON"):
+                    if dp_check(p, "IDENT"):
+                        dp_adv(p)
+                fields.add(fname)
+                var def_expr = null
+                if dp_match(p, "ASSIGN"):
+                    def_expr = dp_parse_expr(p)
+                defaults.add(def_expr)
+            elif dp_match(p, "FN"):
+                var mtok = dp_adv(p)
+                var mname = mtok["val"]
+                dp_expect(p, "LPAREN", "'(' attendu apres le nom de methode")
+                var mparams = []
+                if not dp_check(p, "RPAREN"):
+                    mparams.add(dp_adv(p)["val"])
+                    while dp_match(p, "COMMA"):
+                        mparams.add(dp_adv(p)["val"])
+                dp_expect(p, "RPAREN", "')' attendu apres les parametres")
+                dp_expect(p, "COLON", "':' attendu apres la signature de methode")
+                var mbody = dp_parse_block(p)
+                methods.add({
+                    "kind": "FnDecl",
+                    "name": entity_name + "_" + mname,
+                    "params": mparams,
+                    "body": mbody,
+                    "raw_name": mname,
+                    "entity": entity_name,
+                    "line": mtok["line"]
+                })
+            else:
+                var bad = dp_curr(p)
+                p["errors"].add("Erreur syntaxique [Ligne " + str(bad["line"]) + "] : 'var' ou 'fn' attendu dans '" + entity_name + "'")
+                dp_adv(p)
+            dp_skip_nl(p)
+            if p["pos"] <= prev_fpos:
+                dp_adv(p)
+        dp_match(p, "DEDENT")
+    return {
+        "kind": "EntityDecl",
+        "is_struct": is_struct,
+        "name": entity_name,
+        "fields": fields,
+        "defaults": defaults,
+        "methods": methods,
+        "line": ln
+    }
+
+fn dp_parse_enum_decl(p):
+    var ln = dp_curr(p)["line"]
+    var ename = dp_adv(p)["val"]
+    dp_expect(p, "COLON", "':' attendu apres le nom d'enum")
+    var members = {}
+    var next_val = 0
+    dp_skip_nl(p)
+    if dp_match(p, "INDENT"):
+        dp_skip_nl(p)
+        while not dp_check(p, "DEDENT") and not dp_check(p, "EOF"):
+            var prev_epos = p["pos"]
+            if dp_check(p, "IDENT"):
+                var mname = dp_adv(p)["val"]
+                if dp_match(p, "ASSIGN"):
+                    var is_neg = false
+                    if dp_match(p, "MINUS"):
+                        is_neg = true
+                    var ntok = dp_adv(p)
+                    var v = gran_str_to_int(ntok["val"])
+                    if is_neg: v = -v
+                    next_val = v
+                members[mname] = next_val
+                next_val += 1
+                dp_match(p, "COMMA")
+            else:
+                dp_adv(p)
+            dp_skip_nl(p)
+            if p["pos"] <= prev_epos:
+                dp_adv(p)
+        dp_match(p, "DEDENT")
+    return { "kind": "EnumDecl", "name": ename, "members": members, "line": ln }
+
+fn dp_check_assign_target(p, expr, ln):
+    var k = expr["kind"]
+    if k != "Identifier" and k != "IndexExpr" and k != "MemberExpr":
+        p["errors"].add("Erreur syntaxique [Ligne " + str(ln) + "] : cible d'assignation invalide")
+        return false
+    return true
+
+fn dp_parse_stmt(p):
+    dp_skip_nl(p)
+    var t = dp_curr(p)
+    var ln = t["line"]
+
+    if dp_match(p, "VAR"):
+        var name = dp_adv(p)["val"]
+        var is_list_hint = false
+        if dp_match(p, "LBRACKET"):
+            dp_expect(p, "RBRACKET", "']' attendu apres 'var nom['")
+            is_list_hint = true
+        var init = null
+        if dp_match(p, "ASSIGN"):
+            init = dp_parse_expr(p)
+        elif is_list_hint:
+            init = { "kind": "ListLiteral", "items": [], "line": ln }
+        return { "kind": "VarDecl", "name": name, "init": init, "line": ln }
+
+    if dp_match(p, "CONST"):
+        var cname = dp_adv(p)["val"]
+        dp_expect(p, "ASSIGN", "'=' attendu apres 'const'")
+        var cinit = dp_parse_expr(p)
+        return { "kind": "ConstDecl", "name": cname, "init": cinit, "line": ln }
+
+    if dp_match(p, "PRINT"):
+        var print_args = []
+        if dp_match(p, "LPAREN"):
+            if not dp_check(p, "RPAREN"):
+                print_args.add(dp_parse_expr(p))
+                while dp_match(p, "COMMA"):
+                    print_args.add(dp_parse_expr(p))
+            dp_expect(p, "RPAREN", "')' attendu apres print(...)")
+        else:
+            if not dp_check(p, "NEWLINE") and not dp_check(p, "DEDENT") and not dp_check(p, "EOF"):
+                print_args.add(dp_parse_expr(p))
+                while dp_match(p, "COMMA"):
+                    print_args.add(dp_parse_expr(p))
+        return { "kind": "PrintStmt", "args": print_args, "line": ln }
+
+    if dp_match(p, "IF"):
+        return dp_parse_if_tail(p)
+
+    if dp_match(p, "WHILE"):
+        var cond = dp_parse_expr(p)
+        dp_expect(p, "COLON", "':' attendu apres 'while'")
+        var body = dp_parse_block(p)
+        return { "kind": "WhileStmt", "cond": cond, "body": body, "line": ln }
+
+    if dp_match(p, "FN"):
+        var fn_name = dp_adv(p)["val"]
+        dp_expect(p, "LPAREN", "'(' attendu apres le nom de fonction")
+        var params = []
+        if not dp_check(p, "RPAREN"):
+            params.add(dp_adv(p)["val"])
+            while dp_match(p, "COMMA"):
+                params.add(dp_adv(p)["val"])
+        dp_expect(p, "RPAREN", "')' attendu apres les parametres")
+        dp_expect(p, "COLON", "':' attendu apres la signature de fonction")
+        var body = dp_parse_block(p)
+        return { "kind": "FnDecl", "name": fn_name, "params": params, "body": body, "line": ln }
+
+    if dp_match(p, "RETURN"):
+        var expr = null
+        if not dp_check(p, "NEWLINE") and not dp_check(p, "DEDENT") and not dp_check(p, "EOF"):
+            expr = dp_parse_expr(p)
+        return { "kind": "ReturnStmt", "expr": expr, "line": ln }
+
+    if dp_match(p, "FOR"):
+        var var_name = dp_adv(p)["val"]
+        dp_expect(p, "IN", "'in' attendu dans la boucle 'for'")
+        var iter_expr = dp_parse_expr(p)
+        dp_expect(p, "COLON", "':' attendu apres 'for ... in ...'")
+        var body = dp_parse_block(p)
+        return { "kind": "ForInStmt", "var": var_name, "iter": iter_expr, "body": body, "line": ln }
+
+    if dp_match(p, "BREAK"):
+        return { "kind": "BreakStmt", "line": ln }
+
+    if dp_match(p, "CONTINUE"):
+        return { "kind": "ContinueStmt", "line": ln }
+
+    if dp_match(p, "IMPORT"):
+        var path_token = dp_adv(p)
+        return { "kind": "ImportStmt", "path": path_token["val"], "line": ln }
+
+    if dp_match(p, "ENTITY"):
+        return dp_parse_type_decl(p, false)
+
+    if dp_match(p, "STRUCT"):
+        return dp_parse_type_decl(p, true)
+
+    if dp_match(p, "ENUM"):
+        return dp_parse_enum_decl(p)
+
+    if dp_match(p, "GRAN_MAIN"):
+        var body = dp_parse_block(p)
+        return { "kind": "GranMain", "body": body, "line": ln }
+
+    var expr = dp_parse_expr(p)
+    if dp_match(p, "ASSIGN"):
+        dp_check_assign_target(p, expr, ln)
+        var val = dp_parse_expr(p)
+        if expr["kind"] == "IndexExpr":
+            return { "kind": "IndexAssignStmt", "target": expr["target"], "index": expr["index"], "val": val, "line": ln }
+        if expr["kind"] == "MemberExpr":
+            return { "kind": "MemberAssignStmt", "target": expr["target"], "name": expr["name"], "val": val, "line": ln }
+        return { "kind": "AssignStmt", "target": expr, "val": val, "line": ln }
+    if dp_match(p, "PLUS_EQ"):
+        dp_check_assign_target(p, expr, ln)
+        return { "kind": "CompoundAssignStmt", "target": expr, "op": "+", "val": dp_parse_expr(p), "line": ln }
+    if dp_match(p, "MINUS_EQ"):
+        dp_check_assign_target(p, expr, ln)
+        return { "kind": "CompoundAssignStmt", "target": expr, "op": "-", "val": dp_parse_expr(p), "line": ln }
+    if dp_match(p, "STAR_EQ"):
+        dp_check_assign_target(p, expr, ln)
+        return { "kind": "CompoundAssignStmt", "target": expr, "op": "*", "val": dp_parse_expr(p), "line": ln }
+    if dp_match(p, "SLASH_EQ"):
+        dp_check_assign_target(p, expr, ln)
+        return { "kind": "CompoundAssignStmt", "target": expr, "op": "/", "val": dp_parse_expr(p), "line": ln }
+    if dp_match(p, "PERCENT_EQ"):
+        dp_check_assign_target(p, expr, ln)
+        return { "kind": "CompoundAssignStmt", "target": expr, "op": "%", "val": dp_parse_expr(p), "line": ln }
+    if dp_match(p, "PLUS_PLUS"):
+        dp_check_assign_target(p, expr, ln)
+        return { "kind": "CompoundAssignStmt", "target": expr, "op": "+", "val": { "kind": "LiteralNumber", "val": "1", "line": ln }, "line": ln }
+    if dp_match(p, "MINUS_MINUS"):
+        dp_check_assign_target(p, expr, ln)
+        return { "kind": "CompoundAssignStmt", "target": expr, "op": "-", "val": { "kind": "LiteralNumber", "val": "1", "line": ln }, "line": ln }
+
+    return { "kind": "ExprStmt", "expr": expr, "line": ln }
+
+fn direct_parse_program(tokens, parse_errors):
+    var p = make_direct_parser(tokens)
+    var stmts = []
+    dp_skip_nl(p)
+    while not dp_check(p, "EOF"):
+        var prev_pos = p["pos"]
+        var s = dp_parse_stmt(p)
+        if s != null: stmts.add(s)
+        dp_skip_nl(p)
+        if p["pos"] <= prev_pos:
+            dp_adv(p)
+    var ei = 0
+    while ei < p["errors"].length():
+        parse_errors.add(p["errors"][ei])
+        ei += 1
+    return stmts
+
+// --- [3] RESOLUTION CANONIQUE DES IMPORTS ---
+
+fn norm_path(p):
+    var s = p.replace("\\", "/")
+    // Normaliser les segments '.' et '..'
+    var parts = []
+    var start = 0
+    var i = 0
+    var n = s.length()
+    while i <= n:
+        if i == n or s[i] == "/":
+            var seg = s[start:i]
+            if seg == "" or seg == ".":
+                if i == 0 and n > 0 and s[0] == "/":
+                    parts.add("")
+            elif seg == "..":
+                if parts.length() > 0 and parts.last() != "..":
+                    parts.remove(parts.length() - 1)
+                else:
+                    parts.add("..")
+            else:
+                parts.add(seg)
+            start = i + 1
+        i += 1
+    var res = ""
+    var pi = 0
+    while pi < parts.length():
+        if pi > 0: res += "/"
+        res += parts[pi]
+        pi += 1
+    return res
+
+fn get_parent_dir(p):
+    var np = norm_path(p)
+    var last_slash = -1
+    var i = 0
+    while i < np.length():
+        if np[i] == "/":
+            last_slash = i
+        i += 1
+    if last_slash >= 0:
+        return np[0 : last_slash + 1]
+    return ""
+
+fn resolve_import_path(raw_path, base_dir, compiler_dir):
+    var rp = raw_path.replace("\\", "/")
+    var candidates = []
+    if base_dir != "":
+        candidates.add(base_dir + rp)
+        candidates.add(base_dir + rp + ".gran")
+    candidates.add(rp)
+    candidates.add(rp + ".gran")
+    candidates.add("stdlib/" + rp)
+    candidates.add("stdlib/" + rp + ".gran")
+    if compiler_dir != "":
+        candidates.add(compiler_dir + rp)
+        candidates.add(compiler_dir + "stdlib/" + rp)
+        candidates.add(compiler_dir + "stdlib/" + rp + ".gran")
+        candidates.add(compiler_dir + "../stdlib/" + rp)
+        candidates.add(compiler_dir + "../stdlib/" + rp + ".gran")
+        candidates.add(compiler_dir + "../" + rp)
+
+    var ci = 0
+    while ci < candidates.length():
+        var cand = norm_path(candidates[ci])
+        if file_exists(cand):
+            return cand
+        ci += 1
+    return ""
+
+fn expand_imports(stmts, imported_map, base_dir, compiler_dir, parse_errors):
+    var expanded = []
+    var si = 0
+    while si < stmts.length():
+        var st = stmts[si]
+        if st["kind"] == "ImportStmt":
+            var raw_path = st["path"]
+            var mod_path = resolve_import_path(raw_path, base_dir, compiler_dir)
+            if mod_path != "":
+                if imported_map[mod_path] == null:
+                    imported_map[mod_path] = true
+                    var imp_code = file_read(mod_path)
+                    var imp_tokens = direct_tokenize(imp_code, parse_errors)
+                    var imp_stmts = direct_parse_program(imp_tokens, parse_errors)
+                    var child_dir = get_parent_dir(mod_path)
+                    var rec_stmts = expand_imports(imp_stmts, imported_map, child_dir, compiler_dir, parse_errors)
+                    var ri = 0
+                    while ri < rec_stmts.length():
+                        var item = rec_stmts[ri]
+                        var ik = item["kind"]
+                        if ik == "FnDecl" or ik == "EntityDecl" or ik == "EnumDecl" or ik == "ConstDecl" or ik == "VarDecl":
+                            expanded.add(item)
+                        ri += 1
+            else:
+                parse_errors.add("Erreur [Ligne " + str(st["line"]) + "] : Module introuvable : '" + raw_path + "'")
+        else:
+            expanded.add(st)
+        si += 1
+    return expanded

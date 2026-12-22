@@ -1,10 +1,8 @@
 // ===================================================================
-// TEST_BENCHMARK_OPT.GRAN - Mesure de performance des optimisations
-// 1 000 000 d'itérations avec arithmétique directe et intrinsèques inlinées
+// TEST_BENCHMARK_OPT.GRAN - Verification & benchmark 1 000 000 iterations
 // ===================================================================
 
 gran:
-    print("=== BENCHMARK OPTIMISATIONS PUR MACHINE ===")
     var list = [10, 20, 30]
     var i = 0
     var sum = 0
@@ -15,8 +13,8 @@ gran:
             sum += list.first()
         i += 1
 
-    print("Iterations boucle (attendu 1000000) :")
-    print(i)
-    print("Somme totale calculee :")
-    print(sum)
-    print("=== BENCHMARK TERMINE AVEC SUCCES ===")
+    if i != 1000000 or sum != 1000030:
+        print("[ECHEC] Benchmark attendu (1000000, 1000030) obtenu:", i, sum)
+        return 1
+    print("[OK] BENCHMARK 1M ITERATIONS REUSSI :", sum)
+    return 0

@@ -1,5 +1,5 @@
 """
-Gran - Langage de programmation orienté Entités & Événements avec Streams, compilé en natif.
+Gran - Langage de programmation compilé en x86-64 PE32+ natif (self-hosted).
 """
 
-__version__ = "0.1.0"
+__version__ = "2.1.0"

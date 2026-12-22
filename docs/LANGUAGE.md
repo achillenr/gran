@@ -1,257 +1,182 @@
-# Documentation Officielle du Langage Gran (.gran) — v2.0 Pur Machine
+# Documentation Officielle du Langage Gran (.gran) — v2.1 Pur Machine
 
-Bienvenue dans la documentation officielle de **Gran v2.0**, un langage de programmation orienté **Entités, Structures & Code Natif**, compilé directement en **binaire exécutable Windows x86-64 autonome (PE32+)** sans GCC, sans NASM et sans LibC.
+Bienvenue dans la documentation officielle de **Gran v2.1**, un langage de programmation compilé, **auto-hébergé** (*Stage-2 == Stage-3*) et orienté **Structures, Entités & Code Natif**, compilé directement en **exécutable Windows x86-64 autonome (PE32+)** sans GCC, sans NASM et sans LibC.
 
 ---
 
 ## 1. Philosophie & Principes Fondamentaux
 
-- **Compilateur Direct Pur Machine (`gran_direct.exe`)** : Écrit intégralement en Gran (`gran_direct_compiler.gran`), il émet directement les instructions machine x86-64 et construit les en-têtes binaires Windows PE32+ (4 DLLs : `kernel32.dll`, `user32.dll`, `gdi32.dll`, `winmm.dll`).
-- **Zéro Dépendance Externe à l'Exécution** : Chaque `.exe` produit est 100 % autonome (pas de runtime C ni de DLL tierce à distribuer).
+- **Compilateur Direct Auto-Hébergé (`gran_direct.exe`)** : Écrit intégralement en Gran modulaire (`compiler/*.gran`), il émet directement les instructions machine x86-64/SSE2/x87 et construit les en-têtes binaires Windows PE32+ dynamiques (`.text` illimité, `.idata` multi-DLL, `.reloc` avec DEP + ASLR).
+- **Zéro Dépendance Externe à l'Exécution** : Chaque `.exe` produit lie uniquement les DLL système Windows (`kernel32.dll`, `user32.dll`, `gdi32.dll`, `winmm.dll`).
 - **Syntaxe Épurée par Indentation** : Aucun point-virgule ; blocs délimités par `:` et indentation.
-- **Gestion Mémoire Automatique (ARC)** : Les chaînes dynamiques, listes, dictionnaires et entités allouées sur le tas Win32 (`HeapAlloc`) sont gérés par comptage de références automatique (`rt_retain` / `rt_release`).
-- **Point d'Entrée Canonique `gran:`** : Déclarez vos entités et fonctions en haut du fichier, puis exécutez votre programme dans le bloc `gran:`.
+- **Valeurs Taggées 64 bits & Mémoire ARC** : Distinction exacte à l'exécution entre `null`, `bool`, `int` (63 bits), `float` (IEEE-754 64 bits), `string`, `list`, `dict`, `fn`, `struct`/`entity`, avec comptage de références automatique (`rt_retain` / `rt_release`).
+- **Point d'Entrée Canonique `gran:`** : Déclarez vos `enum`, `struct`, `entity`, `const`, globales et fonctions `fn` en haut du fichier, puis exécutez le programme dans `gran:`.
 
 ---
 
-## 2. Structure d'un Programme Gran
+## 2. Système de Types (Gran v2.1)
 
-```gran
-entity Heros:
-    var nom
-    var hp
+| Type | Littéraux / Création | `typeof(v)` | Notes |
+| :--- | :--- | :--- | :--- |
+| `int` | `42`, `-10`, `5000000001` | `"int"` | Entier signé 63 bits (tag bit 0 = `1`) |
+| `float` | `3.14`, `-0.5`, `1.5e3`, `2.5e-2` | `"float"` | Flottant IEEE-754 64 bits (`double` SSE2) |
+| `bool` | `true`, `false` | `"bool"` | Affichage `"true"` / `"false"` |
+| `null` | `null` | `"null"` | Référence nulle (`0`) |
+| `string` | `"texte"`, `'texte'` | `"string"` | Chaîne UTF-8 dynamique avec ARC |
+| `list` | `[1, 2, 3]` | `"list"` | Liste dynamique redimensionnable |
+| `dict` | `{"cle": val}`, `{cle: val}` | `"dict"` | Table de hachage FNV-1a à rehash dynamique |
+| `fn` | Référence à toute fonction `fn` | `"fn"` | Pointeur de fonction première classe |
+| `struct` / `entity` | `NomType(...)` | `"NomType"` | Type utilisateur à champs + méthodes |
+| `enum` | `NomEnum.MEMBRE` | `"int"` | Constantes entières évaluées à la compilation |
 
-    fn subir_degats(self, dmg):
-        self.hp -= dmg
-        print(self.nom, "perd", dmg, "PV ! Reste :", self.hp)
-
-fn saluer(nom):
-    return "Bienvenue " + nom + " !"
-
-gran:
-    var joueur = Heros("Arthur", 100)
-    print(saluer(joueur.nom))
-    joueur.subir_degats(35)
-```
+### Conversions Explicites & Introspection
+- `int(v)` : convertit `float` (troncature), `string` (`"-42"`), `bool` ou `int` en `int`.
+- `float(v)` : convertit `int`, `string` (`"3.14"`), `bool` ou `float` en `float`.
+- `str(v)` : convertit n'importe quelle valeur en `string`.
+- `bool(v)` : convertit en `true` / `false` (`null`, `false`, `0`, `0.0`, `""` sont faux).
+- `typeof(v)` : retourne le nom du type (`"int"`, `"float"`, `"bool"`, `"null"`, `"string"`, `"list"`, `"dict"`, `"fn"`, ou le nom de la `struct`/`entity`).
 
 ---
 
-## 3. Guide de Syntaxe (Gran v2.0 Direct PE32+)
+## 3. Syntaxe du Langage
 
-### Variables, Constantes & Globales (`var`, `const`, `null`)
-- Les variables utilisent `var` ; les constantes immuables utilisent `const` (toute tentative de réaffectation échoue à la compilation).
-- Les variables/constantes déclarées au niveau racine (hors `fn` et `gran:`) sont **globales** et accessibles depuis toutes les fonctions.
-- `null` représente la référence nulle (`0`).
-- Les entiers sont signés sur **64 bits** ; `true` vaut `1` et `false` vaut `0` à l'exécution.
+### Variables, Constantes & Portées (`var`, `const`)
+- `var` déclare une variable mutable ; `const` déclare une constante immuable (vérifiée à la compilation).
+- Les variables déclarées au niveau racine (hors `fn` et `gran:`) sont **globales**.
+- Le masquage de portée (*shadowing*) dans les blocs `if`/`while`/`for` restaure proprement la variable externe à la sortie du bloc.
 
 ```gran
-const MAX_SPEED = 300000
+const PI = 3.141592653589793
 var score = 0
-var nom = "Guerrier"
+var vitesse = 2.5
+var nom = 'Arthur'
 var actif = true
-var vide = null
 ```
 
 ### Opérateurs Arithmétiques, Logiques & Composés
-- **Arithmétique entière 64 bits** : `+`, `-`, `*`, `/` (division entière signée), `%` (modulo), `-x` (unaire).
-- **Comparaisons** : `==`, `!=`, `<`, `<=`, `>`, `>=`.
+- **Arithmétique** : `+`, `-`, `*`, `/`, `%`, `-x`.
+  - Deux `int` donnent un `int` (`5 / 2 == 2`).
+  - Dès qu'un opérande est `float`, l'opération bascule automatiquement en `double` IEEE-754 (`5 / 2.0 == 2.5`).
+  - La division et le modulo par zéro (`0` ou `0.0`) retournent `0` / `0.0` sans crash matériel.
+- **Comparaisons** : `==`, `!=`, `<`, `<=`, `>`, `>=` (fonctionnent entre `int`, `float`, `string`, `bool`, `null`).
 - **Logique (court-circuit)** : `and`, `or`, `not`.
-- **Opérateurs composés** : `+=`, `-=`, `*=`, `/=`, `%=`, `++`, `--` sur variables, champs d'entités (`obj.champ`) et éléments indexés (`tab[i]`, `dict["cle"]`).
-
-```gran
-var a = 10
-a += 5    // 15
-a -= 3    // 12
-a *= 2    // 24
-a /= 4    // 6
-a %= 5    // 1
-a++       // 2
-a--       // 1
-```
-
-### Affichage (`print`) & Chaînes Dynamiques
-- `print(...)` accepte un ou plusieurs arguments séparés par des virgules et les affiche séparés par un espace.
-- Les chaînes supportent la concaténation (`+`), l'égalité (`==`, `!=`), `.length()`, l'indexation (`s[i]`), le slicing (`s[a:b]`, `s[:b]`, `s[a:]`), `.replace(old, new)`, `ord(s)` et la conversion entier → chaîne via `str(n)`.
-
-```gran
-var hero = "SuperGran"
-var hp = 100
-var msg = hero + " a " + str(hp) + " PV"
-print(msg)
-print("Longueur :", msg.length(), "Extrait :", hero[0:5], "Code S :", ord(hero))
-print(msg.replace("SuperGran", "Hero"))
-```
+- **Opérateurs composés** : `+=`, `-=`, `*=`, `/=`, `%=`, `++`, `--` (cible évaluée une seule fois).
 
 ### Contrôle de Flux (`if` / `elif` / `else`, `while`, `for..in`, `break`, `continue`)
+- `for x in iterable:` fonctionne sur les **listes**, les **chaînes** (caractère par caractère) et les **dictionnaires** (itération sur les clés), sans jamais détruire la collection source.
+- `break` et `continue` nettoient proprement les variables locales de la boucle (et sont rejetés à la compilation hors d'une boucle).
+
+### Fonctions (`fn`) & Fonctions Première Classe
+- Nombre arbitraire de paramètres (convention Win64 : 4 premiers registres + pile) et récursivité complète.
+- Les fonctions peuvent être stockées dans des variables et passées en argument (ex. `stdlib/stream.gran`).
+- Dans `gran:`, `return <code>` termine immédiatement le processus avec le code de sortie Windows indiqué.
 
 ```gran
-var hp = 35
-if hp <= 0:
-    print("Mort")
-elif hp < 50 and hp > 0:
-    print("Blesse")
-else:
-    print("Pleine forme")
+import "stream.gran"
 
-var i = 0
-var somme = 0
-while i < 10:
-    i++
-    if i == 3:
-        continue
-    if i > 5:
-        break
-    somme += i
+fn est_pair(n):
+    return (n % 2) == 0
 
-for item in [10, 20, 30]:
-    print(item)
-```
-
-### Fonctions (`fn`) & Code de Sortie (`return`)
-- Définissez des fonctions (récursivité supportée) avec un nombre quelconque de paramètres (les 4 premiers via registres Win64 `RCX`, `RDX`, `R8`, `R9`, et les suivants sur la pile) et une taille de pile locale dynamique (`disp32`, illimitée).
-- Dans `gran:`, `return <code>` termine immédiatement le processus avec le code de sortie Windows spécifié.
-
-```gran
-fn fact(n):
-    if n <= 1:
-        return 1
-    return n * fact(n - 1)
-```
-
-### Entités & Méthodes (`entity`, `self`)
-- Les entités déclarent des champs (`var`) et des méthodes (`fn methode(self, ...)`).
-- L'instanciation utilise des **arguments positionnels** dans l'ordre des champs.
-
-```gran
-entity Player:
-    var x
-    var y
-    var hp
-
-    fn move(self, dx, dy):
-        self.x += dx
-        self.y += dy
+fn doubler(n):
+    return n * 2
 
 gran:
-    var p = Player(10, 20, 100)
-    p.move(5, -3)
-    print(p.x, p.y, p.hp)
+    var res = list_map(list_filter([1, 2, 3, 4], est_pair), doubler)
+    print(res.join(", ")) // 4, 8
 ```
 
-### Listes Dynamiques
-- Création avec `[...]`, lecture/écriture via `liste[index]`, et méthodes natives :
-  - `.add(val)` : ajoute un élément en fin de liste (avec réallocation dynamique).
-  - `.remove(idx)` : supprime et retourne l'élément à l'indice `idx` en décalant les suivants.
-  - `.length()` : retourne le nombre d'éléments.
-  - `.first()` : retourne le premier élément.
-  - `.last()` : retourne le dernier élément.
+### Types Utilisateur : `struct`, `entity` et `enum`
+- `struct` et `entity` permettent de créer vos propres types composés avec :
+  - champs avec ou sans mot-clé `var`, annotation de type optionnelle (`x: float = 0.0`), et **valeurs par défaut** ;
+  - constructeurs avec **arguments positionnels et/ou nommés** (`Vec2(y: 4.0, x: 3.0)`) ;
+  - **méthodes** (`fn nom(self, ...)`) dispatchées exactement par `type_id` (zéro collision entre types, même lorsque deux types partagent des noms de champs ou de méthodes comme `.length()` ou `.add()`).
+- `enum` définit un ensemble de constantes entières auto-incrémentées (avec valeurs explicites optionnelles).
 
 ```gran
-var items = [10, 20, 30]
-items.add(40)
-items[1] = 99
-print(items.first(), items[1], items.last(), items.length())
+enum Etat:
+    EN_ATTENTE
+    ACTIF = 10
+    TERMINE
+
+struct Vec2:
+    x = 0.0
+    y = 0.0
+
+    fn length(self):
+        return sqrt(self.x * self.x + self.y * self.y)
+
+    fn add(self, other):
+        return Vec2(self.x + other.x, self.y + other.y)
+
+gran:
+    var a = Vec2(y: 4.0, x: 3.0)
+    var b = a.add(Vec2(1.0, 2.0))
+    print(a.length(), b.x, b.y, Etat.TERMINE) // 5.0 4.0 6.0 11
 ```
 
-### Dictionnaires / Tables de Hachage (FNV-1a)
-- Clés chaînes ou entières, accès et modification via `dict[cle]`, plus les méthodes :
-  - `.length()` : nombre d'entrées.
-  - `.contains(cle)` : retourne `1` si la clé existe, `0` sinon.
-  - `.remove(cle)` : supprime une entrée.
+### Chaînes, Listes & Dictionnaires
+- **Chaînes (`string`)** :
+  - `+`, `==`, `!=`, `<`, `>`, `s[i]` (indices négatifs supportés), `s[a:b]` / `s[:b]` / `s[a:]`
+  - `.length()`, `.contains(sub)`, `.replace(old, new)`, `.to_upper()`, `.to_lower()`, `.trim()`, `.split(delim)`
+  - `ord(s)`, `chr(code)`
+- **Listes (`list`)** :
+  - `[...]`, `xs[i]` (indices négatifs + vérification de bornes -> `null` hors bornes), `xs[a:b]`
+  - `.length()`, `.first()`, `.last()`, `.add(val)`, `.remove(idx)`, `.contains(val)`, `.join(sep)`
+- **Dictionnaires (`dict`)** :
+  - `{"k": v}` ou `{k: v}`, `d[k]`, `d[k] = v`, rehash automatique 2x dès 75 % de charge
+  - `.length()`, `.contains(k)` (exact même pour les valeurs `0`, `false`, `null`), `.remove(k)`, `.keys()`, `.values()`
 
-```gran
-var stats = { "force": 18, "or": 250 }
-stats["or"] += 50
-stats["mana"] = 40
-if stats.contains("force"):
-    print("Force :", stats["force"])
-stats.remove("mana")
-```
+### Bibliothèque Mathématique Intégrée
+- `floor(x)`, `ceil(x)`, `round(x)`, `abs(x)`
+- `sqrt(x)`, `sin(x)`, `cos(x)`, `pow(base, exp)`
+- `min(a, b)`, `max(a, b)`, `clamp(val, lo, hi)`, `random(min, max)`
 
-### Modules & Imports (`import`)
-- `import "module.gran"` résout le chemin relativement au fichier source courant, à la racine du projet ou dans `stdlib/`.
-- Les imports circulaires (`a.gran` ↔ `b.gran`) sont automatiquement dédupliqués.
-
-```gran
-import "math_module.gran"
-import "stdlib/stream.gran"
-```
-
-### Système, Arguments CLI (`args`) & Fichiers I/O
-- `args` : liste globale des arguments de ligne de commande (`args[0]` = exécutable, `args[1..]` = arguments passés).
-- `file_exists(chemin)` : retourne `1` si le fichier existe, `0` sinon.
-- `file_read(chemin)` : lit intégralement un fichier en chaîne dynamique.
-- `file_write(chemin, texte)` : écrit une chaîne dans un fichier (`1` si succès, `0` sinon).
-- `file_write_bytes(chemin, liste_octets)` : écrit une liste d'octets (`0..255`) en binaire natif (`1` si succès, `0` sinon).
-
-### API Graphique Win32 2D Intégrée
-- `window_create(titre, largeur, hauteur)` → handle de fenêtre Win32
-- `window_poll(win)` → traite les événements Windows (`1` tant que la fenêtre reste ouverte, `0` à la fermeture)
-- `window_clear(win, couleur_rgb_int)` → remplit l'arrière-plan
-- `draw_rect(win, x, y, w, h, couleur_rgb_int)` → dessine un rectangle plein
-- `sleep(ms)`, `get_ticks()`, `get_key(vk_code)`
+### Modules (`import`), Système, Fichiers & GUI 2D Win32
+- `import "module.gran"` résout relativement au fichier courant, au dossier de travail, à `stdlib/` et au dossier du compilateur ; les imports manquants sont signalés à la compilation et les cycles sont dédupliqués.
+- `args` : liste globale des arguments CLI (`args[0]` = exécutable).
+- Fichiers : `file_exists(p)`, `file_read(p)`, `file_write(p, txt)`, `file_write_bytes(p, bytes)`, `file_remove(p)`.
+- GUI 2D Win32 : `rgb(r, g, b)`, `window_create(titre, w, h)`, `window_poll(hwnd)`, `window_clear(hwnd, color)`, `draw_rect(hwnd, x, y, w, h, color)`, `sleep(ms)`, `get_ticks()`, `get_key(vk)`.
 
 ---
 
-## 4. Utilisation CLI, Makefile & Structure du Dépôt
+## 4. Architecture du Compilateur Modulaire
 
-### Commandes CLI
-```bash
-# Compiler un script .gran en .exe via Python + gran_direct.exe
-python -m gran.cli compile mon_fichier.gran -o mon_fichier.exe
+```text
+compiler/
+├── gran_direct_compiler.gran   # Pilote CLI, orchestration & passes de patch
+├── x64_asm.gran                # Encodeur symbolique x86-64 / SSE2 / x87
+├── pe_builder.gran             # Générateur PE32+ dynamique (.text + .idata + .reloc)
+├── rt_core.gran                # Valeurs taggées, ARC, floats, chaînes, maths
+├── rt_containers_sys.gran      # Listes, dicts dynamiques, I/O & GUI Win32
+├── frontend.gran               # Lexer, parser & résolveur d'imports
+└── codegen.gran                # Générateur x86-64 Win64 & analyse sémantique
+```
 
-# Compiler et exécuter immédiatement
-python -m gran.cli run mon_fichier.gran
+Chaîne d'auto-hébergement vérifiée en CI :
+1. **Stage-0** : Python (`gran/bootstrap.py`) exécute `compiler/gran_compiler.gran` -> produit `build/gran.exe`.
+2. **Stage-1** : `build/gran.exe` compile `compiler/gran_direct_compiler.gran` -> produit `build/gran_direct.exe`.
+3. **Stage-2** : `build/gran_direct.exe` compile `compiler/gran_direct_compiler.gran` -> produit `build/gran_direct_stage2.exe`.
+4. **Stage-3** : `build/gran_direct_stage2.exe` compile `compiler/gran_direct_compiler.gran` -> produit `build/gran_direct_stage3.exe`.
+5. **Vérification** : `SHA-256(Stage-2) == SHA-256(Stage-3)` (point fixe déterministe bit-à-bit).
 
-# Compiler directement sans Python
-.\gran_direct.exe mon_fichier.gran -o mon_fichier.exe
+---
 
-# Console interactive (REPL)
+## 5. Commandes CLI & Tests
+
+```powershell
+# Bootstrap + vérification complète de l'auto-hébergement Stage-2 == Stage-3
+python -m gran.cli bootstrap --verify-selfhost
+
+# Compiler et exécuter un fichier
+python -m gran.cli run examples/hello_v2.gran
+python -m gran.cli compile examples/06_game_pong.gran -o build/pong.exe
+
+# Compiler directement avec le binaire natif autonome (sans Python)
+.\build\gran_direct.exe examples\hello_v2.gran -o build\hello.exe
+
+# Lancer le REPL interactif (supporte les blocs multi-lignes)
 python -m gran.cli repl
+
+# Exécuter l'ensemble de la suite de tests (natifs, négatifs, exemples, Python, Stage-2/3)
+python tests/run_tests.py
 ```
-
-### Makefile
-```bash
-# Recompiler gran_direct.exe depuis gran_direct_compiler.gran (via gran.exe)
-make build-compiler
-
-# Compiler un fichier spécifique
-make examples/01_basics.gran
-
-# Exécuter toute la suite de tests 100 % Gran (via gran_direct.exe)
-make test
-
-# Nettoyer les binaires générés (conserve gran.exe et gran_direct.exe)
-make clean
-```
-
-### Organisation des Dossiers
-- `compiler/gran_direct_compiler.gran` → `build/gran_direct.exe` : compilateur direct PE32+ x86-64 actif (v2.0).
-- `compiler/gran_compiler.gran` → `build/gran.exe` : compilateur bootstrap stage-0 (utilisé pour recompiler `gran_direct.exe`).
-- `gran/` : CLI Python (`cli.py`), bootstrap stage-0 (`bootstrap.py`), lexer/parser Python et runtime C (`runtime.c`).
-- `stdlib/` : modules standards Gran (`stream.gran`, `strings.gran`).
-- `examples/` : programmes d'exemple (`.gran`).
-- `tests/` : suite de tests 100 % Gran pur (`run_tests.py` + `tests/*.gran`) compilés et exécutés directement par `build/gran_direct.exe`.
-- `docs/` : documentation détaillée du langage.
-
----
-
-## 5. Architecture Technique du Compilateur Direct PE32+
-
-Le compilateur `gran_direct_compiler.gran` réalise l'ensemble de la chaîne en un seul exécutable autonome :
-1. **Lexer & Parser Descendant Récursif** : Tokenisation avec gestion d'indentation (`INDENT`/`DEDENT`) et résolution récursive des `import`.
-2. **Constructeur PE32+ Multi-DLL** : En-têtes DOS/COFF/PE32+ (`AMD64`), section `.text` exécutable et section `.idata` liant `kernel32.dll`, `user32.dll`, `gdi32.dll` et `winmm.dll`.
-3. **Émetteur x86-64 & Convention Win64** : Passage de 4 paramètres dans `RCX`, `RDX`, `R8`, `R9` et des paramètres 5+ sur la pile, shadow space de 32 octets, variables locales adressées en `disp32` (`[RBP - offset]`) avec frame dynamique, table de variables globales dans `R15`, et résolution des sauts relatifs (backpatching).
-4. **Runtime ARC & Win32 Embarqué** : Primitives machine `rt_alloc`, `rt_free`, `rt_retain`, `rt_release`, `args` (`GetCommandLineA`), I/O fichiers Win32 (`CreateFileA`, `ReadFile`, `WriteFile`, `GetFileSize`, `GetFileAttributesA`), chaînes dynamiques, listes, tables de hachage FNV-1a et boucle de messages Win32 injectées directement dans `.text`.
-
----
-
-## 6. Limitations Actuelles & Feuille de Route
-
-Les fonctionnalités issues des prototypes Python/C (`v0.x`) suivantes ne sont **pas encore portées** sur le compilateur direct PE32+ (`gran_direct.exe`) :
-- Nombres à virgule flottante (`float`, `sin`, `cos`, `sqrt`, etc. — seuls les entiers 64 bits sont supportés).
-- Arguments nommés et valeurs par défaut dans les constructeurs d'entités.
-- Interpolation de chaînes `{expr}` et slices de listes `tab[a:b]`.
-- Closures / lambdas (`=>`) et appels dynamiques de fonctions passées en paramètre (`stdlib/stream.gran` en chaînage natif).
-- Gestion d'exceptions (`try / catch / throw`) et bus d'événements (`on / emit`).
-- Affichage textuel `true`/`false` (les booléens s'affichent actuellement comme `1`/`0`).

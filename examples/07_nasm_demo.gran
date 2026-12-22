@@ -1,28 +1,34 @@
-// Exemple 07 : Demonstration complete du backend pur assembleur x86-64 NASM
-// Compile directement en instructions machines x86-64 sans passer par le C !
-// Commande : python -m gran.cli compile examples/07_nasm_demo.gran --backend nasm --keep-asm
+// Exemple 07 : Demonstration complete du compilateur natif x86-64 PE32+ (Gran v2.1)
+// Compile directement en instructions machines x86-64 sans GCC ni NASM !
 
-// 1. Definition d'une entite pour le jeu de role
+import "stream.gran"
+
 entity Mage:
-    var nom
+    var nom = "Inconnu"
     var mana = 100
     var puissance = 40
 
-// 2. Gestion des evenements reactifs (on / emit)
-on Mage lancer_sort(cout, element):
-    self.mana -= cout
-    print("✨ {self.nom} incante une tempete de {element} ! (Mana restant : {self.mana})")
+    fn lancer_sort(self, cout, element):
+        self.mana -= cout
+        print("[Sort] " + self.nom + " incante une tempete de " + element + " ! (Mana restant : " + str(self.mana) + ")")
 
-// 3. Fonction recursive
 fn fibonacci(n):
     if n <= 1:
         return n
     return fibonacci(n - 1) + fibonacci(n - 2)
 
-// 4. Point d'entree canonique Gran
+fn est_sort_majeur(dmg):
+    return dmg >= 50
+
+fn bonus_critique(dmg):
+    return dmg * 1.2
+
+fn sommer(acc, d):
+    return acc + d
+
 gran:
     print("=======================================================")
-    print("   GRAN v0.9 - DEMONSTRATION COMPILATEUR NASM x86-64   ")
+    print("   GRAN v2.1 - DEMONSTRATION NATIF x86-64 PE32+        ")
     print("=======================================================")
 
     // Calculs arithmetiques et assignations composees
@@ -31,40 +37,41 @@ gran:
     base++
     print("Calcul de base (25 + 15 + 1) :", base)
 
-    // Entites et evenements
+    // Entites, arguments nommes et methodes
     var gandalf = Mage(nom: "Gandalf le Blanc", mana: 150, puissance: 95)
-    print("Mage instancie :", gandalf)
-    emit gandalf.lancer_sort(45, "Foudre divine")
+    print("Mage instancie :", gandalf.nom, "| type :", typeof(gandalf))
+    gandalf.lancer_sort(45, "Foudre divine")
 
     // Listes, tranches (slicing) et methodes
     var inventaire[] = ["Baton", "Grimoire", "Potion", "Gemme", "Amulette"]
-    print("Inventaire complet :", inventaire)
+    print("Inventaire complet :", inventaire.join(", "))
     print("Taille :", inventaire.length(), "| Premier :", inventaire.first(), "| Dernier :", inventaire.last())
 
     var equipement = inventaire[0:2]
-    print("Equipement equipe [0:2] :", equipement)
+    print("Equipement equipe [0:2] :", equipement.join(", "))
 
-    // Dictionnaire (Map)
+    // Dictionnaire dynamique
     var statistiques = {"attaque": 85, "defense": 60, "vitesse": 40}
     statistiques["attaque"] += 15
-    print("Statistiques modifiees :", statistiques)
-    print("Attaque finale : {statistiques['attaque']}")
+    print("Attaque finale :", statistiques["attaque"])
 
-    // Streams et fonctions flechees (lambdas)
+    // Streams et flottants IEEE-754
     var sorts_degats = [15, 45, 120, 60, 30, 90]
-    print("\nListe des degats bruts :", sorts_degats)
+    print("")
+    print("Liste des degats bruts :", sorts_degats.join(", "))
 
-    // Filtrer les gros sorts (> 40) et leur appliquer un bonus critique (+20%)
-    var sorts_majeurs = sorts_degats.filter(dmg => dmg >= 50).map(dmg => dmg * 1.2)
-    print("Sorts majeurs avec coup critique :", sorts_majeurs)
+    var sorts_majeurs = list_map(list_filter(sorts_degats, est_sort_majeur), bonus_critique)
+    print("Sorts majeurs avec coup critique (+20%) :", sorts_majeurs.join(", "))
 
-    // Somme totale des degats infliges
-    var degats_cumules = sorts_degats.reduce((acc, d) => acc + d, 0)
+    var degats_cumules = list_reduce(sorts_degats, sommer, 0)
     print("Degats cumules totaux :", degats_cumules)
 
     // Recursion x86-64 (Fibonacci)
-    print("\nCalcul de Fibonacci(8) en assembleur natif :", fibonacci(8))
+    print("")
+    print("Calcul de Fibonacci(8) en natif x86-64 :", fibonacci(8))
 
-    print("\n=======================================================")
+    print("")
+    print("=======================================================")
     print("   COMPILATION & EXECUTION REUSSIES AVEC SUCCES !     ")
     print("=======================================================")
+    return 0

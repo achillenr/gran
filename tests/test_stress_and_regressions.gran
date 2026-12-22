@@ -1,0 +1,141 @@
+// ===================================================================
+// TEST_STRESS_AND_REGRESSIONS.GRAN - Non-regression sur tous les bugs
+// P0/P1/P2 identifies par l'audit (ARC, dicts, scopes, div/0, bounds)
+// ===================================================================
+
+fn check(label, actual, expected):
+    if actual == expected:
+        return 0
+    print("[ECHEC]", label, "attendu:", expected, "obtenu:", actual)
+    return 1
+
+var bump_count = 0
+fn bump_idx():
+    bump_count += 1
+    return 1
+
+gran:
+    var err = 0
+
+    // 1. P0-1 : Entiers a valeur proche d'adresses heap + reaffectation str -> int
+    var tricky = [0, 1, 8000000, 16777216, 268435456, 5000000001]
+    err += check("tricky_2", tricky[2], 8000000)
+    err += check("tricky_5", tricky[5], 5000000001)
+    var dyn_var = "chaine_" + "dynamique"
+    dyn_var = 8000000
+    err += check("reassign_str_to_int", dyn_var, 8000000)
+    dyn_var = 3.5
+    err += check("reassign_int_to_float", dyn_var, 3.5)
+
+    // 2. P0-2 : ForInStmt sans Use-After-Free (reutilisation de la liste apres la boucle)
+    var items = ["alpha", "beta", "gamma"]
+    var joined = ""
+    for w in items:
+        joined += w + ";"
+    err += check("for_in_list_res", joined, "alpha;beta;gamma;")
+    err += check("for_in_list_still_alive_len", items.length(), 3)
+    err += check("for_in_list_still_alive_0", items[0], "alpha")
+    err += check("for_in_list_still_alive_2", items[2], "gamma")
+
+    // ForInStmt sur une chaine et sur un dictionnaire
+    var chars = ""
+    for ch in "Gran":
+        chars += ch + "-"
+    err += check("for_in_str", chars, "G-r-a-n-")
+
+    var m_iter = {"k1": 10, "k2": 20, "k3": 30}
+    var sum_vals = 0
+    for k in m_iter:
+        sum_vals += m_iter[k]
+    err += check("for_in_dict", sum_vals, 60)
+
+    // 3. P0-3 & P1-5 : Dict dynamique (> 16 cles -> rehash), tombstones et .contains()
+    var big_dict = {}
+    var i = 0
+    while i < 200:
+        big_dict["key_" + str(i)] = i * 2
+        i += 1
+    err += check("dict_rehash_len", big_dict.length(), 200)
+    err += check("dict_rehash_0", big_dict["key_0"], 0)
+    err += check("dict_rehash_199", big_dict["key_199"], 398)
+    err += check("dict_keys_len", big_dict.keys().length(), 200)
+    err += check("dict_vals_len", big_dict.values().length(), 200)
+
+    // Test collision de buckets avec tombstone (5 et 21 -> meme slot mod 16)
+    var td = {}
+    td[5] = "cinq"
+    td[21] = "vingt-et-un"
+    td.remove(5)
+    err += check("dict_tombstone_removed", td.contains(5), false)
+    err += check("dict_tombstone_preserved", td[21], "vingt-et-un")
+    err += check("dict_tombstone_contains_21", td.contains(21), true)
+
+    // .contains() doit renvoyer true meme si la valeur associee est 0, false ou null !
+    var falsy_d = {"zero": 0, "f": false, "n": null, "e": ""}
+    err += check("dict_contains_zero", falsy_d.contains("zero"), true)
+    err += check("dict_contains_false", falsy_d.contains("f"), true)
+    err += check("dict_contains_null", falsy_d.contains("n"), true)
+    err += check("dict_contains_empty", falsy_d.contains("e"), true)
+    err += check("dict_contains_missing", falsy_d.contains("absent"), false)
+
+    // 4. Shadowing lexical sans corruption ni UAF
+    var shadowed = "exterieur_" + "intact"
+    if true:
+        var shadowed = "interieur_" + "ephemere"
+        err += check("shadow_inner", shadowed, "interieur_ephemere")
+    err += check("shadow_outer_restored", shadowed, "exterieur_intact")
+
+    // 5. break / continue avec allocations locales dans la boucle
+    var acc = 0
+    var li = 0
+    while li < 20:
+        var tmp_s = "item_" + str(li)
+        li += 1
+        if li % 2 == 0:
+            continue
+        if li > 10:
+            break
+        acc += tmp_s.length()
+    err += check("break_continue_ok", acc > 0, true)
+
+    // 6. Evaluation unique de la cible pour += / %=
+    var arr = [10, 20, 30]
+    arr[bump_idx()] += 5
+    err += check("compound_eval_once_count", bump_count, 1)
+    err += check("compound_eval_once_val", arr[1], 25)
+    arr[1] %= 7
+    err += check("compound_mod_assign", arr[1], 4)
+
+    // 7. Protection division / modulo par zero (zero crash #DE)
+    err += check("div_zero_int", 10 / 0, 0)
+    err += check("mod_zero_int", 10 % 0, 0)
+    err += check("div_zero_float", 5.5 / 0.0, 0.0)
+    err += check("mod_zero_float", 5.5 % 0.0, 0.0)
+
+    // 8. Bornes listes/chaines + indexation negative + slicing liste
+    var xs = [100, 200, 300, 400]
+    err += check("list_neg_idx", xs[-1], 400)
+    err += check("list_oob_hi", xs[99], null)
+    err += check("list_oob_lo", xs[-99], null)
+    var sub = xs[1:3]
+    err += check("list_slice_len", sub.length(), 2)
+    err += check("list_slice_0", sub[0], 200)
+    err += check("list_slice_1", sub[1], 300)
+    err += check("list_contains_t", xs.contains(300), true)
+    err += check("list_contains_f", xs.contains(999), false)
+    err += check("str_neg_idx", "Gran"[-1], "n")
+    err += check("str_oob", "Gran"[99], "")
+
+    // 9. file_remove
+    var tmp_f = "tests/_tmp_del_check.txt"
+    file_write(tmp_f, "ok")
+    err += check("file_del_exists_before", file_exists(tmp_f), true)
+    err += check("file_del_call", file_remove(tmp_f), true)
+    err += check("file_del_exists_after", file_exists(tmp_f), false)
+
+    if err == 0:
+        print("[OK] TEST STRESS & NON-REGRESSION REUSSI")
+        return 0
+    else:
+        print("[ECHEC] Nombre d'erreurs :", err)
+        return 1

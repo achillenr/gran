@@ -34,9 +34,12 @@ class _Env:
     def __init__(self, parent=None):
         self.parent = parent
         self.values: Dict[str, Any] = {}
+        self.consts: set = set()
 
-    def define(self, name: str, val: Any):
+    def define(self, name: str, val: Any, is_const: bool = False):
         self.values[name] = val
+        if is_const:
+            self.consts.add(name)
 
     def get(self, name: str) -> Any:
         cur = self
@@ -50,10 +53,12 @@ class _Env:
         cur = self
         while cur is not None:
             if name in cur.values:
+                if name in cur.consts:
+                    raise RuntimeError(f"Cannot reassign constant: {name}")
                 cur.values[name] = val
                 return
             cur = cur.parent
-        self.values[name] = val
+        raise NameError(f"Undefined variable: {name}")
 
 
 def _gran_str(v: Any) -> str:
@@ -89,13 +94,19 @@ class BootstrapInterpreter:
 
     @staticmethod
     def _file_write(path: str, text: str) -> bool:
-        Path(str(path)).write_text(str(text), encoding="utf-8")
-        return True
+        try:
+            Path(str(path)).write_text(str(text), encoding="utf-8")
+            return True
+        except OSError:
+            return False
 
     @staticmethod
     def _file_write_bytes(path: str, data: List[int]) -> bool:
-        Path(str(path)).write_bytes(bytes(int(b) & 0xFF for b in data))
-        return True
+        try:
+            Path(str(path)).write_bytes(bytes(int(b) & 0xFF for b in data))
+            return True
+        except OSError:
+            return False
 
     @staticmethod
     def _file_remove(path: str) -> bool:
@@ -132,7 +143,7 @@ class BootstrapInterpreter:
             val = self._eval(node.initializer, env) if node.initializer is not None else None
             env.define(node.name, val)
         elif isinstance(node, ast.ConstDecl):
-            env.define(node.name, self._eval(node.value, env))
+            env.define(node.name, self._eval(node.value, env), is_const=True)
         elif isinstance(node, ast.AssignStmt):
             val = self._eval(node.value, env)
             if isinstance(node.target, ast.Identifier):
@@ -160,6 +171,17 @@ class BootstrapInterpreter:
             while _truthy(self._eval(node.condition, env)):
                 try:
                     self._exec(node.body, _Env(env))
+                except _Break:
+                    break
+                except _Continue:
+                    continue
+        elif isinstance(node, ast.ForInStmt):
+            coll = self._eval(node.collection, env)
+            for item in coll:
+                loop_env = _Env(env)
+                loop_env.define(node.var_name, item)
+                try:
+                    self._exec(node.body, loop_env)
                 except _Break:
                     break
                 except _Continue:
@@ -254,8 +276,17 @@ def run_gran_script(script_path: Path, script_args: List[str]) -> int:
     return interp.run_file(script_path)
 
 
-def bootstrap_compilers(repo_root: Path) -> None:
-    """Build build/gran.exe (Stage-0 C backend) and build/gran_direct.exe (native PE32+ x86-64)."""
+def _sha256_file(path: Path) -> str:
+    import hashlib
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def bootstrap_compilers(repo_root: Path, verify_selfhost: bool = False) -> None:
+    """Build build/gran.exe (Stage-0 C backend) and build/gran_direct.exe (native PE32+ x86-64).
+
+    When verify_selfhost is True, also builds Stage-2 and Stage-3 using gran_direct.exe
+    itself and verifies bit-for-bit SHA-256 identity (Stage-2 == Stage-3).
+    """
     orig_cwd = os.getcwd()
     try:
         os.chdir(repo_root)
@@ -272,6 +303,21 @@ def bootstrap_compilers(repo_root: Path) -> None:
         res = subprocess.run([str(gran_exe), str(direct_src), "-o", str(direct_exe)])
         if res.returncode != 0:
             raise RuntimeError(f"Compilation of gran_direct.exe failed (exit {res.returncode})")
+
+        if verify_selfhost:
+            stage2_exe = build_dir / "gran_direct_stage2.exe"
+            stage3_exe = build_dir / "gran_direct_stage3.exe"
+            res2 = subprocess.run([str(direct_exe), str(direct_src), "-o", str(stage2_exe)])
+            if res2.returncode != 0:
+                raise RuntimeError(f"Stage-2 self-hosting failed (exit {res2.returncode})")
+            res3 = subprocess.run([str(stage2_exe), str(direct_src), "-o", str(stage3_exe)])
+            if res3.returncode != 0:
+                raise RuntimeError(f"Stage-3 self-hosting failed (exit {res3.returncode})")
+            h2 = _sha256_file(stage2_exe)
+            h3 = _sha256_file(stage3_exe)
+            if h2 != h3:
+                raise RuntimeError(f"Self-hosting non-deterministe : Stage-2 ({h2}) != Stage-3 ({h3})")
+            print(f"[OK] Auto-hebergement Stage-2 == Stage-3 verifie (SHA-256: {h2})")
     finally:
         os.chdir(orig_cwd)
 
