@@ -1,5 +1,8 @@
 # Gran
 
+[![CI](https://github.com/achillenr/gran/actions/workflows/ci.yml/badge.svg)](https://github.com/achillenr/gran/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Langage de programmation compilé orienté entités, à syntaxe par indentation, doté d'un compilateur écrit en Gran (`compiler/gran_direct_compiler.gran`) qui émet directement des exécutables Windows x86-64 natifs (PE32+) sans GCC, sans NASM et sans LibC.
 
 ## Caractéristiques principales
