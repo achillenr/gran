@@ -314,9 +314,6 @@ class Lexer:
         while self.peek().isalnum() or self.peek() in ('_', '$'):
             chars.append(self.advance())
 
-        if self.peek() == '?':
-            chars.append(self.advance())
-
         ident = "".join(chars)
         if ident in KEYWORDS:
             tok_type = KEYWORDS[ident]

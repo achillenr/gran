@@ -1,0 +1,618 @@
+// ===================================================================
+// COMPILER/TYPECHECK.GRAN - Verificateur Statique Graduel (Rust-inspired)
+// - Typage graduel : code non annote = "any" (zero faux positif)
+// - Verifie des qu'une annotation est presente (: int, : float, : bool,
+//   : string, : Vec2, : Option, : Result, : TraitName, -> RetType)
+// - Verifie les contrats trait / impl (methodes manquantes, arites, signatures)
+// - Verifie l'exhaustivite des blocs match sur Option, Result et Enum
+// - Rejette '?' hors fonction
+// ===================================================================
+
+fn tc_norm_type(t):
+    if t == null or t == "" or t == "any": return "any"
+    if t == "str" or t == "cstr": return "string"
+    if t == "i32" or t == "u32" or t == "i64" or t == "u64" or t == "usize" or t == "ptr": return "int"
+    if t == "f64": return "float"
+    return t
+
+fn tc_error(tc, ln, msg):
+    print("Erreur de type [Ligne " + str(ln) + "] : " + msg)
+    tc["has_error"] = true
+
+fn tc_type_compatible(expected, actual, tc):
+    var ex = tc_norm_type(expected)
+    var ac = tc_norm_type(actual)
+    if ex == "any" or ac == "any":
+        return true
+    if ex == ac:
+        return true
+    // Accepter null pour les types reference/conteneurs ou void
+    if ac == "null" and (ex == "void" or ex == "string" or ex == "list" or ex == "dict" or tc["entities"][ex] != null):
+        return true
+    // Si expected est un Trait, verifier que actual (struct/entity) l'implemente !
+    if tc["traits"][ex] != null:
+        var impls = tc["trait_impls"][ac]
+        if impls != null and impls[ex] == true:
+            return true
+        return false
+    return false
+
+fn tc_lookup_var(scopes, name):
+    var i = scopes.length() - 1
+    while i >= 0:
+        if scopes[i][name] != null:
+            return scopes[i][name]
+        i -= 1
+    return "any"
+
+fn tc_infer_expr(expr, scopes, tc, in_fn):
+    if expr == null: return "void"
+    var k = expr["kind"]
+    var ln = expr["line"]
+
+    if k == "LiteralNumber": return "int"
+    if k == "LiteralFloat": return "float"
+    if k == "LiteralBool": return "bool"
+    if k == "LiteralString": return "string"
+    if k == "LiteralNull": return "null"
+    if k == "ListLiteral":
+        var its = expr["items"]
+        var ii = 0
+        while ii < its.length():
+            tc_infer_expr(its[ii], scopes, tc, in_fn)
+            ii += 1
+        return "list"
+    if k == "DictLiteral":
+        var ents = expr["entries"]
+        var di = 0
+        while di < ents.length():
+            tc_infer_expr(ents[di]["key"], scopes, tc, in_fn)
+            tc_infer_expr(ents[di]["val"], scopes, tc, in_fn)
+            di += 1
+        return "dict"
+
+    if k == "Identifier":
+        var nm = expr["name"]
+        if nm == "None": return "Option"
+        if nm == "PI": return "float"
+        return tc_lookup_var(scopes, nm)
+
+    if k == "UnaryOp":
+        var st = tc_infer_expr(expr["operand"], scopes, tc, in_fn)
+        var op = expr["op"]
+        if op == "not": return "bool"
+        if op == "~": return "int"
+        if op == "-":
+            if st == "int" or st == "float": return st
+            return "any"
+        return "any"
+
+    if k == "BinaryOp":
+        var lt = tc_infer_expr(expr["left"], scopes, tc, in_fn)
+        var rt = tc_infer_expr(expr["right"], scopes, tc, in_fn)
+        var op = expr["op"]
+        if op == "and" or op == "or" or op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">=":
+            return "bool"
+        if op == "&" or op == "|" or op == "^" or op == "<<" or op == ">>":
+            return "int"
+        if op == "+":
+            if lt == "string" or rt == "string": return "string"
+            if lt == "int" and rt == "int": return "int"
+            if (lt == "float" and (rt == "float" or rt == "int")) or (rt == "float" and lt == "int"):
+                return "float"
+            return "any"
+        if op == "-" or op == "*" or op == "/" or op == "%":
+            if lt == "int" and rt == "int": return "int"
+            if (lt == "float" and (rt == "float" or rt == "int")) or (rt == "float" and lt == "int"):
+                return "float"
+            return "any"
+        return "any"
+
+    if k == "TryExpr":
+        if not in_fn:
+            tc_error(tc, ln, "Operateur '?' interdit en dehors d'une fonction")
+        var sub_t = tc_infer_expr(expr["expr"], scopes, tc, in_fn)
+        if sub_t != "any" and sub_t != "Option" and sub_t != "Result":
+            tc_error(tc, ln, "Operateur '?' requiert une valeur Option ou Result, recu '" + sub_t + "'")
+        return "any"
+
+    if k == "MemberExpr":
+        var tgt = expr["target"]
+        var fname = expr["name"]
+        if tgt["kind"] == "Identifier" and tc["enums"][tgt["name"]] != null:
+            return "int"
+        var tt = tc_infer_expr(tgt, scopes, tc, in_fn)
+        if tc["entities"][tt] != null:
+            var ftypes = tc["entities"][tt]["field_types_map"]
+            if ftypes != null and ftypes[fname] != null:
+                return tc_norm_type(ftypes[fname])
+        return "any"
+
+    if k == "IndexExpr":
+        tc_infer_expr(expr["target"], scopes, tc, in_fn)
+        tc_infer_expr(expr["index"], scopes, tc, in_fn)
+        return "any"
+
+    if k == "SliceExpr":
+        var slt = tc_infer_expr(expr["target"], scopes, tc, in_fn)
+        tc_infer_expr(expr["start"], scopes, tc, in_fn)
+        tc_infer_expr(expr["end"], scopes, tc, in_fn)
+        if slt == "string" or slt == "list": return slt
+        return "any"
+
+    if k == "CallExpr":
+        var callee = expr["callee"]
+        var cargs = expr["args"]
+        var cname = ""
+        if callee["kind"] == "Identifier":
+            cname = callee["name"]
+
+        if cname == "Some" or cname == "None":
+            var si = 0
+            while si < cargs.length():
+                if cargs[si]["kind"] == "NamedArg": tc_infer_expr(cargs[si]["val"], scopes, tc, in_fn)
+                else: tc_infer_expr(cargs[si], scopes, tc, in_fn)
+                si += 1
+            return "Option"
+        if cname == "Ok" or cname == "Err":
+            var oi = 0
+            while oi < cargs.length():
+                if cargs[oi]["kind"] == "NamedArg": tc_infer_expr(cargs[oi]["val"], scopes, tc, in_fn)
+                else: tc_infer_expr(cargs[oi], scopes, tc, in_fn)
+                oi += 1
+            return "Result"
+
+        // Constructeur struct/entity : verifier types des champs annotes
+        if cname != "" and tc["entities"][cname] != null:
+            var ed = tc["entities"][cname]
+            var fnames = ed["field_names"]
+            var ftypes_list = ed["field_types"]
+            var ftypes_map = ed["field_types_map"]
+            var pos_i = 0
+            var ai = 0
+            while ai < cargs.length():
+                var a = cargs[ai]
+                if a["kind"] == "NamedArg":
+                    var at = tc_infer_expr(a["val"], scopes, tc, in_fn)
+                    var exp_ft = ftypes_map[a["name"]]
+                    if exp_ft != null and not tc_type_compatible(exp_ft, at, tc):
+                        tc_error(tc, ln, "Champ '" + cname + "." + a["name"] + "' attend '" + tc_norm_type(exp_ft) + "', recu '" + at + "'")
+                else:
+                    var at2 = tc_infer_expr(a, scopes, tc, in_fn)
+                    if pos_i < ftypes_list.length():
+                        var exp_ft2 = ftypes_list[pos_i]
+                        if exp_ft2 != null and not tc_type_compatible(exp_ft2, at2, tc):
+                            tc_error(tc, ln, "Champ '" + cname + "." + fnames[pos_i] + "' attend '" + tc_norm_type(exp_ft2) + "', recu '" + at2 + "'")
+                    pos_i += 1
+                ai += 1
+            return cname
+
+        // Verifier arguments des fonctions utilisateur annotees
+        var arg_types = []
+        var ci = 0
+        while ci < cargs.length():
+            var ca = cargs[ci]
+            if ca["kind"] == "NamedArg": arg_types.add(tc_infer_expr(ca["val"], scopes, tc, in_fn))
+            else: arg_types.add(tc_infer_expr(ca, scopes, tc, in_fn))
+            ci += 1
+
+        if cname != "" and tc["fn_sigs"][cname] != null:
+            var sig = tc["fn_sigs"][cname]
+            var ptypes = sig["param_types"]
+            var pi = 0
+            while pi < ptypes.length() and pi < arg_types.length():
+                var pt = ptypes[pi]
+                if pt != null and not tc_type_compatible(pt, arg_types[pi], tc):
+                    tc_error(tc, ln, "Appel '" + cname + "' argument #" + str(pi + 1) + " attend '" + tc_norm_type(pt) + "', recu '" + arg_types[pi] + "'")
+                pi += 1
+            return tc_norm_type(sig["ret_type"])
+
+        // Builtins connus
+        if cname == "str" or cname == "chr" or cname == "typeof" or cname == "file_read" or cname == "cwd" or cname == "input" or cname == "stdin_read":
+            return "string"
+        if cname == "int" or cname == "ord" or cname == "floor" or cname == "ceil" or cname == "round" or cname == "get_ticks" or cname == "random" or cname == "rgb":
+            return "int"
+        if cname == "float" or cname == "sqrt" or cname == "sin" or cname == "cos" or cname == "pow":
+            return "float"
+        if cname == "bool" or cname == "file_exists" or cname == "file_write" or cname == "file_remove" or cname == "chdir" or cname == "mkdir" or cname == "env_set":
+            return "bool"
+        if cname == "list_dir": return "list"
+        if cname == "exec" or cname == "shell": return "dict"
+        return "any"
+
+    if k == "MethodCall":
+        var tt = tc_infer_expr(expr["target"], scopes, tc, in_fn)
+        var meth = expr["method"]
+        var margs = expr["args"]
+        var mtypes = []
+        var mi = 0
+        while mi < margs.length():
+            if margs[mi]["kind"] == "NamedArg": mtypes.add(tc_infer_expr(margs[mi]["val"], scopes, tc, in_fn))
+            else: mtypes.add(tc_infer_expr(margs[mi], scopes, tc, in_fn))
+            mi += 1
+        if meth == "is_some" or meth == "is_none" or meth == "is_ok" or meth == "is_err" or meth == "contains":
+            return "bool"
+        if meth == "length": return "int"
+        if tc["entities"][tt] != null:
+            var full_m = tt + "_" + meth
+            if tc["fn_sigs"][full_m] != null:
+                var msig = tc["fn_sigs"][full_m]
+                var mpts = msig["param_types"]
+                var mpi = 1
+                while mpi < mpts.length() and (mpi - 1) < mtypes.length():
+                    var mpt = mpts[mpi]
+                    if mpt != null and not tc_type_compatible(mpt, mtypes[mpi - 1], tc):
+                        tc_error(tc, ln, "Methode '" + tt + "." + meth + "' argument #" + str(mpi) + " attend '" + tc_norm_type(mpt) + "', recu '" + mtypes[mpi - 1] + "'")
+                    mpi += 1
+                return tc_norm_type(msig["ret_type"])
+        if tc["traits"][tt] != null:
+            var tr_m = tc["traits"][tt]["methods_map"][meth]
+            if tr_m == null:
+                tc_error(tc, ln, "Le trait '" + tt + "' ne declare pas la methode '." + meth + "()'")
+                return "any"
+            return tc_norm_type(tr_m["ret_type"])
+        return "any"
+
+    if k == "MatchExpr":
+        var subj_t = tc_infer_expr(expr["expr"], scopes, tc, in_fn)
+        tc_check_match_arms(subj_t, expr["arms"], expr["line"], scopes, tc, in_fn, "any", true)
+        var res_t = "any"
+        var arms = expr["arms"]
+        var ai2 = 0
+        while ai2 < arms.length():
+            scopes.add({})
+            if arms[ai2]["bind"] != null:
+                scopes.last()[arms[ai2]["bind"]] = "any"
+            var bt = tc_infer_expr(arms[ai2]["body_expr"], scopes, tc, in_fn)
+            scopes.remove(scopes.length() - 1)
+            if ai2 == 0: res_t = bt
+            elif bt != res_t: res_t = "any"
+            ai2 += 1
+        return res_t
+
+    return "any"
+
+fn tc_check_match_arms(subj_t, arms, ln, scopes, tc, in_fn, expected_ret, is_expr):
+    var has_wild = false
+    var has_some = false
+    var has_none = false
+    var has_ok = false
+    var has_err = false
+    var enum_used = null
+    var enum_covered = {}
+
+    var i = 0
+    while i < arms.length():
+        var a = arms[i]
+        var pk = a["pat_kind"]
+        if pk == "Wildcard":
+            has_wild = true
+        elif pk == "Variant":
+            var tg = a["tag"]
+            if tg == 1: has_some = true
+            elif tg == 2: has_none = true
+            elif tg == 3: has_ok = true
+            elif tg == 4: has_err = true
+        elif pk == "Enum":
+            enum_used = a["enum_name"]
+            enum_covered[a["member"]] = true
+        elif pk == "Literal":
+            tc_infer_expr(a["val_expr"], scopes, tc, in_fn)
+        if not is_expr:
+            scopes.add({})
+            if a["bind"] != null:
+                scopes.last()[a["bind"]] = "any"
+            tc_check_stmts(a["body"], scopes, tc, in_fn, expected_ret)
+            scopes.remove(scopes.length() - 1)
+        i += 1
+
+    if not has_wild:
+        // Verification d'exhaustivite sur Option
+        if subj_t == "Option" or has_some or has_none:
+            if not has_some:
+                tc_error(tc, ln, "match non exhaustif sur Option : variante 'Some(...)' manquante")
+            if not has_none:
+                tc_error(tc, ln, "match non exhaustif sur Option : variante 'None' manquante")
+        // Verification d'exhaustivite sur Result
+        if subj_t == "Result" or has_ok or has_err:
+            if not has_ok:
+                tc_error(tc, ln, "match non exhaustif sur Result : variante 'Ok(...)' manquante")
+            if not has_err:
+                tc_error(tc, ln, "match non exhaustif sur Result : variante 'Err(...)' manquante")
+        // Verification d'exhaustivite sur Enum
+        if enum_used != null and tc["enum_member_lists"][enum_used] != null:
+            var mlist = tc["enum_member_lists"][enum_used]
+            var mi = 0
+            while mi < mlist.length():
+                if enum_covered[mlist[mi]] != true:
+                    tc_error(tc, ln, "match non exhaustif sur enum '" + enum_used + "' : membre '" + enum_used + "." + mlist[mi] + "' manquant")
+                mi += 1
+
+fn tc_check_stmts(stmts, scopes, tc, in_fn, expected_ret):
+    if stmts == null: return
+    var i = 0
+    while i < stmts.length():
+        var st = stmts[i]
+        var k = st["kind"]
+        var ln = st["line"]
+
+        if k == "VarDecl" or k == "ConstDecl":
+            var ann = tc_norm_type(st["type_ann"])
+            var init_t = "any"
+            if st["init"] != null:
+                init_t = tc_infer_expr(st["init"], scopes, tc, in_fn)
+            if ann != "any" and st["init"] != null:
+                if not tc_type_compatible(ann, init_t, tc):
+                    tc_error(tc, ln, "Variable '" + st["name"] + "' declaree de type '" + ann + "', initialisee avec '" + init_t + "'")
+            if ann != "any":
+                scopes.last()[st["name"]] = ann
+            else:
+                scopes.last()[st["name"]] = "any"
+
+        elif k == "AssignStmt":
+            var vname = st["target"]["name"]
+            var val_t = tc_infer_expr(st["val"], scopes, tc, in_fn)
+            var var_t = tc_lookup_var(scopes, vname)
+            if var_t != "any" and not tc_type_compatible(var_t, val_t, tc):
+                tc_error(tc, ln, "Variable '" + vname + "' de type '" + var_t + "' ne peut recevoir une valeur '" + val_t + "'")
+
+        elif k == "MemberAssignStmt":
+            var tt = tc_infer_expr(st["target"], scopes, tc, in_fn)
+            var vt = tc_infer_expr(st["val"], scopes, tc, in_fn)
+            if tc["entities"][tt] != null:
+                var fm = tc["entities"][tt]["field_types_map"]
+                if fm != null and fm[st["name"]] != null:
+                    if not tc_type_compatible(fm[st["name"]], vt, tc):
+                        tc_error(tc, ln, "Champ '" + tt + "." + st["name"] + "' attend '" + tc_norm_type(fm[st["name"]]) + "', recu '" + vt + "'")
+
+        elif k == "IndexAssignStmt":
+            tc_infer_expr(st["target"], scopes, tc, in_fn)
+            tc_infer_expr(st["index"], scopes, tc, in_fn)
+            tc_infer_expr(st["val"], scopes, tc, in_fn)
+
+        elif k == "CompoundAssignStmt":
+            tc_infer_expr(st["target"], scopes, tc, in_fn)
+            tc_infer_expr(st["val"], scopes, tc, in_fn)
+
+        elif k == "ReturnStmt":
+            var rt = "void"
+            if st["expr"] != null:
+                rt = tc_infer_expr(st["expr"], scopes, tc, in_fn)
+            if in_fn and expected_ret != "any":
+                if not tc_type_compatible(expected_ret, rt, tc):
+                    tc_error(tc, ln, "Type de retour attendu '" + expected_ret + "', recu '" + rt + "'")
+
+        elif k == "ExprStmt":
+            tc_infer_expr(st["expr"], scopes, tc, in_fn)
+
+        elif k == "PrintStmt":
+            var pa = st["args"]
+            var pi = 0
+            while pi < pa.length():
+                tc_infer_expr(pa[pi], scopes, tc, in_fn)
+                pi += 1
+
+        elif k == "IfStmt":
+            tc_infer_expr(st["cond"], scopes, tc, in_fn)
+            scopes.add({})
+            tc_check_stmts(st["then"], scopes, tc, in_fn, expected_ret)
+            scopes.remove(scopes.length() - 1)
+            if st["else"] != null:
+                scopes.add({})
+                tc_check_stmts(st["else"], scopes, tc, in_fn, expected_ret)
+                scopes.remove(scopes.length() - 1)
+
+        elif k == "WhileStmt":
+            tc_infer_expr(st["cond"], scopes, tc, in_fn)
+            scopes.add({})
+            tc_check_stmts(st["body"], scopes, tc, in_fn, expected_ret)
+            scopes.remove(scopes.length() - 1)
+
+        elif k == "ForInStmt":
+            tc_infer_expr(st["iter"], scopes, tc, in_fn)
+            scopes.add({})
+            scopes.last()[st["var"]] = "any"
+            tc_check_stmts(st["body"], scopes, tc, in_fn, expected_ret)
+            scopes.remove(scopes.length() - 1)
+
+        elif k == "DeferStmt":
+            scopes.add({})
+            tc_check_stmts(st["body"], scopes, tc, in_fn, expected_ret)
+            scopes.remove(scopes.length() - 1)
+
+        elif k == "MatchStmt":
+            var mt = tc_infer_expr(st["expr"], scopes, tc, in_fn)
+            tc_check_match_arms(mt, st["arms"], ln, scopes, tc, in_fn, expected_ret, false)
+
+        i += 1
+
+fn typecheck_program(stmts, ctx):
+    var tc = {
+        "entities": {},
+        "enums": {},
+        "enum_member_lists": {},
+        "traits": {},
+        "trait_impls": {},
+        "fn_sigs": {},
+        "has_error": false
+    }
+
+    // Passe 1 : enregistrer Enums, Structs/Entities, Traits, FnDecl, ExternFnDecl
+    var i = 0
+    while i < stmts.length():
+        var st = stmts[i]
+        var k = st["kind"]
+        if k == "EnumDecl":
+            tc["enums"][st["name"]] = st["members"]
+            // Collecter les noms de membres si disponibles (depuis le parser on enrichira enum_member_names)
+            if st["member_names"] != null:
+                tc["enum_member_lists"][st["name"]] = st["member_names"]
+        elif k == "EntityDecl":
+            var ename = st["name"]
+            var fnames = st["fields"]
+            var ftypes = st["field_types"]
+            if ftypes == null: ftypes = []
+            var fmap = {}
+            var fi = 0
+            while fi < fnames.length():
+                if fi < ftypes.length() and ftypes[fi] != null:
+                    fmap[fnames[fi]] = ftypes[fi]
+                fi += 1
+            tc["entities"][ename] = {
+                "field_names": fnames,
+                "field_types": ftypes,
+                "field_types_map": fmap
+            }
+            if st["methods"] != null:
+                var mi = 0
+                while mi < st["methods"].length():
+                    var mfn = st["methods"][mi]
+                    var mpts = mfn["param_types"]
+                    if mpts == null: mpts = []
+                    tc["fn_sigs"][mfn["name"]] = { "param_types": mpts, "ret_type": mfn["ret_type"] }
+                    mi += 1
+        elif k == "TraitDecl":
+            var mmap = {}
+            var tms = st["methods"]
+            var ti = 0
+            while ti < tms.length():
+                mmap[tms[ti]["name"]] = tms[ti]
+                ti += 1
+            tc["traits"][st["name"]] = { "methods": tms, "methods_map": mmap }
+        elif k == "FnDecl":
+            var pts = st["param_types"]
+            if pts == null: pts = []
+            tc["fn_sigs"][st["name"]] = { "param_types": pts, "ret_type": st["ret_type"] }
+        elif k == "ExternFnDecl":
+            tc["fn_sigs"][st["name"]] = { "param_types": st["param_types"], "ret_type": st["ret_type"] }
+        i += 1
+
+    // Passe 2 : verifier les blocs impl (et enregistrer leurs methodes & conformite aux traits)
+    i = 0
+    while i < stmts.length():
+        var st2 = stmts[i]
+        if st2["kind"] == "ImplDecl":
+            var tname = st2["trait_name"]
+            var target = st2["target_type"]
+            var ln2 = st2["line"]
+            if tc["entities"][target] == null:
+                tc_error(tc, ln2, "Type cible inconnu dans impl : '" + target + "'")
+            var imeths = st2["methods"]
+            var im_map = {}
+            var imi = 0
+            while imi < imeths.length():
+                var im = imeths[imi]
+                im_map[im["raw_name"]] = im
+                var ipts = im["param_types"]
+                if ipts == null: ipts = []
+                tc["fn_sigs"][im["name"]] = { "param_types": ipts, "ret_type": im["ret_type"] }
+                imi += 1
+            if tname != null:
+                if tc["traits"][tname] == null:
+                    tc_error(tc, ln2, "Trait inconnu dans impl : '" + tname + "'")
+                else:
+                    var reqs = tc["traits"][tname]["methods"]
+                    var ri = 0
+                    while ri < reqs.length():
+                        var rq = reqs[ri]
+                        var found = im_map[rq["name"]]
+                        if found == null:
+                            tc_error(tc, ln2, "Type '" + target + "' n'implemente pas la methode '" + rq["name"] + "' requise par le trait '" + tname + "'")
+                        else:
+                            if found["params"].length() != rq["params"].length():
+                                tc_error(tc, found["line"], "Methode '" + target + "." + rq["name"] + "' attend " + str(rq["params"].length()) + " parametre(s) selon le trait '" + tname + "', trouve " + str(found["params"].length()))
+                            if rq["ret_type"] != null and found["ret_type"] != null:
+                                if tc_norm_type(rq["ret_type"]) != tc_norm_type(found["ret_type"]):
+                                    tc_error(tc, found["line"], "Methode '" + target + "." + rq["name"] + "' doit retourner '" + tc_norm_type(rq["ret_type"]) + "' selon le trait '" + tname + "', trouve '" + tc_norm_type(found["ret_type"]) + "'")
+                        ri += 1
+                    if tc["trait_impls"][target] == null:
+                        tc["trait_impls"][target] = {}
+                    tc["trait_impls"][target][tname] = true
+        i += 1
+
+    // Passe 3 : verifier les declarations globales, fonctions, methodes et gran:
+    var gscope = {}
+    i = 0
+    while i < stmts.length():
+        var gst = stmts[i]
+        if gst["kind"] == "VarDecl" or gst["kind"] == "ConstDecl":
+            gscope[gst["name"]] = tc_norm_type(gst["type_ann"])
+        i += 1
+
+    var scopes = [gscope]
+    i = 0
+    while i < stmts.length():
+        var st3 = stmts[i]
+        var k3 = st3["kind"]
+        if k3 == "VarDecl" or k3 == "ConstDecl":
+            tc_check_stmts([st3], scopes, tc, false, "any")
+        elif k3 == "GranMain":
+            scopes.add({})
+            tc_check_stmts(st3["body"], scopes, tc, false, "any")
+            scopes.remove(scopes.length() - 1)
+        elif k3 == "FnDecl":
+            var fsc = {}
+            var ps = st3["params"]
+            var pts = st3["param_types"]
+            if pts == null: pts = []
+            var pi = 0
+            while pi < ps.length():
+                if pi < pts.length() and pts[pi] != null:
+                    fsc[ps[pi]] = tc_norm_type(pts[pi])
+                elif pi == 0 and st3["entity"] != null:
+                    fsc[ps[0]] = st3["entity"]
+                else:
+                    fsc[ps[pi]] = "any"
+                pi += 1
+            scopes.add(fsc)
+            tc_check_stmts(st3["body"], scopes, tc, true, tc_norm_type(st3["ret_type"]))
+            scopes.remove(scopes.length() - 1)
+        elif k3 == "EntityDecl":
+            if st3["methods"] != null:
+                var emi = 0
+                while emi < st3["methods"].length():
+                    var em = st3["methods"][emi]
+                    var emsc = {}
+                    var emps = em["params"]
+                    var empts = em["param_types"]
+                    if empts == null: empts = []
+                    var empi = 0
+                    while empi < emps.length():
+                        if empi < empts.length() and empts[empi] != null:
+                            emsc[emps[empi]] = tc_norm_type(empts[empi])
+                        elif empi == 0:
+                            emsc[emps[0]] = st3["name"]
+                        else:
+                            emsc[emps[empi]] = "any"
+                        empi += 1
+                    scopes.add(emsc)
+                    tc_check_stmts(em["body"], scopes, tc, true, tc_norm_type(em["ret_type"]))
+                    scopes.remove(scopes.length() - 1)
+                    emi += 1
+        elif k3 == "ImplDecl":
+            var ims2 = st3["methods"]
+            var imj = 0
+            while imj < ims2.length():
+                var im2 = ims2[imj]
+                var imsc = {}
+                var imps2 = im2["params"]
+                var impts2 = im2["param_types"]
+                if impts2 == null: impts2 = []
+                var impi = 0
+                while impi < imps2.length():
+                    if impi < impts2.length() and impts2[impi] != null:
+                        imsc[imps2[impi]] = tc_norm_type(impts2[impi])
+                    elif impi == 0:
+                        imsc[imps2[0]] = st3["target_type"]
+                    else:
+                        imsc[imps2[impi]] = "any"
+                    impi += 1
+                scopes.add(imsc)
+                tc_check_stmts(im2["body"], scopes, tc, true, tc_norm_type(im2["ret_type"]))
+                scopes.remove(scopes.length() - 1)
+                imj += 1
+        i += 1
+
+    if tc["has_error"]:
+        ctx["has_error"] = true
+    return not tc["has_error"]

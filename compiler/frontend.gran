@@ -136,7 +136,13 @@ fn direct_tokenize(source, errors):
                 pos += 1
                 tokens.add({ "type": "GRAN_MAIN", "val": "gran:", "line": line })
             elif word == "var": tokens.add({ "type": "VAR", "val": word, "line": line })
+            elif word == "let": tokens.add({ "type": "LET", "val": word, "line": line })
+            elif word == "mut": tokens.add({ "type": "MUT", "val": word, "line": line })
             elif word == "const": tokens.add({ "type": "CONST", "val": word, "line": line })
+            elif word == "defer": tokens.add({ "type": "DEFER", "val": word, "line": line })
+            elif word == "match": tokens.add({ "type": "MATCH", "val": word, "line": line })
+            elif word == "trait": tokens.add({ "type": "TRAIT", "val": word, "line": line })
+            elif word == "impl": tokens.add({ "type": "IMPL", "val": word, "line": line })
             elif word == "fn": tokens.add({ "type": "FN", "val": word, "line": line })
             elif word == "return": tokens.add({ "type": "RETURN", "val": word, "line": line })
             elif word == "if": tokens.add({ "type": "IF", "val": word, "line": line })
@@ -274,6 +280,9 @@ fn direct_tokenize(source, errors):
         elif c == "^" and pos + 1 < len and source[pos + 1] == "=":
             tokens.add({ "type": "CARET_EQ", "val": "^=", "line": line })
             pos += 2
+        elif c == "=" and pos + 1 < len and source[pos + 1] == ">":
+            tokens.add({ "type": "FAT_ARROW", "val": "=>", "line": line })
+            pos += 2
         elif c == "=" and pos + 1 < len and source[pos + 1] == "=":
             tokens.add({ "type": "EQ", "val": "==", "line": line })
             pos += 2
@@ -342,6 +351,9 @@ fn direct_tokenize(source, errors):
             pos += 1
         elif c == "~":
             tokens.add({ "type": "TILDE", "val": "~", "line": line })
+            pos += 1
+        elif c == "?":
+            tokens.add({ "type": "QUESTION", "val": "?", "line": line })
             pos += 1
         elif c == "(":
             paren_depth += 1
@@ -426,6 +438,95 @@ fn dp_expect(p, ttype, msg):
 fn dp_skip_nl(p):
     while dp_check(p, "NEWLINE"):
         dp_adv(p)
+
+fn dp_parse_type_name(p):
+    if not dp_check(p, "IDENT"):
+        var bt = dp_curr(p)
+        p["errors"].add("Erreur syntaxique [Ligne " + str(bt["line"]) + "] : Nom de type attendu (trouve '" + bt["val"] + "')")
+        return null
+    var tname = dp_adv(p)["val"]
+    // Ignorer proprement les parametres generiques optionnels ex: Option<int>, Result[int, string], u8[]
+    if dp_match(p, "LT"):
+        var depth = 1
+        while depth > 0 and not dp_check(p, "EOF"):
+            if dp_match(p, "LT"): depth += 1
+            elif dp_match(p, "GT"): depth -= 1
+            else: dp_adv(p)
+    elif dp_match(p, "LBRACKET"):
+        if dp_match(p, "RBRACKET"):
+            tname = tname + "[]"
+        else:
+            var bdepth = 1
+            while bdepth > 0 and not dp_check(p, "EOF"):
+                if dp_match(p, "LBRACKET"): bdepth += 1
+                elif dp_match(p, "RBRACKET"): bdepth -= 1
+                else: dp_adv(p)
+    return tname
+
+fn dp_parse_match_arms(p, is_expr):
+    dp_expect(p, "COLON", "':' attendu apres 'match <expr>'")
+    var arms = []
+    dp_skip_nl(p)
+    if dp_match(p, "INDENT"):
+        dp_skip_nl(p)
+        while not dp_check(p, "DEDENT") and not dp_check(p, "EOF"):
+            var prev_mpos = p["pos"]
+            var aln = dp_curr(p)["line"]
+            var arm = null
+            if dp_check(p, "IDENT") and dp_curr(p)["val"] == "_":
+                dp_adv(p)
+                arm = { "pat_kind": "Wildcard", "line": aln }
+            elif dp_check(p, "IDENT") and (dp_curr(p)["val"] == "Some" or dp_curr(p)["val"] == "Ok" or dp_curr(p)["val"] == "Err") and dp_peek(p, 1)["type"] == "LPAREN":
+                var vn = dp_adv(p)["val"]
+                dp_adv(p) // '('
+                var bname = null
+                if not dp_check(p, "RPAREN"):
+                    var btok = dp_adv(p)["val"]
+                    if btok != "_":
+                        bname = btok
+                dp_expect(p, "RPAREN", "')' attendu dans le motif '" + vn + "(...)'")
+                var vtag = 1
+                if vn == "Ok": vtag = 3
+                elif vn == "Err": vtag = 4
+                arm = { "pat_kind": "Variant", "tag": vtag, "vname": vn, "bind": bname, "line": aln }
+            elif dp_check(p, "IDENT") and dp_curr(p)["val"] == "None":
+                dp_adv(p)
+                arm = { "pat_kind": "Variant", "tag": 2, "vname": "None", "bind": null, "line": aln }
+            elif dp_check(p, "IDENT") and dp_peek(p, 1)["type"] == "DOT":
+                var en = dp_adv(p)["val"]
+                dp_adv(p) // '.'
+                var em = dp_adv(p)["val"]
+                arm = { "pat_kind": "Enum", "enum_name": en, "member": em, "line": aln }
+            else:
+                var lit_expr = dp_parse_unary(p)
+                arm = { "pat_kind": "Literal", "val_expr": lit_expr, "line": aln }
+
+            if dp_match(p, "FAT_ARROW"):
+                if is_expr:
+                    arm["body_expr"] = dp_parse_expr(p)
+                else:
+                    if dp_check(p, "NEWLINE"):
+                        arm["body"] = dp_parse_block(p)
+                    else:
+                        var s1 = dp_parse_stmt(p)
+                        if s1 != null: arm["body"] = [s1]
+                        else: arm["body"] = []
+            elif dp_match(p, "COLON"):
+                if is_expr:
+                    arm["body_expr"] = dp_parse_expr(p)
+                else:
+                    arm["body"] = dp_parse_block(p)
+            else:
+                var bt2 = dp_curr(p)
+                p["errors"].add("Erreur syntaxique [Ligne " + str(bt2["line"]) + "] : '=>' ou ':' attendu apres le motif match")
+                arm["body"] = []
+                arm["body_expr"] = { "kind": "LiteralNull", "line": aln }
+            arms.add(arm)
+            dp_skip_nl(p)
+            if p["pos"] <= prev_mpos:
+                dp_adv(p)
+        dp_match(p, "DEDENT")
+    return arms
 
 fn dp_parse_call_arg(p):
     if dp_check(p, "IDENT") and dp_peek(p, 1)["type"] == "COLON":
@@ -514,6 +615,12 @@ fn dp_parse_primary(p):
         dp_expect(p, "RPAREN", "')' attendu")
         return expr
 
+    if t["type"] == "MATCH":
+        dp_adv(p)
+        var msubj = dp_parse_expr(p)
+        var marms = dp_parse_match_arms(p, true)
+        return { "kind": "MatchExpr", "expr": msubj, "arms": marms, "line": ln }
+
     p["errors"].add("Erreur syntaxique [Ligne " + str(ln) + "] : expression inattendue ('" + t["val"] + "')")
     dp_adv(p)
     return { "kind": "LiteralNull", "line": ln }
@@ -564,6 +671,8 @@ fn dp_parse_calls(p):
                 expr = { "kind": "MethodCall", "target": expr, "method": method_name, "args": call_args, "line": mtok["line"] }
             else:
                 expr = { "kind": "MemberExpr", "target": expr, "name": method_name, "line": mtok["line"] }
+        elif dp_match(p, "QUESTION"):
+            expr = { "kind": "TryExpr", "expr": expr, "line": ln }
         else:
             break
     return expr
@@ -697,14 +806,72 @@ fn dp_parse_if_tail(p):
             else_body = dp_parse_block(p)
     return { "kind": "IfStmt", "cond": cond, "then": then_body, "else": else_body, "line": ln }
 
+fn dp_parse_fn_params(p):
+    dp_expect(p, "LPAREN", "'(' attendu apres le nom de fonction")
+    var params = []
+    var param_types = []
+    if not dp_check(p, "RPAREN"):
+        params.add(dp_adv(p)["val"])
+        if dp_match(p, "COLON"): param_types.add(dp_parse_type_name(p))
+        else: param_types.add(null)
+        while dp_match(p, "COMMA"):
+            if dp_check(p, "RPAREN"): break
+            params.add(dp_adv(p)["val"])
+            if dp_match(p, "COLON"): param_types.add(dp_parse_type_name(p))
+            else: param_types.add(null)
+    dp_expect(p, "RPAREN", "')' attendu apres les parametres")
+    var ret_type = null
+    if dp_match(p, "ARROW"):
+        ret_type = dp_parse_type_name(p)
+    return { "params": params, "param_types": param_types, "ret_type": ret_type }
+
 fn dp_parse_type_decl(p, is_struct):
     var ln = dp_curr(p)["line"]
     var name_tok = dp_adv(p)
     var entity_name = name_tok["val"]
-    dp_expect(p, "COLON", "':' attendu apres le nom du type")
     var fields = []
+    var field_types = []
     var defaults = []
     var methods = []
+
+    // Syntaxe Rust/C a accolades : struct Vec2 { x: float, y: float }
+    if dp_match(p, "LBRACE"):
+        dp_skip_nl(p)
+        while not dp_check(p, "RBRACE") and not dp_check(p, "EOF"):
+            var prev_bpos = p["pos"]
+            dp_match(p, "VAR")
+            if dp_check(p, "IDENT"):
+                var bfname = dp_adv(p)["val"]
+                var bftype = null
+                if dp_match(p, "COLON"):
+                    bftype = dp_parse_type_name(p)
+                fields.add(bfname)
+                field_types.add(bftype)
+                var bdef = null
+                if dp_match(p, "ASSIGN"):
+                    bdef = dp_parse_expr(p)
+                defaults.add(bdef)
+                dp_match(p, "COMMA")
+            else:
+                var bbad = dp_curr(p)
+                p["errors"].add("Erreur syntaxique [Ligne " + str(bbad["line"]) + "] : Nom de champ attendu dans '" + entity_name + "'")
+                dp_adv(p)
+            dp_skip_nl(p)
+            if p["pos"] <= prev_bpos:
+                dp_adv(p)
+        dp_expect(p, "RBRACE", "'}' attendu a la fin de '" + entity_name + "'")
+        return {
+            "kind": "EntityDecl",
+            "is_struct": is_struct,
+            "name": entity_name,
+            "fields": fields,
+            "field_types": field_types,
+            "defaults": defaults,
+            "methods": methods,
+            "line": ln
+        }
+
+    dp_expect(p, "COLON", "':' ou '{' attendu apres le nom du type")
     dp_skip_nl(p)
     if dp_match(p, "INDENT"):
         dp_skip_nl(p)
@@ -712,11 +879,11 @@ fn dp_parse_type_decl(p, is_struct):
             var prev_fpos = p["pos"]
             if dp_match(p, "VAR") or dp_check(p, "IDENT"):
                 var fname = dp_adv(p)["val"]
-                // Optionnel : annotation de type (ex: x: float = 0.0)
+                var ftype = null
                 if dp_match(p, "COLON"):
-                    if dp_check(p, "IDENT"):
-                        dp_adv(p)
+                    ftype = dp_parse_type_name(p)
                 fields.add(fname)
+                field_types.add(ftype)
                 var def_expr = null
                 if dp_match(p, "ASSIGN"):
                     def_expr = dp_parse_expr(p)
@@ -724,19 +891,15 @@ fn dp_parse_type_decl(p, is_struct):
             elif dp_match(p, "FN"):
                 var mtok = dp_adv(p)
                 var mname = mtok["val"]
-                dp_expect(p, "LPAREN", "'(' attendu apres le nom de methode")
-                var mparams = []
-                if not dp_check(p, "RPAREN"):
-                    mparams.add(dp_adv(p)["val"])
-                    while dp_match(p, "COMMA"):
-                        mparams.add(dp_adv(p)["val"])
-                dp_expect(p, "RPAREN", "')' attendu apres les parametres")
+                var msig = dp_parse_fn_params(p)
                 dp_expect(p, "COLON", "':' attendu apres la signature de methode")
                 var mbody = dp_parse_block(p)
                 methods.add({
                     "kind": "FnDecl",
                     "name": entity_name + "_" + mname,
-                    "params": mparams,
+                    "params": msig["params"],
+                    "param_types": msig["param_types"],
+                    "ret_type": msig["ret_type"],
                     "body": mbody,
                     "raw_name": mname,
                     "entity": entity_name,
@@ -755,7 +918,86 @@ fn dp_parse_type_decl(p, is_struct):
         "is_struct": is_struct,
         "name": entity_name,
         "fields": fields,
+        "field_types": field_types,
         "defaults": defaults,
+        "methods": methods,
+        "line": ln
+    }
+
+fn dp_parse_trait_decl(p):
+    var ln = dp_curr(p)["line"]
+    var tname = dp_adv(p)["val"]
+    dp_expect(p, "COLON", "':' attendu apres le nom du trait")
+    var req_methods = []
+    dp_skip_nl(p)
+    if dp_match(p, "INDENT"):
+        dp_skip_nl(p)
+        while not dp_check(p, "DEDENT") and not dp_check(p, "EOF"):
+            var prev_tpos = p["pos"]
+            if dp_match(p, "FN"):
+                var mtok = dp_adv(p)
+                var sig = dp_parse_fn_params(p)
+                req_methods.add({
+                    "name": mtok["val"],
+                    "params": sig["params"],
+                    "param_types": sig["param_types"],
+                    "ret_type": sig["ret_type"],
+                    "line": mtok["line"]
+                })
+            else:
+                var tbad = dp_curr(p)
+                p["errors"].add("Erreur syntaxique [Ligne " + str(tbad["line"]) + "] : Signature 'fn' attendue dans trait '" + tname + "'")
+                dp_adv(p)
+            dp_skip_nl(p)
+            if p["pos"] <= prev_tpos:
+                dp_adv(p)
+        dp_match(p, "DEDENT")
+    return { "kind": "TraitDecl", "name": tname, "methods": req_methods, "line": ln }
+
+fn dp_parse_impl_decl(p):
+    var ln = dp_curr(p)["line"]
+    var first_name = dp_adv(p)["val"]
+    var trait_name = null
+    var target_type = first_name
+    if dp_match(p, "FOR"):
+        trait_name = first_name
+        target_type = dp_adv(p)["val"]
+    dp_expect(p, "COLON", "':' attendu apres 'impl ...'")
+    var methods = []
+    dp_skip_nl(p)
+    if dp_match(p, "INDENT"):
+        dp_skip_nl(p)
+        while not dp_check(p, "DEDENT") and not dp_check(p, "EOF"):
+            var prev_ipos = p["pos"]
+            if dp_match(p, "FN"):
+                var mtok = dp_adv(p)
+                var mname = mtok["val"]
+                var msig = dp_parse_fn_params(p)
+                dp_expect(p, "COLON", "':' attendu apres la signature de methode dans impl")
+                var mbody = dp_parse_block(p)
+                methods.add({
+                    "kind": "FnDecl",
+                    "name": target_type + "_" + mname,
+                    "params": msig["params"],
+                    "param_types": msig["param_types"],
+                    "ret_type": msig["ret_type"],
+                    "body": mbody,
+                    "raw_name": mname,
+                    "entity": target_type,
+                    "line": mtok["line"]
+                })
+            else:
+                var ibad = dp_curr(p)
+                p["errors"].add("Erreur syntaxique [Ligne " + str(ibad["line"]) + "] : 'fn' attendu dans impl '" + target_type + "'")
+                dp_adv(p)
+            dp_skip_nl(p)
+            if p["pos"] <= prev_ipos:
+                dp_adv(p)
+        dp_match(p, "DEDENT")
+    return {
+        "kind": "ImplDecl",
+        "trait_name": trait_name,
+        "target_type": target_type,
         "methods": methods,
         "line": ln
     }
@@ -765,6 +1007,7 @@ fn dp_parse_enum_decl(p):
     var ename = dp_adv(p)["val"]
     dp_expect(p, "COLON", "':' attendu apres le nom d'enum")
     var members = {}
+    var member_names = []
     var next_val = 0
     dp_skip_nl(p)
     if dp_match(p, "INDENT"):
@@ -782,6 +1025,7 @@ fn dp_parse_enum_decl(p):
                     if is_neg: v = -v
                     next_val = v
                 members[mname] = next_val
+                member_names.add(mname)
                 next_val += 1
                 dp_match(p, "COMMA")
             else:
@@ -790,7 +1034,7 @@ fn dp_parse_enum_decl(p):
             if p["pos"] <= prev_epos:
                 dp_adv(p)
         dp_match(p, "DEDENT")
-    return { "kind": "EnumDecl", "name": ename, "members": members, "line": ln }
+    return { "kind": "EnumDecl", "name": ename, "members": members, "member_names": member_names, "line": ln }
 
 fn dp_check_assign_target(p, expr, ln):
     var k = expr["kind"]
@@ -804,10 +1048,28 @@ fn dp_parse_stmt(p):
     var t = dp_curr(p)
     var ln = t["line"]
 
+    if dp_match(p, "LET"):
+        var is_mut = dp_match(p, "MUT")
+        var lname = dp_adv(p)["val"]
+        var ltype = null
+        if dp_match(p, "COLON"):
+            ltype = dp_parse_type_name(p)
+        var linit = null
+        if dp_match(p, "ASSIGN"):
+            linit = dp_parse_expr(p)
+        elif not is_mut:
+            p["errors"].add("Erreur syntaxique [Ligne " + str(ln) + "] : '=' attendu apres 'let " + lname + "' (immuable)")
+        if is_mut:
+            return { "kind": "VarDecl", "name": lname, "type_ann": ltype, "init": linit, "line": ln }
+        return { "kind": "ConstDecl", "name": lname, "type_ann": ltype, "init": linit, "line": ln }
+
     if dp_match(p, "VAR"):
         var name = dp_adv(p)["val"]
+        var vtype = null
         var is_list_hint = false
-        if dp_match(p, "LBRACKET"):
+        if dp_match(p, "COLON"):
+            vtype = dp_parse_type_name(p)
+        elif dp_match(p, "LBRACKET"):
             dp_expect(p, "RBRACKET", "']' attendu apres 'var nom['")
             is_list_hint = true
         var init = null
@@ -815,13 +1077,36 @@ fn dp_parse_stmt(p):
             init = dp_parse_expr(p)
         elif is_list_hint:
             init = { "kind": "ListLiteral", "items": [], "line": ln }
-        return { "kind": "VarDecl", "name": name, "init": init, "line": ln }
+        return { "kind": "VarDecl", "name": name, "type_ann": vtype, "init": init, "line": ln }
 
     if dp_match(p, "CONST"):
         var cname = dp_adv(p)["val"]
+        var ctype = null
+        if dp_match(p, "COLON"):
+            ctype = dp_parse_type_name(p)
         dp_expect(p, "ASSIGN", "'=' attendu apres 'const'")
         var cinit = dp_parse_expr(p)
-        return { "kind": "ConstDecl", "name": cname, "init": cinit, "line": ln }
+        return { "kind": "ConstDecl", "name": cname, "type_ann": ctype, "init": cinit, "line": ln }
+
+    if dp_match(p, "DEFER"):
+        var dbody = []
+        if dp_match(p, "COLON"):
+            dbody = dp_parse_block(p)
+        else:
+            var ds = dp_parse_stmt(p)
+            if ds != null: dbody.add(ds)
+        return { "kind": "DeferStmt", "body": dbody, "line": ln }
+
+    if dp_match(p, "MATCH"):
+        var mexpr = dp_parse_expr(p)
+        var marms = dp_parse_match_arms(p, false)
+        return { "kind": "MatchStmt", "expr": mexpr, "arms": marms, "line": ln }
+
+    if dp_match(p, "TRAIT"):
+        return dp_parse_trait_decl(p)
+
+    if dp_match(p, "IMPL"):
+        return dp_parse_impl_decl(p)
 
     if dp_match(p, "PRINT"):
         var print_args = []
@@ -849,16 +1134,18 @@ fn dp_parse_stmt(p):
 
     if dp_match(p, "FN"):
         var fn_name = dp_adv(p)["val"]
-        dp_expect(p, "LPAREN", "'(' attendu apres le nom de fonction")
-        var params = []
-        if not dp_check(p, "RPAREN"):
-            params.add(dp_adv(p)["val"])
-            while dp_match(p, "COMMA"):
-                params.add(dp_adv(p)["val"])
-        dp_expect(p, "RPAREN", "')' attendu apres les parametres")
+        var fsig = dp_parse_fn_params(p)
         dp_expect(p, "COLON", "':' attendu apres la signature de fonction")
         var body = dp_parse_block(p)
-        return { "kind": "FnDecl", "name": fn_name, "params": params, "body": body, "line": ln }
+        return {
+            "kind": "FnDecl",
+            "name": fn_name,
+            "params": fsig["params"],
+            "param_types": fsig["param_types"],
+            "ret_type": fsig["ret_type"],
+            "body": body,
+            "line": ln
+        }
 
     if dp_match(p, "RETURN"):
         var expr = null
@@ -1095,7 +1382,7 @@ fn expand_imports(stmts, imported_map, base_dir, compiler_dir, parse_errors):
                     while ri < rec_stmts.length():
                         var item = rec_stmts[ri]
                         var ik = item["kind"]
-                        if ik == "FnDecl" or ik == "EntityDecl" or ik == "EnumDecl" or ik == "ConstDecl" or ik == "VarDecl" or ik == "ExternFnDecl":
+                        if ik == "FnDecl" or ik == "EntityDecl" or ik == "EnumDecl" or ik == "ConstDecl" or ik == "VarDecl" or ik == "ExternFnDecl" or ik == "TraitDecl" or ik == "ImplDecl":
                             expanded.add(item)
                         ri += 1
             else:

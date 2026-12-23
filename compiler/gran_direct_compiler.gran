@@ -17,6 +17,7 @@ import "rt_core.gran"
 import "rt_containers_sys.gran"
 import "rt_shell.gran"
 import "frontend.gran"
+import "typecheck.gran"
 import "optimizer.gran"
 import "codegen.gran"
 
@@ -69,6 +70,15 @@ fn expr_uses_gui(e):
         while i4 < ents.length():
             if expr_uses_gui(ents[i4]["key"]) or expr_uses_gui(ents[i4]["val"]): return true
             i4 += 1
+    elif k == "TryExpr":
+        return expr_uses_gui(e["expr"])
+    elif k == "MatchExpr":
+        if expr_uses_gui(e["expr"]): return true
+        var marms = e["arms"]
+        var mai = 0
+        while mai < marms.length():
+            if expr_uses_gui(marms[mai]["body_expr"]): return true
+            mai += 1
     return false
 
 fn stmts_use_gui(stmts):
@@ -99,13 +109,22 @@ fn stmts_use_gui(stmts):
             if expr_uses_gui(st["iter"]) or stmts_use_gui(st["body"]): return true
         elif k == "FnDecl" or k == "GranMain":
             if stmts_use_gui(st["body"]): return true
-        elif k == "EntityDecl":
+        elif k == "EntityDecl" or k == "ImplDecl":
             var ms = st["methods"]
             if ms != null:
                 var mi = 0
                 while mi < ms.length():
                     if stmts_use_gui(ms[mi]["body"]): return true
                     mi += 1
+        elif k == "DeferStmt":
+            if stmts_use_gui(st["body"]): return true
+        elif k == "MatchStmt":
+            if expr_uses_gui(st["expr"]): return true
+            var msa = st["arms"]
+            var msai = 0
+            while msai < msa.length():
+                if stmts_use_gui(msa[msai]["body"]): return true
+                msai += 1
         i += 1
     return false
 
@@ -158,6 +177,15 @@ fn expr_uses_shell(e):
         while i4 < ents.length():
             if expr_uses_shell(ents[i4]["key"]) or expr_uses_shell(ents[i4]["val"]): return true
             i4 += 1
+    elif k == "TryExpr":
+        return expr_uses_shell(e["expr"])
+    elif k == "MatchExpr":
+        if expr_uses_shell(e["expr"]): return true
+        var marms = e["arms"]
+        var mai = 0
+        while mai < marms.length():
+            if expr_uses_shell(marms[mai]["body_expr"]): return true
+            mai += 1
     return false
 
 fn stmts_use_shell(stmts):
@@ -188,13 +216,22 @@ fn stmts_use_shell(stmts):
             if expr_uses_shell(st["iter"]) or stmts_use_shell(st["body"]): return true
         elif k == "FnDecl" or k == "GranMain":
             if stmts_use_shell(st["body"]): return true
-        elif k == "EntityDecl":
+        elif k == "EntityDecl" or k == "ImplDecl":
             var ms = st["methods"]
             if ms != null:
                 var mi = 0
                 while mi < ms.length():
                     if stmts_use_shell(ms[mi]["body"]): return true
                     mi += 1
+        elif k == "DeferStmt":
+            if stmts_use_shell(st["body"]): return true
+        elif k == "MatchStmt":
+            if expr_uses_shell(st["expr"]): return true
+            var msa = st["arms"]
+            var msai = 0
+            while msai < msa.length():
+                if stmts_use_shell(msa[msai]["body"]): return true
+                msai += 1
         i += 1
     return false
 
@@ -213,6 +250,12 @@ fn stmts_has_value_return(stmts):
         elif k == "WhileStmt" or k == "ForInStmt":
             if stmts_has_value_return(st["body"]):
                 return true
+        elif k == "MatchStmt":
+            var ma = st["arms"]
+            var mai = 0
+            while mai < ma.length():
+                if stmts_has_value_return(ma[mai]["body"]): return true
+                mai += 1
         i += 1
     return false
 
@@ -245,6 +288,7 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
         "iat_patches": [],
         "fn_table": {},
         "fn_arities": {},
+        "fn_ret_types": {},
         "void_fns": {},
         "extern_fns": {},
         "extra_imports": [],
@@ -321,12 +365,42 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
                     mi += 1
         esi += 1
 
+    // 1b. Verification statique graduelle (types, traits/impl, match exhaustif, '?')
+    if not typecheck_program(stmts, ctx):
+        return false
+
+    // 1c. Enregistrer les methodes des blocs impl dans entity_methods & method_dispatch
+    var ii_impl = 0
+    while ii_impl < stmts.length():
+        var ist = stmts[ii_impl]
+        if ist["kind"] == "ImplDecl":
+            var ttype = ist["target_type"]
+            var ted = ctx["entities"][ttype]
+            if ted != null:
+                var ttid = ted["id"]
+                var imeths = ist["methods"]
+                var imi = 0
+                while imi < imeths.length():
+                    var imfn = imeths[imi]
+                    stmts.add(imfn)
+                    var irname = imfn["raw_name"]
+                    if ctx["entity_methods"][ttype] == null:
+                        ctx["entity_methods"][ttype] = {}
+                    ctx["entity_methods"][ttype][irname] = imfn["name"]
+                    if ctx["method_dispatch"][irname] == null:
+                        ctx["method_dispatch"][irname] = []
+                    ctx["method_dispatch"][irname].add([ttid, imfn["name"]])
+                    imi += 1
+        ii_impl += 1
+
     // 2. Pre-enregistrer les globales (VarDecl/ConstDecl racine) et les signatures FnDecl
     var gi = 0
     while gi < stmts.length():
         var gst = stmts[gi]
         if gst["kind"] == "FnDecl":
             ctx["fn_arities"][gst["name"]] = gst["params"].length()
+            if gst["ret_type"] != null:
+                ctx["fn_ret_types"][gst["name"]] = tc_norm_type(gst["ret_type"])
             if not stmts_has_value_return(gst["body"]):
                 ctx["void_fns"][gst["name"]] = true
         elif gst["kind"] == "ExternFnDecl":
@@ -435,7 +509,9 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
         "max_slot": 8,
         "free_temps": [],
         "var_types": {},
+        "static_types": {},
         "consts": {},
+        "in_defer": false,
         "is_main": true,
         "in_top_level": false,
         "fn_name": "",
@@ -457,7 +533,7 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
             while bi < body.length():
                 compile_stmt(code_buf, body[bi], main_env, ctx)
                 bi += 1
-        elif sk != "FnDecl" and sk != "EntityDecl" and sk != "EnumDecl" and sk != "ExternFnDecl":
+        elif sk != "FnDecl" and sk != "EntityDecl" and sk != "EnumDecl" and sk != "ExternFnDecl" and sk != "TraitDecl" and sk != "ImplDecl":
             main_env["in_top_level"] = true
             compile_stmt(code_buf, st, main_env, ctx)
             main_env["in_top_level"] = false

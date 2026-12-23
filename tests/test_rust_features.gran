@@ -1,0 +1,226 @@
+// ===================================================================
+// TEST RUST FEATURES (Etape 5 - Roadmap A)
+// Couvre :
+//  - let (immuable) / let mut / var (alias)
+//  - defer (portee bloc LIFO, sur sortie normale, return anticipe, break, continue)
+//  - struct Vec2 { x: float, y: float } (accolades) + struct indente + impl
+//  - Typage statique graduel (fn f(n: int) -> int, float SSE2 specialise sans tag check)
+//  - Option (Some/None) & Result (Ok/Err) + methodes + egalite structurelle + str/typeof
+//  - match exhaustif (statement & expression) sur Option, Result, Enum, litteraux, _
+//  - Operateur '?' (propagation Option & Result + execution defer + zero fuite ARC)
+//  - trait / impl (polymorphisme statique + verifie a la compilation)
+// ===================================================================
+
+var failures = 0
+var log_events = []
+
+fn assert_eq(label, actual, expected):
+    if actual != expected:
+        print("FAIL:", label, "| got:", actual, "| expected:", expected)
+        failures += 1
+
+fn assert_true(label, cond):
+    if not cond:
+        print("FAIL:", label)
+        failures += 1
+
+// 1. Struct syntaxe accolades + impl + traits
+struct Vec2 { x: float, y: float }
+
+struct Tag {
+    label: string = "default",
+    code: int = 0
+}
+
+trait Printable:
+    fn describe(self) -> string
+
+trait Scalable:
+    fn scale(self, factor: float) -> float
+
+impl Vec2:
+    fn norm2(self) -> float:
+        return (self.x * self.x) + (self.y * self.y)
+
+impl Printable for Vec2:
+    fn describe(self) -> string:
+        return "Vec2(" + str(self.x) + "," + str(self.y) + ")"
+
+impl Scalable for Vec2:
+    fn scale(self, factor: float) -> float:
+        self.x = self.x * factor
+        self.y = self.y * factor
+        return self.norm2()
+
+impl Printable for Tag:
+    fn describe(self) -> string:
+        return "Tag[" + self.label + ":" + str(self.code) + "]"
+
+fn render_printable(item: Printable) -> string:
+    return item.describe()
+
+// 2. Fonctions statiquement typees (codegen sans tag-check ni ARC sur scalaires)
+fn fib_typed(n: int) -> int:
+    if n <= 1:
+        return n
+    return fib_typed(n - 1) + fib_typed(n - 2)
+
+fn dot_typed(ax: float, ay: float, bx: float, by: float) -> float:
+    let p1: float = ax * bx
+    let p2: float = ay * by
+    return p1 + p2
+
+// 3. Defer LIFO + early return + break/continue
+fn test_defer_order(early: bool) -> int:
+    defer log_events.add("A")
+    defer:
+        log_events.add("B1")
+        log_events.add("B2")
+    if early:
+        defer log_events.add("INNER")
+        return 99
+    log_events.add("BODY")
+    return 1
+
+// 4. Option / Result + operateur '?' + defer sur propagation !
+fn safe_div(a: float, b: float) -> Result:
+    if b == 0.0:
+        return Err("division_par_zero")
+    return Ok(a / b)
+
+fn chained_div(a: float, b: float, c: float) -> Result:
+    defer log_events.add("CLEANUP_TRY")
+    let x = safe_div(a, b)?
+    let y = safe_div(x, c)?
+    return Ok(y + 1.0)
+
+fn find_positive(xs) -> Option:
+    for v in xs:
+        if v > 0:
+            return Some(v)
+    return None
+
+fn double_first_positive(xs) -> Option:
+    let first = find_positive(xs)?
+    return Some(first * 2)
+
+// 5. Enum + match exhaustif
+enum Color:
+    RED
+    GREEN
+    BLUE
+
+fn color_name(c: int) -> string:
+    let s = match c:
+        Color.RED => "rouge"
+        Color.GREEN => "vert"
+        Color.BLUE => "bleu"
+    return s
+
+gran:
+    // --- let / let mut ---
+    let imm: int = 42
+    let mut acc: int = 0
+    acc = imm + 8
+    assert_eq("let_mut", acc, 50)
+
+    // --- Fonctions typees ---
+    assert_eq("fib_typed_15", fib_typed(15), 610)
+    assert_eq("dot_typed", dot_typed(3.0, 4.0, 2.0, 5.0), 26.0)
+
+    // --- struct accolades + traits + impl ---
+    let v: Vec2 = Vec2(3.0, 4.0)
+    assert_eq("vec2_norm2", v.norm2(), 25.0)
+    assert_eq("vec2_trait", render_printable(v), "Vec2(3.0,4.0)")
+    assert_eq("vec2_scale", v.scale(2.0), 100.0)
+    assert_eq("vec2_scaled_x", v.x, 6.0)
+
+    let tg: Tag = Tag(code: 7, label: "ok")
+    assert_eq("tag_trait", render_printable(tg), "Tag[ok:7]")
+    let tg_def = Tag()
+    assert_eq("tag_default", render_printable(tg_def), "Tag[default:0]")
+
+    // --- defer LIFO (sortie normale, early return, boucle break) ---
+    log_events = []
+    assert_eq("defer_norm_ret", test_defer_order(false), 1)
+    assert_eq("defer_norm_log", log_events.join(","), "BODY,B1,B2,A")
+
+    log_events = []
+    assert_eq("defer_early_ret", test_defer_order(true), 99)
+    assert_eq("defer_early_log", log_events.join(","), "INNER,B1,B2,A")
+
+    log_events = []
+    let mut i: int = 0
+    while i < 5:
+        let cur: int = i
+        defer log_events.add("I" + str(cur))
+        if i == 2:
+            break
+        i += 1
+    assert_eq("defer_break_log", log_events.join(","), "I0,I1,I2")
+
+    // --- Option / Result : methodes, typeof, str, == ---
+    let o1: Option = Some(123)
+    let o2: Option = None
+    assert_eq("opt_typeof_some", typeof(o1), "Option")
+    assert_eq("opt_typeof_none", typeof(o2), "Option")
+    assert_eq("opt_str_some", str(o1), "Some(123)")
+    assert_eq("opt_str_none", str(o2), "None")
+    assert_true("opt_is_some", o1.is_some())
+    assert_true("opt_is_none", o2.is_none())
+    assert_eq("opt_unwrap", o1.unwrap(), 123)
+    assert_eq("opt_unwrap_or", o2.unwrap_or(999), 999)
+    assert_true("opt_eq_some", Some("abc") == Some("abc"))
+    assert_true("opt_eq_none", None == None)
+    assert_true("opt_neq", Some(1) != None)
+
+    let r1: Result = Ok("succes")
+    let r2: Result = Err("echec")
+    assert_eq("res_typeof_ok", typeof(r1), "Result")
+    assert_eq("res_str_ok", str(r1), "Ok(succes)")
+    assert_eq("res_str_err", str(r2), "Err(echec)")
+    assert_true("res_is_ok", r1.is_ok())
+    assert_true("res_is_err", r2.is_err())
+    assert_eq("res_unwrap", r1.unwrap(), "succes")
+    assert_eq("res_unwrap_or", r2.unwrap_or("fallback"), "fallback")
+
+    // --- Operateur '?' + defer ---
+    log_events = []
+    let c_ok = chained_div(20.0, 2.0, 5.0)
+    assert_eq("try_ok", c_ok, Ok(3.0))
+    assert_eq("try_ok_defer", log_events.join(","), "CLEANUP_TRY")
+
+    log_events = []
+    let c_err = chained_div(20.0, 0.0, 5.0)
+    assert_eq("try_err", c_err, Err("division_par_zero"))
+    assert_eq("try_err_defer", log_events.join(","), "CLEANUP_TRY")
+
+    assert_eq("try_opt_some", double_first_positive([-3, 0, 7, 9]), Some(14))
+    assert_eq("try_opt_none", double_first_positive([-3, -1]), None)
+
+    // --- match exhaustif (statement & expression) ---
+    let mut m_out: string = ""
+    match c_ok:
+        Ok(val) => m_out = "OK=" + str(val)
+        Err(msg) => m_out = "ERR=" + msg
+    assert_eq("match_stmt_ok", m_out, "OK=3.0")
+
+    let opt_msg = match double_first_positive([-1, 5]):
+        Some(n) => "val=" + str(n)
+        None => "rien"
+    assert_eq("match_expr_opt", opt_msg, "val=10")
+
+    assert_eq("match_enum_red", color_name(Color.RED), "rouge")
+    assert_eq("match_enum_green", color_name(Color.GREEN), "vert")
+    assert_eq("match_enum_blue", color_name(Color.BLUE), "bleu")
+
+    let lit_m = match 2:
+        1 => "un"
+        2 => "deux"
+        _ => "autre"
+    assert_eq("match_lit", lit_m, "deux")
+
+    if failures == 0:
+        print("ALL_RUST_FEATURES_TESTS_PASSED")
+    else:
+        print("RUST_FEATURES_TESTS_FAILED:", failures)

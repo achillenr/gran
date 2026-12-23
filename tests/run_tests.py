@@ -29,6 +29,7 @@ NATIVE_TESTS = [
     "tests/test_audit_p0_p1_regressions.gran",
     "tests/test_bitwise_and_ffi.gran",
     "tests/test_shell_cli.gran",
+    "tests/test_rust_features.gran",
 ]
 
 CLI_EXAMPLES = [
@@ -60,6 +61,16 @@ NEGATIVE_CASES = [
     ("named_arg_regular_fn", "fn f(a):\n    return a\ngran:\n    print(f(a: 42))\n"),
     ("invalid_hex_literal", "gran:\n    var x = 0x\n    print(x)\n"),
     ("ffi_wrong_arity", 'extern "kernel32.dll" fn GetCurrentProcessId() -> u32\ngran:\n    print(GetCurrentProcessId(1))\n'),
+    ("let_immutable", "gran:\n    let x = 10\n    x = 20\n"),
+    ("type_mismatch_var", 'gran:\n    let x: int = "bonjour"\n    print(x)\n'),
+    ("type_mismatch_fn_arg", 'fn f(n: int) -> int:\n    return n + 1\ngran:\n    print(f("oops"))\n'),
+    ("type_mismatch_fn_ret", 'fn f() -> int:\n    return "mauvais"\ngran:\n    print(f())\n'),
+    ("match_non_exhaustive_opt", "gran:\n    let o: Option = Some(1)\n    match o:\n        Some(v) => print(v)\n"),
+    ("match_non_exhaustive_res", "gran:\n    let r: Result = Ok(1)\n    match r:\n        Ok(v) => print(v)\n"),
+    ("trait_missing_method", "struct A { x: int }\ntrait T:\n    fn foo(self) -> int\n    fn bar(self) -> int\nimpl T for A:\n    fn foo(self) -> int:\n        return self.x\ngran:\n    print(1)\n"),
+    ("trait_bound_violation", "struct A { x: int }\ntrait T:\n    fn foo(self) -> int\nfn use_t(t: T) -> int:\n    return t.foo()\ngran:\n    print(use_t(A(1)))\n"),
+    ("try_outside_fn", "gran:\n    let x = Some(1)?\n    print(x)\n"),
+    ("return_in_defer", "fn f():\n    defer:\n        return 1\ngran:\n    f()\n"),
 ]
 
 

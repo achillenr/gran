@@ -106,31 +106,53 @@ fn emit_store_local(buf, env, name, src_reg):
     else:
         emit_mov_mr(buf, reg_rbp(), -env["locals"][name], src_reg)
 
-// Gestion propre des portees lexicales + allocateur de registres (RBX/RSI/RDI/R14)
+// Gestion propre des portees lexicales + defer LIFO + allocateur de registres (RBX/RSI/RDI/R14)
 fn env_push_scope(env):
     env["scopes"].add({
         "vars": [],
+        "defers": [],
         "declared": {},
         "saved_locals": {},
         "saved_consts": {},
         "saved_types": {},
+        "saved_stypes": {},
         "saved_regs": {},
         "alloc_regs": {},
         "had_local": {}
     })
+
+fn emit_scope_defers(buf, frame, env, ctx):
+    var defs = frame["defers"]
+    if defs == null or defs.length() == 0:
+        return
+    var prev_in_def = env["in_defer"]
+    env["in_defer"] = true
+    var di = defs.length() - 1
+    while di >= 0:
+        var dbody = defs[di]
+        env_push_scope(env)
+        var dsi = 0
+        while dsi < dbody.length():
+            compile_stmt(buf, dbody[dsi], env, ctx)
+            dsi += 1
+        env_pop_scope(buf, env, ctx)
+        di -= 1
+    env["in_defer"] = prev_in_def
 
 fn emit_scope_release_only(buf, frame, ctx):
     var vars = frame["vars"]
     var i = vars.length() - 1
     while i >= 0:
         var b = vars[i]
-        emit_load_binding(buf, b, reg_rcx())
-        emit_inline_release_rcx(buf, ctx)
+        if b["is_scalar"] != true:
+            emit_load_binding(buf, b, reg_rcx())
+            emit_inline_release_rcx(buf, ctx)
         i -= 1
 
 fn env_pop_scope(buf, env, ctx):
     var idx = env["scopes"].length() - 1
     var frame = env["scopes"][idx]
+    emit_scope_defers(buf, frame, env, ctx)
     emit_scope_release_only(buf, frame, ctx)
     var vars = frame["vars"]
     var i = vars.length() - 1
@@ -144,6 +166,11 @@ fn env_pop_scope(buf, env, ctx):
                 env["locals"][vname] = frame["saved_locals"][vname]
                 env["consts"][vname] = frame["saved_consts"][vname]
                 env["var_types"][vname] = frame["saved_types"][vname]
+                if env["static_types"] != null:
+                    if frame["saved_stypes"][vname] != null:
+                        env["static_types"][vname] = frame["saved_stypes"][vname]
+                    else:
+                        env["static_types"].remove(vname)
                 if frame["saved_regs"][vname] != null:
                     env["reg_vars"][vname] = frame["saved_regs"][vname]
                 else:
@@ -152,6 +179,8 @@ fn env_pop_scope(buf, env, ctx):
                 env["locals"].remove(vname)
                 env["consts"].remove(vname)
                 env["var_types"].remove(vname)
+                if env["static_types"] != null:
+                    env["static_types"].remove(vname)
                 env["reg_vars"].remove(vname)
         i -= 1
     env["scopes"].remove(idx)
@@ -159,7 +188,9 @@ fn env_pop_scope(buf, env, ctx):
 fn emit_cleanup_scopes_from(buf, start_depth, env, ctx):
     var si = env["scopes"].length() - 1
     while si >= start_depth:
-        emit_scope_release_only(buf, env["scopes"][si], ctx)
+        var fr = env["scopes"][si]
+        emit_scope_defers(buf, fr, env, ctx)
+        emit_scope_release_only(buf, fr, ctx)
         si -= 1
 
 fn emit_cleanup_scopes_from_keep_rax(buf, start_depth, env, ctx):
@@ -186,6 +217,8 @@ fn env_declare_local(env, name, is_const, vtype, ln, ctx):
         frame["saved_locals"][name] = env["locals"][name]
         frame["saved_consts"][name] = env["consts"][name]
         frame["saved_types"][name] = env["var_types"][name]
+        if env["static_types"] != null:
+            frame["saved_stypes"][name] = env["static_types"][name]
         frame["saved_regs"][name] = env["reg_vars"][name]
     var b_reg = null
     var b_slot = -1
@@ -211,9 +244,40 @@ fn env_declare_local(env, name, is_const, vtype, ln, ctx):
         env["var_types"][name] = vtype
     else:
         env["var_types"].remove(name)
-    var binding = { "name": name, "reg": b_reg, "slot": b_slot }
+    var binding = { "name": name, "reg": b_reg, "slot": b_slot, "is_scalar": false }
     frame["vars"].add(binding)
     return binding
+
+fn cg_static_scalar_type(expr, env, ctx):
+    if expr == null: return null
+    var k = expr["kind"]
+    if k == "LiteralNumber" and int_str_fits_int48(expr["val"]): return "int"
+    if k == "LiteralFloat": return "float"
+    if k == "LiteralBool": return "bool"
+    if k == "Identifier":
+        var nm = expr["name"]
+        if env["locals"][nm] != null and env["static_types"] != null:
+            var st = env["static_types"][nm]
+            if st == "int" or st == "float" or st == "bool":
+                return st
+        return null
+    if k == "BinaryOp":
+        var op = expr["op"]
+        if op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">=" or op == "and" or op == "or":
+            return "bool"
+        if op == "&" or op == "|" or op == "^" or op == "<<" or op == ">>":
+            return "int"
+        var lt = cg_static_scalar_type(expr["left"], env, ctx)
+        var rt = cg_static_scalar_type(expr["right"], env, ctx)
+        if lt == "float" and rt == "float":
+            if op == "+" or op == "-" or op == "*" or op == "/":
+                return "float"
+        return null
+    if k == "CallExpr" and expr["callee"]["kind"] == "Identifier" and ctx["fn_ret_types"] != null:
+        var r = ctx["fn_ret_types"][expr["callee"]["name"]]
+        if r == "int" or r == "float" or r == "bool":
+            return r
+    return null
 
 // Collecte les noms de variables mutees par AssignStmt / CompoundAssignStmt (flow-sensitivity sans .keys())
 fn collect_mutated_vars(stmts, out):
@@ -231,8 +295,14 @@ fn collect_mutated_vars(stmts, out):
         elif k == "IfStmt":
             collect_mutated_vars(st["then"], out)
             collect_mutated_vars(st["else"], out)
-        elif k == "WhileStmt" or k == "ForInStmt":
+        elif k == "WhileStmt" or k == "ForInStmt" or k == "DeferStmt":
             collect_mutated_vars(st["body"], out)
+        elif k == "MatchStmt":
+            var ma = st["arms"]
+            var mai = 0
+            while mai < ma.length():
+                collect_mutated_vars(ma[mai]["body"], out)
+                mai += 1
         i += 1
 
 fn reject_named_args(arg_list, desc, ln, ctx):
@@ -1109,10 +1179,18 @@ fn compile_expr(buf, expr, env, ctx):
 
     if k == "Identifier":
         var name = expr["name"]
+        if name == "None":
+            emit_mov_ri32(buf, reg_rcx(), 2)
+            emit_xor_rr(buf, reg_rdx(), reg_rdx())
+            emit_call_rt(buf, ctx, "rt_variant_new")
+            return
         var slot = env["locals"][name]
         if slot != null:
             emit_load_local(buf, env, name, reg_rax())
-            emit_inline_retain_reg(buf, reg_rax(), ctx)
+            var st_id = null
+            if env["static_types"] != null: st_id = env["static_types"][name]
+            if st_id != "int" and st_id != "float" and st_id != "bool":
+                emit_inline_retain_reg(buf, reg_rax(), ctx)
             return
         if ctx["globals"][name] != null:
             var gidx = ctx["globals"][name]
@@ -1220,6 +1298,62 @@ fn compile_expr(buf, expr, env, ctx):
 
         var left = expr["left"]
         var right = expr["right"]
+
+        // Codegen specialise sans verification de tag si les deux operandes sont statiquement types !
+        var sl_t = cg_static_scalar_type(left, env, ctx)
+        var sr_t = cg_static_scalar_type(right, env, ctx)
+        if sl_t == "int" and sr_t == "int" and (op == "<" or op == "<=" or op == ">" or op == ">=" or op == "==" or op == "!="):
+            compile_expr(buf, left, env, ctx)
+            var t_si = env_alloc_temp(env)
+            emit_mov_mr(buf, reg_rbp(), -t_si, reg_rax())
+            compile_expr(buf, right, env, ctx)
+            emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_si)
+            env_free_temp(env, t_si)
+            emit_cmp_rr(buf, reg_rcx(), reg_rax())
+            if op == "<": emit_setcc_al(buf, set_l())
+            elif op == "<=": emit_setcc_al(buf, set_le())
+            elif op == ">": emit_setcc_al(buf, set_g())
+            elif op == ">=": emit_setcc_al(buf, set_ge())
+            elif op == "==": emit_setcc_al(buf, set_e())
+            else: emit_setcc_al(buf, set_ne())
+            emit_movzx_rax_al(buf)
+            emit_shl_ri(buf, reg_rax(), 2)
+            emit_or_ri(buf, reg_rax(), 2)
+            return
+        if sl_t == "float" and sr_t == "float" and (op == "+" or op == "-" or op == "*" or op == "/"):
+            compile_expr(buf, left, env, ctx)
+            var t_sf = env_alloc_temp(env)
+            emit_mov_mr(buf, reg_rbp(), -t_sf, reg_rax())
+            compile_expr(buf, right, env, ctx)
+            emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_sf)
+            env_free_temp(env, t_sf)
+            emit_load_dbl_bias(buf, reg_r11())
+            emit_sub_rr(buf, reg_rax(), reg_r11())
+            if op == "/":
+                emit_mov_rr(buf, reg_r10(), reg_rax())
+                emit_shl_ri(buf, reg_r10(), 1)
+                emit_test_rr(buf, reg_r10(), reg_r10())
+                var jz_sf_div0 = emit_jcc_ph(buf, cond_je())
+                emit_movq_xmm_r(buf, xmm1(), reg_rax())
+                emit_sub_rr(buf, reg_rcx(), reg_r11())
+                emit_movq_xmm_r(buf, xmm0(), reg_rcx())
+                emit_divsd(buf, xmm0(), xmm1())
+                emit_movq_r_xmm(buf, reg_rax(), xmm0())
+                emit_add_rr(buf, reg_rax(), reg_r11())
+                var jmp_sf_d0 = emit_jmp_ph(buf)
+                patch_here(buf, jz_sf_div0)
+                emit_mov_rr(buf, reg_rax(), reg_r11()) // +0.0 NaN-boxe
+                patch_here(buf, jmp_sf_d0)
+            else:
+                emit_sub_rr(buf, reg_rcx(), reg_r11())
+                emit_movq_xmm_r(buf, xmm0(), reg_rcx())
+                emit_movq_xmm_r(buf, xmm1(), reg_rax())
+                if op == "+": emit_addsd(buf, xmm0(), xmm1())
+                elif op == "-": emit_subsd(buf, xmm0(), xmm1())
+                else: emit_mulsd(buf, xmm0(), xmm1())
+                emit_movq_r_xmm(buf, reg_rax(), xmm0())
+                emit_add_rr(buf, reg_rax(), reg_r11())
+            return
 
         // Specialisation zero-spill : expr (+|-) imm_int (inline en boucle chaude, compact hors boucle)
         if (op == "+" or op == "-") and right["kind"] == "LiteralNumber" and int_str_fits_int48(right["val"]):
@@ -1364,6 +1498,42 @@ fn compile_expr(buf, expr, env, ctx):
             env_free_temp(env, t_dct)
         return
 
+    if k == "TryExpr":
+        if env["is_main"]:
+            cg_error(ctx, "Erreur [Ligne " + str(ln) + "] : Operateur '?' interdit au niveau principal")
+            emit_xor_rr(buf, reg_rax(), reg_rax())
+            return
+        compile_expr(buf, expr["expr"], env, ctx)
+        var t_try = env_alloc_temp(env)
+        emit_mov_mr(buf, reg_rbp(), -t_try, reg_rax())
+        var try_nh = emit_jcc_not_heap(buf, reg_rax(), reg_r10())
+        emit_cmp_mi(buf, reg_rax(), 8, -4) // GranVariant
+        var jne_try_nv = emit_jcc_ph(buf, cond_jne())
+        emit_mov_rm(buf, reg_r10(), reg_rax(), 16) // tag
+        emit_cmp_ri(buf, reg_r10(), 1) // Some
+        var je_try_ok = emit_jcc_ph(buf, cond_je())
+        emit_cmp_ri(buf, reg_r10(), 3) // Ok
+        var je_try_ok2 = emit_jcc_ph(buf, cond_je())
+        // None (2) ou Err (4) : propagation immediate (rax est deja OWNED +1 !)
+        emit_cleanup_scopes_from_keep_rax(buf, 0, env, ctx)
+        emit_fn_epilogue(buf, env)
+        // Some / Ok : extraire et retenir payload, puis liberer le variant
+        patch_here(buf, je_try_ok)
+        patch_here(buf, je_try_ok2)
+        emit_mov_rm(buf, reg_rax(), reg_rax(), 24)
+        emit_inline_retain_reg(buf, reg_rax(), ctx)
+        emit_release_temp_keep_rax(buf, t_try, false, env, ctx)
+        var jmp_try_done = emit_jmp_ph(buf)
+        patch_jmps(buf, try_nh)
+        patch_here(buf, jne_try_nv)
+        patch_here(buf, jmp_try_done)
+        env_free_temp(env, t_try)
+        return
+
+    if k == "MatchExpr":
+        emit_match_common(buf, expr["expr"], expr["arms"], true, ln, env, ctx)
+        return
+
     if k == "IndexExpr":
         emit_rt_call_args(buf, [expr["target"], expr["index"]], "rt_index_get", env, ctx)
         return
@@ -1432,8 +1602,8 @@ fn compile_expr(buf, expr, env, ctx):
             emit_win64_call(buf, method_args, target_fn, null, env, ctx)
             return
 
-        // 2. Methodes natives des conteneurs/chaines (avec dispatch dynamique si surcharge + check arity!)
-        var is_builtin_m = (method == "length" or method == "first" or method == "last" or method == "add" or method == "remove" or method == "contains" or method == "replace" or method == "to_upper" or method == "to_lower" or method == "trim" or method == "split" or method == "join" or method == "keys" or method == "values")
+        // 2. Methodes natives des conteneurs/chaines/variants (avec dispatch dynamique si surcharge + check arity!)
+        var is_builtin_m = (method == "length" or method == "first" or method == "last" or method == "add" or method == "remove" or method == "contains" or method == "replace" or method == "to_upper" or method == "to_lower" or method == "trim" or method == "split" or method == "join" or method == "keys" or method == "values" or method == "is_some" or method == "is_none" or method == "is_ok" or method == "is_err" or method == "unwrap" or method == "unwrap_or")
         var mcands = ctx["method_dispatch"][method]
 
         if is_builtin_m:
@@ -1447,6 +1617,14 @@ fn compile_expr(buf, expr, env, ctx):
             elif method == "trim": builtin_rt = "rt_str_trim"
             elif method == "keys": builtin_rt = "rt_dict_keys"
             elif method == "values": builtin_rt = "rt_dict_values"
+            elif method == "is_some": builtin_rt = "rt_variant_is_some"
+            elif method == "is_none": builtin_rt = "rt_variant_is_none"
+            elif method == "is_ok": builtin_rt = "rt_variant_is_ok"
+            elif method == "is_err": builtin_rt = "rt_variant_is_err"
+            elif method == "unwrap": builtin_rt = "rt_variant_unwrap"
+            elif method == "unwrap_or":
+                builtin_exp_argc = 1
+                builtin_rt = "rt_variant_unwrap_or"
             elif method == "add":
                 builtin_exp_argc = 1
                 builtin_rt = "rt_list_add"
@@ -1727,6 +1905,30 @@ fn compile_expr(buf, expr, env, ctx):
             return
 
         // 2. Builtins natifs (avec verification d'arite + zero shadow space violation + liberation temps !)
+        if fn_name == "Some" or fn_name == "Ok" or fn_name == "Err":
+            if check_arity(ctx, fn_name, argc, 1, ln):
+                var vtag = 1
+                if fn_name == "Ok": vtag = 3
+                elif fn_name == "Err": vtag = 4
+                compile_expr(buf, cargs[0], env, ctx)
+                var s_v = is_scalar_expr(cargs[0], ctx)
+                var t_v = -1
+                if not s_v:
+                    t_v = env_alloc_temp(env)
+                    emit_mov_mr(buf, reg_rbp(), -t_v, reg_rax())
+                emit_mov_rr(buf, reg_rdx(), reg_rax())
+                emit_mov_ri32(buf, reg_rcx(), vtag)
+                emit_call_rt(buf, ctx, "rt_variant_new")
+                if t_v >= 0:
+                    emit_release_temp_keep_rax(buf, t_v, false, env, ctx)
+                    env_free_temp(env, t_v)
+            return
+        if fn_name == "None":
+            if check_arity(ctx, "None", argc, 0, ln):
+                emit_mov_ri32(buf, reg_rcx(), 2)
+                emit_xor_rr(buf, reg_rdx(), reg_rdx())
+                emit_call_rt(buf, ctx, "rt_variant_new")
+            return
         if fn_name == "str":
             if check_arity(ctx, "str", argc, 1, ln): emit_rt_call_args(buf, cargs, "rt_to_str", env, ctx)
             return
@@ -1929,11 +2131,119 @@ fn infer_static_entity_type(expr, env, ctx):
         return ctx["global_types"][sname]
     return null
 
+// Emission unifiee pour MatchStmt et MatchExpr
+fn emit_match_common(buf, subj_expr, arms, is_expr, ln, env, ctx):
+    compile_expr(buf, subj_expr, env, ctx)
+    var t_subj = env_alloc_temp(env)
+    var s_subj = is_scalar_expr(subj_expr, ctx)
+    emit_mov_mr(buf, reg_rbp(), -t_subj, reg_rax())
+
+    var t_res = -1
+    if is_expr:
+        t_res = env_alloc_temp(env)
+        emit_xor_rr(buf, reg_rax(), reg_rax())
+        emit_mov_mr(buf, reg_rbp(), -t_res, reg_rax())
+
+    var end_jmps = []
+    var ai = 0
+    while ai < arms.length():
+        var arm = arms[ai]
+        var pk = arm["pat_kind"]
+        var aln = arm["line"]
+        var skip_jmps = []
+
+        if pk == "Wildcard":
+            // Correspond toujours
+            skip_jmps = []
+        elif pk == "Variant":
+            var vtag = arm["tag"]
+            emit_mov_rm(buf, reg_rax(), reg_rbp(), -t_subj)
+            var v_nh = emit_jcc_not_heap(buf, reg_rax(), reg_r10())
+            var nhi = 0
+            while nhi < v_nh.length():
+                skip_jmps.add(v_nh[nhi])
+                nhi += 1
+            emit_cmp_mi(buf, reg_rax(), 8, -4)
+            skip_jmps.add(emit_jcc_ph(buf, cond_jne()))
+            emit_cmp_mi(buf, reg_rax(), 16, vtag)
+            skip_jmps.add(emit_jcc_ph(buf, cond_jne()))
+        elif pk == "Enum":
+            var en = arm["enum_name"]
+            var em = arm["member"]
+            if ctx["enums"][en] == null or ctx["enums"][en][em] == null:
+                cg_error(ctx, "Erreur [Ligne " + str(aln) + "] : Motif enum inconnu '" + en + "." + em + "'")
+            else:
+                emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_subj)
+                emit_mov_int_lit(buf, reg_rdx(), ctx["enums"][en][em])
+                emit_call_rt(buf, ctx, "rt_eq")
+                emit_cmp_ri(buf, reg_rax(), 6)
+                skip_jmps.add(emit_jcc_ph(buf, cond_jne()))
+        elif pk == "Literal":
+            compile_expr(buf, arm["val_expr"], env, ctx)
+            var t_lit = env_alloc_temp(env)
+            var s_lit = is_scalar_expr(arm["val_expr"], ctx)
+            emit_mov_mr(buf, reg_rbp(), -t_lit, reg_rax())
+            emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_subj)
+            emit_mov_rr(buf, reg_rdx(), reg_rax())
+            emit_call_rt(buf, ctx, "rt_eq")
+            emit_release_temp_keep_rax(buf, t_lit, s_lit, env, ctx)
+            env_free_temp(env, t_lit)
+            emit_cmp_ri(buf, reg_rax(), 6)
+            skip_jmps.add(emit_jcc_ph(buf, cond_jne()))
+
+        env_push_scope(env)
+        if pk == "Variant" and arm["bind"] != null:
+            var bnd = env_declare_local(env, arm["bind"], true, null, aln, ctx)
+            emit_mov_rm(buf, reg_rax(), reg_rbp(), -t_subj)
+            emit_mov_rm(buf, reg_rax(), reg_rax(), 24) // payload
+            emit_inline_retain_reg(buf, reg_rax(), ctx)
+            if bnd != null:
+                emit_store_binding(buf, bnd, reg_rax())
+            else:
+                emit_mov_rr(buf, reg_rcx(), reg_rax())
+                emit_inline_release_rcx(buf, ctx)
+
+        if is_expr:
+            compile_expr(buf, arm["body_expr"], env, ctx)
+            emit_mov_mr(buf, reg_rbp(), -t_res, reg_rax())
+        else:
+            var bstmts = arm["body"]
+            var bi = 0
+            while bi < bstmts.length():
+                compile_stmt(buf, bstmts[bi], env, ctx)
+                bi += 1
+        env_pop_scope(buf, env, ctx)
+
+        end_jmps.add(emit_jmp_ph(buf))
+        patch_jmps(buf, skip_jmps)
+        ai += 1
+
+    patch_jmps(buf, end_jmps)
+    if is_expr:
+        emit_mov_rm(buf, reg_rax(), reg_rbp(), -t_res)
+        emit_release_temp_keep_rax(buf, t_subj, s_subj, env, ctx)
+        env_free_temp(env, t_res)
+    else:
+        emit_release_temp(buf, t_subj, s_subj, ctx)
+    env_free_temp(env, t_subj)
+
 fn compile_stmt(buf, stmt, env, ctx):
     var k = stmt["kind"]
     var ln = stmt["line"]
 
+    if k == "DeferStmt":
+        var cur_fr = env["scopes"][env["scopes"].length() - 1]
+        cur_fr["defers"].add(stmt["body"])
+        return
+
+    if k == "MatchStmt":
+        emit_match_common(buf, stmt["expr"], stmt["arms"], false, ln, env, ctx)
+        return
+
     if k == "BreakStmt":
+        if env["in_defer"] == true:
+            cg_error(ctx, "Erreur [Ligne " + str(ln) + "] : 'break' interdit dans un bloc 'defer'")
+            return
         if ctx["loop_depth"] <= 0:
             cg_error(ctx, "Erreur [Ligne " + str(ln) + "] : 'break' en dehors d'une boucle")
             return
@@ -1942,6 +2252,9 @@ fn compile_stmt(buf, stmt, env, ctx):
         return
 
     if k == "ContinueStmt":
+        if env["in_defer"] == true:
+            cg_error(ctx, "Erreur [Ligne " + str(ln) + "] : 'continue' interdit dans un bloc 'defer'")
+            return
         if ctx["loop_depth"] <= 0:
             cg_error(ctx, "Erreur [Ligne " + str(ln) + "] : 'continue' en dehors d'une boucle")
             return
@@ -1952,7 +2265,11 @@ fn compile_stmt(buf, stmt, env, ctx):
     if k == "VarDecl" or k == "ConstDecl":
         var name = stmt["name"]
         var is_c = (k == "ConstDecl")
+        var ann_raw = stmt["type_ann"]
+        var ann_norm = tc_norm_type(ann_raw)
         var vtype = infer_static_entity_type(stmt["init"], env, ctx)
+        if vtype == null and ctx["entities"][ann_norm] != null:
+            vtype = ann_norm
         if stmt["init"] != null:
             compile_expr(buf, stmt["init"], env, ctx)
         else:
@@ -1967,6 +2284,10 @@ fn compile_stmt(buf, stmt, env, ctx):
             return
         var bnd = env_declare_local(env, name, is_c, vtype, ln, ctx)
         if bnd != null:
+            if ann_norm == "int" or ann_norm == "float" or ann_norm == "bool":
+                bnd["is_scalar"] = true
+                if env["static_types"] != null:
+                    env["static_types"][name] = ann_norm
             emit_store_binding(buf, bnd, reg_rax())
         else:
             emit_mov_rr(buf, reg_rcx(), reg_rax())
@@ -1999,8 +2320,11 @@ fn compile_stmt(buf, stmt, env, ctx):
         if nt != null: env["var_types"][name] = nt
         else: env["var_types"].remove(name)
         compile_expr(buf, stmt["val"], env, ctx)
-        emit_load_local(buf, env, name, reg_rcx())
-        emit_inline_release_rcx_keep_rax(buf, env, ctx)
+        var ast_s = null
+        if env["static_types"] != null: ast_s = env["static_types"][name]
+        if ast_s != "int" and ast_s != "float" and ast_s != "bool":
+            emit_load_local(buf, env, name, reg_rcx())
+            emit_inline_release_rcx_keep_rax(buf, env, ctx)
         emit_store_local(buf, env, name, reg_rax())
         return
 
@@ -2560,6 +2884,9 @@ fn compile_stmt(buf, stmt, env, ctx):
         return
 
     if k == "ReturnStmt":
+        if env["in_defer"] == true:
+            cg_error(ctx, "Erreur [Ligne " + str(ln) + "] : 'return' interdit dans un bloc 'defer'")
+            return
         if env["is_main"]:
             if stmt["expr"] != null:
                 compile_expr(buf, stmt["expr"], env, ctx)
@@ -2757,6 +3084,15 @@ fn cg_scan_expr_weights(e, w, weights, names):
             cg_scan_expr_weights(ents[i4]["key"], w, weights, names)
             cg_scan_expr_weights(ents[i4]["val"], w, weights, names)
             i4 += 1
+    elif k == "TryExpr":
+        cg_scan_expr_weights(e["expr"], w, weights, names)
+    elif k == "MatchExpr":
+        cg_scan_expr_weights(e["expr"], w, weights, names)
+        var marms = e["arms"]
+        var mi2 = 0
+        while mi2 < marms.length():
+            cg_scan_expr_weights(marms[mi2]["body_expr"], w, weights, names)
+            mi2 += 1
 
 fn cg_scan_stmt_weights(stmts, w, weights, names, decl_count_box):
     if stmts == null: return
@@ -2807,6 +3143,17 @@ fn cg_scan_stmt_weights(stmts, w, weights, names, decl_count_box):
             cg_scan_expr_weights(st["iter"], w, weights, names)
             cg_add_weight(weights, names, st["var"], w_in2)
             cg_scan_stmt_weights(st["body"], w_in2, weights, names, decl_count_box)
+        elif k == "DeferStmt":
+            cg_scan_stmt_weights(st["body"], w, weights, names, decl_count_box)
+        elif k == "MatchStmt":
+            cg_scan_expr_weights(st["expr"], w, weights, names)
+            var ma = st["arms"]
+            var mai = 0
+            while mai < ma.length():
+                if ma[mai]["bind"] != null:
+                    decl_count_box[0] = decl_count_box[0] + 1
+                cg_scan_stmt_weights(ma[mai]["body"], w, weights, names, decl_count_box)
+                mai += 1
         i += 1
 
 fn compile_fn_decl(buf, stmt, ctx):
@@ -2874,7 +3221,9 @@ fn compile_fn_decl(buf, stmt, ctx):
         "max_slot": base_slot,
         "free_temps": [],
         "var_types": {},
+        "static_types": {},
         "consts": {},
+        "in_defer": false,
         "is_main": false,
         "in_top_level": false,
         "fn_name": fn_name,
@@ -2901,6 +3250,8 @@ fn compile_fn_decl(buf, stmt, ctx):
     write_u32(buf, 0)
     var prolog_size = buf.length() - fn_start
 
+    var ptypes_ann = stmt["param_types"]
+    if ptypes_ann == null: ptypes_ann = []
     var seen_params = {}
     var pi = 0
     while pi < params.length():
@@ -2910,27 +3261,36 @@ fn compile_fn_decl(buf, stmt, ctx):
             pi += 1
             continue
         seen_params[p_name] = true
+        var p_ann = null
+        if pi < ptypes_ann.length() and ptypes_ann[pi] != null:
+            p_ann = tc_norm_type(ptypes_ann[pi])
         var ptype = null
         if pi == 0 and stmt["entity"] != null:
             ptype = stmt["entity"]
+        elif p_ann != null and ctx["entities"][p_ann] != null:
+            ptype = p_ann
         var pbnd = env_declare_local(env, p_name, false, ptype, ln, ctx)
         if pbnd != null:
+            var is_p_scal = (p_ann == "int" or p_ann == "float" or p_ann == "bool")
+            if is_p_scal:
+                pbnd["is_scalar"] = true
+                env["static_types"][p_name] = p_ann
             env["param_bindings"].add(pbnd)
             if pi == 0:
                 emit_store_binding(buf, pbnd, reg_rcx())
-                emit_inline_retain_reg(buf, reg_rcx(), ctx)
+                if not is_p_scal: emit_inline_retain_reg(buf, reg_rcx(), ctx)
             elif pi == 1:
                 emit_store_binding(buf, pbnd, reg_rdx())
-                emit_inline_retain_reg(buf, reg_rdx(), ctx)
+                if not is_p_scal: emit_inline_retain_reg(buf, reg_rdx(), ctx)
             elif pi == 2:
                 emit_store_binding(buf, pbnd, reg_r8())
-                emit_inline_retain_reg(buf, reg_r8(), ctx)
+                if not is_p_scal: emit_inline_retain_reg(buf, reg_r8(), ctx)
             elif pi == 3:
                 emit_store_binding(buf, pbnd, reg_r9())
-                emit_inline_retain_reg(buf, reg_r9(), ctx)
+                if not is_p_scal: emit_inline_retain_reg(buf, reg_r9(), ctx)
             else:
                 emit_mov_rm(buf, reg_rax(), reg_rbp(), 48 + ((pi - 4) * 8))
-                emit_inline_retain_reg(buf, reg_rax(), ctx)
+                if not is_p_scal: emit_inline_retain_reg(buf, reg_rax(), ctx)
                 emit_store_binding(buf, pbnd, reg_rax())
         pi += 1
 

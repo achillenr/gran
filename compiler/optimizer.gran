@@ -176,6 +176,22 @@ fn opt_expr_ctx(expr, octx):
             di += 1
         return expr
 
+    if k == "TryExpr":
+        expr["expr"] = opt_expr_ctx(expr["expr"], octx)
+        return expr
+
+    if k == "MatchExpr":
+        expr["expr"] = opt_expr_ctx(expr["expr"], octx)
+        var marms = expr["arms"]
+        var mi2 = 0
+        while mi2 < marms.length():
+            var arm = marms[mi2]
+            if arm["pat_kind"] == "Literal":
+                arm["val_expr"] = opt_expr_ctx(arm["val_expr"], octx)
+            arm["body_expr"] = opt_expr_ctx(arm["body_expr"], octx)
+            mi2 += 1
+        return expr
+
     return expr
 
 fn opt_expr(expr):
@@ -206,6 +222,16 @@ fn opt_collect_local_names(stmts, out_map):
             opt_collect_local_names(st["else"], out_map)
         elif k == "WhileStmt":
             opt_collect_local_names(st["body"], out_map)
+        elif k == "DeferStmt":
+            opt_collect_local_names(st["body"], out_map)
+        elif k == "MatchStmt":
+            var ma = st["arms"]
+            var mai = 0
+            while mai < ma.length():
+                if ma[mai]["bind"] != null:
+                    out_map[ma[mai]["bind"]] = true
+                opt_collect_local_names(ma[mai]["body"], out_map)
+                mai += 1
         i += 1
 
 fn opt_stmt_list(stmts, is_top_level, octx):
@@ -297,6 +323,35 @@ fn opt_stmt_list(stmts, is_top_level, octx):
             st["iter"] = opt_expr_ctx(st["iter"], octx)
             st["body"] = opt_stmt_list(st["body"], false, octx)
             out.add(st)
+        elif k == "DeferStmt":
+            st["body"] = opt_stmt_list(st["body"], false, octx)
+            out.add(st)
+        elif k == "MatchStmt":
+            st["expr"] = opt_expr_ctx(st["expr"], octx)
+            var msa = st["arms"]
+            var msai = 0
+            while msai < msa.length():
+                if msa[msai]["pat_kind"] == "Literal":
+                    msa[msai]["val_expr"] = opt_expr_ctx(msa[msai]["val_expr"], octx)
+                msa[msai]["body"] = opt_stmt_list(msa[msai]["body"], false, octx)
+                msai += 1
+            out.add(st)
+        elif k == "ImplDecl":
+            var imeths = st["methods"]
+            if imeths != null:
+                var imi = 0
+                while imi < imeths.length():
+                    var shmi = {}
+                    var imps = imeths[imi]["params"]
+                    var impsi = 0
+                    while impsi < imps.length():
+                        shmi[imps[impsi]] = true
+                        impsi += 1
+                    opt_collect_local_names(imeths[imi]["body"], shmi)
+                    var im_octx = { "leaf_fns": octx["leaf_fns"], "consts": octx["consts"], "shadowed": shmi }
+                    imeths[imi]["body"] = opt_stmt_list(imeths[imi]["body"], false, im_octx)
+                    imi += 1
+            out.add(st)
         elif k == "FnDecl":
             var sh = {}
             var ps = st["params"]
@@ -377,6 +432,10 @@ fn is_scalar_expr(expr, ctx):
     if k == "BinaryOp":
         var op = expr["op"]
         if op == "-" or op == "*" or op == "/" or op == "%" or op == "&" or op == "|" or op == "^" or op == "<<" or op == ">>" or op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">=" or op == "and" or op == "or":
+            return true
+    if k == "MethodCall":
+        var mm = expr["method"]
+        if mm == "length" or mm == "contains" or mm == "is_some" or mm == "is_none" or mm == "is_ok" or mm == "is_err":
             return true
     if k == "CallExpr" and expr["callee"]["kind"] == "Identifier" and ctx != null:
         if ctx["void_fns"] != null and ctx["void_fns"][expr["callee"]["name"]] == true:
