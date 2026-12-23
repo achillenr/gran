@@ -186,7 +186,7 @@ fn stmts_has_value_return(stmts):
         i += 1
     return false
 
-fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, compiler_dir):
+fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, compiler_dir, release_mode, avx2_mode):
     var parse_errors = []
     var tokens = direct_tokenize(source_code, parse_errors)
     var stmts = direct_parse_program(tokens, parse_errors)
@@ -222,6 +222,9 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
         "rt_patches": [],
         "iat_patches": [],
         "fn_table": {},
+        "fn_raw_table": {},
+        "fn_raw_sigs": {},
+        "fn_raw_patches": [],
         "fn_arities": {},
         "fn_ret_types": {},
         "void_fns": {},
@@ -229,6 +232,8 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
         "extra_imports": [],
         "fn_patches": [],
         "fn_lea_patches": [],
+        "release_mode": release_mode == true,
+        "avx2_mode": avx2_mode == true,
         "entities": {},
         "entity_list": [],
         "field_dispatch": {},
@@ -354,6 +359,43 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
                 ctx["fn_ret_types"][gst["name"]] = tc_norm_type(gst["ret_type"])
             if not stmts_has_value_return(gst["body"]):
                 ctx["void_fns"][gst["name"]] = true
+            // Enregistrer point d'entree natif unboxed fn$raw si 100% type scalaire/buffer (0..4 args)
+            if gst["entity"] == null and gst["ret_type"] != null and gst["params"].length() <= 4:
+                var r_ret = tc_norm_type(gst["ret_type"])
+                if r_ret == "int" or r_ret == "float" or r_ret == "bool":
+                    var r_ptypes = gst["param_types"]
+                    if r_ptypes == null: r_ptypes = []
+                    var r_ok = (r_ptypes.length() == gst["params"].length())
+                    var r_norm_ps = []
+                    var r_muts = []
+                    if r_ok:
+                        collect_mutated_vars(gst["body"], r_muts)
+                    var r_mut_map = {}
+                    var rmi = 0
+                    while rmi < r_muts.length():
+                        r_mut_map[r_muts[rmi]] = true
+                        rmi += 1
+                    var r_seen_p = {}
+                    var rpi2 = 0
+                    while r_ok and rpi2 < r_ptypes.length():
+                        var pnm2 = gst["params"][rpi2]
+                        if r_seen_p[pnm2] == true:
+                            r_ok = false
+                        r_seen_p[pnm2] = true
+                        var ptn = tc_norm_type(r_ptypes[rpi2])
+                        if ptn == "int" or ptn == "float" or ptn == "bool":
+                            r_norm_ps.add(ptn)
+                        elif (ptn == "bytes" or ptn == "i64[]" or ptn == "f64[]") and r_mut_map[pnm2] != true:
+                            r_norm_ps.add(ptn)
+                        else:
+                            r_ok = false
+                        rpi2 += 1
+                    if r_ok:
+                        ctx["fn_raw_sigs"][gst["name"]] = {
+                            "param_types": r_norm_ps,
+                            "ret_type": r_ret,
+                            "ret_strict_i64": (gst["ret_type"] == "i64")
+                        }
         elif gst["kind"] == "ExternFnDecl":
             var ex_name = gst["name"]
             var ex_dll = gst["dll"]
@@ -454,6 +496,12 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
         "reg_vars": {},
         "free_regs": [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()],
         "saved_regs": [],
+        "xmm_vars": {},
+        "free_xmms": [xmm6(), xmm7(), xmm8(), xmm9(), xmm10(), xmm11()],
+        "saved_xmms": [],
+        "raw_int_vars": {},
+        "raw_float_vars": {},
+        "raw_ret_type": null,
         "hot_vars": {},
         "scopes": [],
         "next_slot": 8,
@@ -543,6 +591,19 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
             patch_u32(code_buf, cpos + 1, ftarget - (cpos + 5))
         fpi += 1
 
+    // 7b. Patcher les appels directs unboxed (fn_raw_patches)
+    var frpi = 0
+    while frpi < ctx["fn_raw_patches"].length():
+        var frp_item = ctx["fn_raw_patches"][frpi]
+        var rcpos = frp_item[0]
+        var rtname = frp_item[1]
+        var rtarget = ctx["fn_raw_table"][rtname]
+        if rtarget == null:
+            cg_error(ctx, "Erreur interne : fn$raw non definie : '" + rtname + "'")
+        else:
+            patch_u32(code_buf, rcpos + 1, rtarget - (rcpos + 5))
+        frpi += 1
+
     // 8. Patcher les pointeurs de fonctions (fn_lea_patches)
     var fli = 0
     while fli < ctx["fn_lea_patches"].length():
@@ -570,11 +631,13 @@ gran:
     print("==========================================================")
 
     if args.length() < 2:
-        print("Usage : gran_direct <source.gran> [-o <sortie.exe>]")
+        print("Usage : gran_direct <source.gran> [-o <sortie.exe>] [--release] [--avx2]")
         return 1
 
     var src_file = ""
     var out_file = ""
+    var release_mode = false
+    var avx2_mode = false
     var ai = 1
     while ai < args.length():
         if args[ai] == "-o":
@@ -583,6 +646,12 @@ gran:
                 return 1
             out_file = args[ai + 1]
             ai += 2
+        elif args[ai] == "--release":
+            release_mode = true
+            ai += 1
+        elif args[ai] == "--avx2":
+            avx2_mode = true
+            ai += 1
         else:
             if src_file == "":
                 src_file = args[ai]
@@ -609,7 +678,7 @@ gran:
     var compiler_dir = get_parent_dir(args[0])
 
     print("[2/3] Analyse semantique et emission machine x86-64...")
-    var ok = compile_gran_to_pe_direct(code, out_file, base_dir, src_file, compiler_dir)
+    var ok = compile_gran_to_pe_direct(code, out_file, base_dir, src_file, compiler_dir, release_mode, avx2_mode)
 
     if ok:
         print("[3/3] Binaire executable PE32+ genere directement :", out_file)

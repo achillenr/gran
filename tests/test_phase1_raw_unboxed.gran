@@ -1,0 +1,87 @@
+// ===================================================================
+// TEST PHASE 1 : XMM6..XMM11 Callee-Saved, fn$raw, i64/f64, SROA XMM
+// ===================================================================
+
+extern "kernel32.dll" fn qpc_t "QueryPerformanceCounter" (p: ptr) -> i32
+
+var failures = 0
+
+fn assert_eq(label, actual, expected):
+    if actual != expected:
+        print("FAIL:", label, "| got:", actual, "| expected:", expected)
+        failures += 1
+
+struct Vec3 { x: float, y: float, z: float }
+
+fn add_i64(a: i64, b: i64) -> i64:
+    return a + b
+
+fn mix_raw(a: int, b: float, c: bool, buf: f64[]) -> float:
+    let mut acc: float = b + float(a)
+    if c:
+        acc += buf[0]
+    return acc
+
+fn tco_raw_sum(n: int, acc: int) -> int:
+    if n <= 0:
+        return acc
+    return tco_raw_sum(n - 1, acc + n)
+
+// Verifie la preservation stricte de XMM6..XMM11 a travers appels Gran + appels Win32 FFI
+fn clobber_xmms(x: float) -> float:
+    let mut a: float = x + 1.0
+    let mut b: float = x + 2.0
+    let mut c: float = x + 3.0
+    let mut d: float = x + 4.0
+    let mut e: float = x + 5.0
+    let mut f: float = x + 6.0
+    return a + b + c + d + e + f
+
+fn test_xmm_preservation() -> float:
+    let x1: float = 10.5
+    let x2: float = 20.5
+    let x3: float = 30.5
+    let x4: float = 40.5
+    let x5: float = 50.5
+    let x6: float = 60.5
+    let sub: float = clobber_xmms(1.0) // 27.0
+    let tb: i64[] = i64_buf(1)
+    qpc_t(tb.ptr())
+    return x1 + x2 + x3 + x4 + x5 + x6 + sub // 213.0 + 27.0 = 240.0
+
+fn test_vec3_xmm_sroa() -> float:
+    let mut v: Vec3 = Vec3(1.0, 2.0, 3.0)
+    let mut w: Vec3 = v
+    v.x += 10.0
+    v.y = v.y * 5.0
+    v.z -= 1.0
+    // v = (11, 10, 2) -> sum 23.0; w = (1, 2, 3) -> sum 6.0
+    return v.x + v.y + v.z + w.x + w.y + w.z
+
+fn test_dyn_fn_ptr(f, x):
+    return f(x, 100)
+
+gran:
+    assert_eq("xmm_callee_saved_preserve", test_xmm_preservation(), 240.0)
+    assert_eq("vec3_xmm_sroa_copy", test_vec3_xmm_sroa(), 29.0)
+    assert_eq("tco_raw_sum_100k", tco_raw_sum(100000, 0), 5000050000)
+
+    let fb: f64[] = f64_buf(2)
+    fb[0] = 7.5
+    assert_eq("mix_raw_true", mix_raw(10, 2.5, true, fb), 20.0)
+    assert_eq("mix_raw_false", mix_raw(10, 2.5, false, fb), 12.5)
+
+    // Appel indirect dynamique sur une fonction fn$raw (via wrapper boxe !)
+    let fp = add_i64
+    assert_eq("fn_raw_via_dyn_ptr", test_dyn_fn_ptr(fp, 42), 142)
+
+    // sqrt inline : positif, zero, negatif (clamping 0.0 en mode normal)
+    let f9: float = 9.0
+    let fneg: float = -4.0
+    assert_eq("sqrt_inline_pos", sqrt(f9), 3.0)
+    assert_eq("sqrt_inline_neg", sqrt(fneg), 0.0)
+
+    if failures == 0:
+        print("ALL_PHASE1_RAW_TESTS_PASSED")
+    else:
+        print("PHASE1_RAW_TESTS_FAILED:", failures)

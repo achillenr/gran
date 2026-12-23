@@ -290,18 +290,32 @@ fn pe_patch_rdata_refs(code_buf, rdata_patches, text_rva, rdata_rva):
 
 // Emet un UNWIND_INFO Win64 x64 dans rdata_buf et retourne son offset dans .rdata
 // pushed_regs : liste de [end_off, reg_num] dans l'ordre d'execution du prologue (apres push rbp; mov rbp, rsp)
-fn pe_emit_unwind_info(rdata_buf, prolog_size, frame_size, pushed_regs):
+// saved_xmms  : optionnel, liste de [end_off, xmm_reg, rsp_off] (sauves par movapd [rsp+rsp_off], xmm_reg apres sub rsp)
+fn pe_emit_unwind_info(rdata_buf, prolog_size, frame_size, pushed_regs, saved_xmms, alloc_end_off):
     pad_to(rdata_buf, align_up(rdata_buf.length(), 4))
     var uw_off = rdata_buf.length()
 
+    var a_off = alloc_end_off
+    if a_off == null:
+        a_off = prolog_size
+
     // Construire les UNWIND_CODE en ordre inverse d'execution
     var codes = [] // liste de u16
+    if saved_xmms != null:
+        var xi = saved_xmms.length() - 1
+        while xi >= 0:
+            var sx = saved_xmms[xi]
+            // UWOP_SAVE_XMM128 (8), info = xmm_reg, slot suivant = rsp_off / 16
+            codes.add(sx[0] + ((sx[1] * 16 + 8) * 256))
+            codes.add(floor(sx[2] / 16))
+            xi -= 1
+
     if frame_size > 0:
         if frame_size <= 128:
             var alloc_info = floor(frame_size / 8) - 1
-            codes.add(prolog_size + ((alloc_info * 16 + 2) * 256)) // UWOP_ALLOC_SMALL (2)
+            codes.add(a_off + ((alloc_info * 16 + 2) * 256)) // UWOP_ALLOC_SMALL (2)
         else:
-            codes.add(prolog_size + (1 * 256)) // UWOP_ALLOC_LARGE (1), info=0
+            codes.add(a_off + (1 * 256)) // UWOP_ALLOC_LARGE (1), info=0
             codes.add(floor(frame_size / 8))
 
     var ri = pushed_regs.length() - 1
@@ -356,7 +370,7 @@ fn build_pe_executable(output_filename, text_bytes, rdata_bytes, rdata_patches, 
     var pei = 0
     while pei < pdata_entries.length():
         var ent = pdata_entries[pei]
-        var uw_off = pe_emit_unwind_info(rdata_bytes, ent["prolog_size"], ent["frame_size"], ent["pushed_regs"])
+        var uw_off = pe_emit_unwind_info(rdata_bytes, ent["prolog_size"], ent["frame_size"], ent["pushed_regs"], ent["saved_xmms"], ent["alloc_end_off"])
         write_u32(pdata_bytes, TEXT_RVA + ent["begin_off"])
         write_u32(pdata_bytes, TEXT_RVA + ent["end_off"])
         write_u32(pdata_bytes, RDATA_RVA + uw_off)

@@ -67,6 +67,8 @@ def compile_source_to_exe(
     source: Optional[str],
     output_exe_path: str,
     source_path: Optional[str] = None,
+    release: bool = False,
+    avx2: bool = False,
 ) -> str:
     """Compile un code source Gran en exécutable PE32+ x86-64 pur machine via gran_direct.exe."""
     direct_compiler = _find_direct_compiler()
@@ -82,6 +84,10 @@ def compile_source_to_exe(
 
     try:
         cmd = [str(direct_compiler), src_file, "-o", output_exe_path]
+        if release:
+            cmd.append("--release")
+        if avx2:
+            cmd.append("--avx2")
         res = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
         if res.returncode != 0:
             err_msg = res.stderr.strip() if res.stderr else res.stdout.strip()
@@ -108,6 +114,8 @@ def cmd_compile(args):
             None,
             str(output_exe),
             source_path=str(input_path.resolve()),
+            release=getattr(args, "release", False),
+            avx2=getattr(args, "avx2", False),
         )
         print(f"[OK] Binaire exécutable PE32+ généré directement (100% Gran pur machine) : {exe_path}")
     except CompilerError as e:
@@ -294,6 +302,8 @@ def main():
     compile_parser = subparsers.add_parser("compile", help="Compiler un fichier .gran en exécutable Windows (.exe)")
     compile_parser.add_argument("input_file", help="Chemin du fichier source .gran")
     compile_parser.add_argument("-o", "--output", help="Chemin du fichier .exe de sortie")
+    compile_parser.add_argument("--release", action="store_true", help="Activer les optimisations agressives (--release)")
+    compile_parser.add_argument("--avx2", action="store_true", help="Activer la vectorisation AVX2/FMA3")
     compile_parser.set_defaults(func=cmd_compile)
 
     repl_parser = subparsers.add_parser("repl", help="Lancer la boucle interactive REPL Gran")

@@ -32,6 +32,7 @@ NATIVE_TESTS = [
     "tests/test_rust_features.gran",
     "tests/test_lowlevel_memory.gran",
     "tests/test_v22_edge_cases.gran",
+    "tests/test_phase1_raw_unboxed.gran",
 ]
 
 CLI_EXAMPLES = [

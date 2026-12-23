@@ -97,6 +97,18 @@ fn xmm0(): return 0
 fn xmm1(): return 1
 fn xmm2(): return 2
 fn xmm3(): return 3
+fn xmm4(): return 4
+fn xmm5(): return 5
+fn xmm6(): return 6
+fn xmm7(): return 7
+fn xmm8(): return 8
+fn xmm9(): return 9
+fn xmm10(): return 10
+fn xmm11(): return 11
+fn xmm12(): return 12
+fn xmm13(): return 13
+fn xmm14(): return 14
+fn xmm15(): return 15
 
 // Jcc (0F 8x)
 fn cond_jo():  return 128
@@ -752,6 +764,108 @@ fn emit_ucomisd(buf, x1, x2):
     buf.add(15)
     buf.add(46) // 0F 2E
     buf.add(emit_modrm(3, x1, x2))
+
+fn emit_movsd_rr(buf, dst_x, src_x):
+    if dst_x == src_x:
+        return
+    buf.add(242) // 0xF2
+    emit_rex_rb(buf, 0, dst_x, src_x)
+    buf.add(15)
+    buf.add(16) // 0F 10
+    buf.add(emit_modrm(3, dst_x, src_x))
+
+fn emit_movsd_xm(buf, dst_x, base, disp):
+    buf.add(242) // 0xF2
+    emit_rex_rb(buf, 0, dst_x, base)
+    buf.add(15)
+    buf.add(16) // 0F 10
+    emit_mem_modrm(buf, dst_x, base, disp)
+
+fn emit_movsd_mx(buf, base, disp, src_x):
+    buf.add(242) // 0xF2
+    emit_rex_rb(buf, 0, src_x, base)
+    buf.add(15)
+    buf.add(17) // 0F 11
+    emit_mem_modrm(buf, src_x, base, disp)
+
+fn emit_movsd_xm_idx(buf, dst_x, base, index, scale, disp):
+    buf.add(242) // 0xF2
+    emit_rex_rxb(buf, 0, dst_x, index, base)
+    buf.add(15)
+    buf.add(16) // 0F 10
+    emit_idx_modrm(buf, dst_x, base, index, scale, disp)
+
+fn emit_movsd_mx_idx(buf, base, index, scale, disp, src_x):
+    buf.add(242) // 0xF2
+    emit_rex_rxb(buf, 0, src_x, index, base)
+    buf.add(15)
+    buf.add(17) // 0F 11
+    emit_idx_modrm(buf, src_x, base, index, scale, disp)
+
+fn emit_movapd_rr(buf, dst_x, src_x):
+    if dst_x == src_x:
+        return
+    buf.add(102) // 0x66
+    emit_rex_rb(buf, 0, dst_x, src_x)
+    buf.add(15)
+    buf.add(40) // 0F 28
+    buf.add(emit_modrm(3, dst_x, src_x))
+
+fn emit_movapd_xm(buf, dst_x, base, disp):
+    buf.add(102) // 0x66
+    emit_rex_rb(buf, 0, dst_x, base)
+    buf.add(15)
+    buf.add(40) // 0F 28
+    emit_mem_modrm(buf, dst_x, base, disp)
+
+fn emit_movapd_mx(buf, base, disp, src_x):
+    buf.add(102) // 0x66
+    emit_rex_rb(buf, 0, src_x, base)
+    buf.add(15)
+    buf.add(41) // 0F 29
+    emit_mem_modrm(buf, src_x, base, disp)
+
+fn emit_xorpd_rr(buf, dst_x, src_x):
+    buf.add(102) // 0x66
+    emit_rex_rb(buf, 0, dst_x, src_x)
+    buf.add(15)
+    buf.add(87) // 0F 57
+    buf.add(emit_modrm(3, dst_x, src_x))
+
+fn emit_addsd_xm(buf, dst_x, base, disp):
+    buf.add(242)
+    emit_rex_rb(buf, 0, dst_x, base)
+    buf.add(15)
+    buf.add(88) // 0F 58
+    emit_mem_modrm(buf, dst_x, base, disp)
+
+fn emit_subsd_xm(buf, dst_x, base, disp):
+    buf.add(242)
+    emit_rex_rb(buf, 0, dst_x, base)
+    buf.add(15)
+    buf.add(92) // 0F 5C
+    emit_mem_modrm(buf, dst_x, base, disp)
+
+fn emit_mulsd_xm(buf, dst_x, base, disp):
+    buf.add(242)
+    emit_rex_rb(buf, 0, dst_x, base)
+    buf.add(15)
+    buf.add(89) // 0F 59
+    emit_mem_modrm(buf, dst_x, base, disp)
+
+fn emit_divsd_xm(buf, dst_x, base, disp):
+    buf.add(242)
+    emit_rex_rb(buf, 0, dst_x, base)
+    buf.add(15)
+    buf.add(94) // 0F 5E
+    emit_mem_modrm(buf, dst_x, base, disp)
+
+fn emit_ucomisd_xm(buf, x1, base, disp):
+    buf.add(102)
+    emit_rex_rb(buf, 0, x1, base)
+    buf.add(15)
+    buf.add(46) // 0F 2E
+    emit_mem_modrm(buf, x1, base, disp)
 
 fn emit_fld_m64(buf, base, disp):
     emit_rex_rb(buf, 0, 0, base)
