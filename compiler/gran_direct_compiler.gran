@@ -156,6 +156,8 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
         "fn_table": {},
         "fn_arities": {},
         "void_fns": {},
+        "extern_fns": {},
+        "extra_imports": [],
         "fn_patches": [],
         "fn_lea_patches": [],
         "entities": {},
@@ -236,6 +238,20 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
             ctx["fn_arities"][gst["name"]] = gst["params"].length()
             if not stmts_has_value_return(gst["body"]):
                 ctx["void_fns"][gst["name"]] = true
+        elif gst["kind"] == "ExternFnDecl":
+            var ex_name = gst["name"]
+            var ex_dll = gst["dll"]
+            var ex_sym = gst["sym"]
+            var ex_key = "iat_ffi_" + pe_ascii_lower(ex_dll) + "_" + ex_sym
+            ctx["extern_fns"][ex_name] = {
+                "name": ex_name,
+                "dll": ex_dll,
+                "sym": ex_sym,
+                "iat_key": ex_key,
+                "param_types": gst["param_types"],
+                "ret_type": gst["ret_type"]
+            }
+            ctx["extra_imports"].add([ex_key, ex_dll, ex_sym])
         elif gst["kind"] == "VarDecl" or gst["kind"] == "ConstDecl":
             var gname = gst["name"]
             if ctx["globals"][gname] == null:
@@ -349,7 +365,7 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
             while bi < body.length():
                 compile_stmt(code_buf, body[bi], main_env, ctx)
                 bi += 1
-        elif sk != "FnDecl" and sk != "EntityDecl" and sk != "EnumDecl":
+        elif sk != "FnDecl" and sk != "EntityDecl" and sk != "EnumDecl" and sk != "ExternFnDecl":
             main_env["in_top_level"] = true
             compile_stmt(code_buf, st, main_env, ctx)
             main_env["in_top_level"] = false
@@ -421,7 +437,7 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
     if ctx["has_error"]:
         return false
 
-    return build_pe_executable(output_file, code_buf, ctx["rdata_buf"], ctx["rdata_patches"], ctx["pdata_entries"], ctx["iat_patches"])
+    return build_pe_executable(output_file, code_buf, ctx["rdata_buf"], ctx["rdata_patches"], ctx["pdata_entries"], ctx["iat_patches"], ctx["extra_imports"])
 
 // --- DRIVER CLI ---
 

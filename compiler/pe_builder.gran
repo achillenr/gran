@@ -57,8 +57,23 @@ fn pe_get_import_specs():
         }
     ]
 
-// Filtre les DLL et fonctions pour n'importer QUE les APIs reellement referencees (0 DLL GUI sur CLI!)
-fn pe_filter_import_specs(iat_patches):
+fn pe_ascii_lower(s):
+    var res = ""
+    var i = 0
+    var l = s.length()
+    while i < l:
+        var ch = s[i]
+        var o = ord(ch)
+        if o >= 65 and o <= 90:
+            res += chr(o + 32)
+        else:
+            res += ch
+        i += 1
+    return res
+
+// Filtre les DLL et fonctions pour n'importer QUE les APIs reellement referencees
+// + fusionne les imports FFI dynamiques `extern "dll" fn ...` (tries pour determinisme SHA-256!)
+fn pe_filter_import_specs(iat_patches, extra_imports):
     var used = {}
     var pi = 0
     while pi < iat_patches.length():
@@ -66,20 +81,49 @@ fn pe_filter_import_specs(iat_patches):
         pi += 1
 
     var all_specs = pe_get_import_specs()
-    var filtered = []
+    var dll_order = []
+    var dll_funcs = {}
+    var dll_seen = {}
+
     var di = 0
     while di < all_specs.length():
         var spec = all_specs[di]
+        var dname = pe_ascii_lower(spec["dll"])
         var funcs = spec["funcs"]
-        var kept = []
         var fi = 0
         while fi < funcs.length():
             if used[funcs[fi][0]] == true:
-                kept.add(funcs[fi])
+                if dll_funcs[dname] == null:
+                    dll_funcs[dname] = []
+                    dll_order.add(dname)
+                if dll_seen[funcs[fi][0]] != true:
+                    dll_seen[funcs[fi][0]] = true
+                    dll_funcs[dname].add(funcs[fi])
             fi += 1
-        if kept.length() > 0:
-            filtered.add({ "dll": spec["dll"], "funcs": kept })
         di += 1
+
+    // Fusionner les imports FFI externes references
+    if extra_imports != null:
+        var ei = 0
+        while ei < extra_imports.length():
+            var ex = extra_imports[ei] // [iat_key, dll_name, sym_name]
+            var ekey = ex[0]
+            if used[ekey] == true and dll_seen[ekey] != true:
+                dll_seen[ekey] = true
+                var edll = pe_ascii_lower(ex[1])
+                if dll_funcs[edll] == null:
+                    dll_funcs[edll] = []
+                    dll_order.add(edll)
+                dll_funcs[edll].add([ekey, ex[2]])
+            ei += 1
+
+    // Tri deterministe des DLLs externes (apres les DLLs builtins) pour Stage-2 == Stage-3
+    var filtered = []
+    var oi = 0
+    while oi < dll_order.length():
+        var dn = dll_order[oi]
+        filtered.add({ "dll": dn, "funcs": dll_funcs[dn] })
+        oi += 1
     return filtered
 
 // Construit la section .idata dynamiquement
@@ -273,7 +317,7 @@ fn pe_emit_unwind_info(rdata_buf, prolog_size, frame_size, pushed_regs):
 
 // Construit l'executable PE32+ complet (.text + .rdata + .pdata + .idata + .reloc)
 // ImageBase = 0x140000000 -> active reellement HIGH_ENTROPY_VA sous Windows 64-bit !
-fn build_pe_executable(output_filename, text_bytes, rdata_bytes, rdata_patches, pdata_entries, iat_patches):
+fn build_pe_executable(output_filename, text_bytes, rdata_bytes, rdata_patches, pdata_entries, iat_patches, extra_imports):
     var FILE_ALIGNMENT = 512
     var SECTION_ALIGNMENT = 4096
     var IMAGE_BASE_LOW = 1073741824 // 0x40000000
@@ -325,9 +369,9 @@ fn build_pe_executable(output_filename, text_bytes, rdata_bytes, rdata_patches, 
     if pdata_raw_size < FILE_ALIGNMENT:
         pdata_raw_size = FILE_ALIGNMENT
 
-    // .idata : uniquement les DLL/fonctions utilisees !
+    // .idata : uniquement les DLL/fonctions utilisees (+ FFI extern "dll" fn) !
     var IDATA_RVA = PDATA_RVA + pdata_virt_span
-    var active_specs = pe_filter_import_specs(iat_patches)
+    var active_specs = pe_filter_import_specs(iat_patches, extra_imports)
     var idata_info = pe_build_idata(IDATA_RVA, active_specs)
     var idata_bytes = idata_info["bytes"]
     var idata_len = idata_bytes.length()

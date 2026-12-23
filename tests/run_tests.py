@@ -27,6 +27,7 @@ NATIVE_TESTS = [
     "tests/test_types_and_floats.gran",
     "tests/test_stress_and_regressions.gran",
     "tests/test_audit_p0_p1_regressions.gran",
+    "tests/test_bitwise_and_ffi.gran",
 ]
 
 CLI_EXAMPLES = [
@@ -56,6 +57,8 @@ NEGATIVE_CASES = [
     ("duplicate_param", "fn dup(x, x):\n    return x\ngran:\n    print(dup(1, 2))\n"),
     ("same_scope_redecl", "gran:\n    var x = 1\n    var x = 2\n    print(x)\n"),
     ("named_arg_regular_fn", "fn f(a):\n    return a\ngran:\n    print(f(a: 42))\n"),
+    ("invalid_hex_literal", "gran:\n    var x = 0x\n    print(x)\n"),
+    ("ffi_wrong_arity", 'extern "kernel32.dll" fn GetCurrentProcessId() -> u32\ngran:\n    print(GetCurrentProcessId(1))\n'),
 ]
 
 

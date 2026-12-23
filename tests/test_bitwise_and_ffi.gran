@@ -1,0 +1,105 @@
+// ===================================================================
+// TEST BITWISE & FFI NATIF (Etape 3 - Roadmap B.2 + B.3)
+// Couvre :
+//  - Litteraux hexadecimaux 0x..., binaires 0b..., separateurs '_'
+//  - Operateurs &, |, ^, ~, <<, >> et affectations &=, |=, ^=, <<=, >>=
+//  - Precedence bitwise vs comparaisons (ex: (a & 1) == 0)
+//  - Gardes de decalage 0..47 et int48 signe
+//  - FFI natif Win64 : extern "dll" fn ... -> ... (u32, i32, int, float, cstr, alias symbole, >=5 args)
+// ===================================================================
+
+extern "kernel32.dll" fn GetCurrentProcessId() -> u32
+extern "kernel32.dll" fn MulDiv(nNumber: i32, nNumerator: i32, nDenominator: i32) -> i32
+extern "kernel32.dll" fn GetCommandLineA() -> cstr
+extern "msvcrt.dll" fn c_strlen "strlen" (s: cstr) -> int
+extern "msvcrt.dll" fn c_fabs "fabs" (x: float) -> float
+extern "msvcrt.dll" fn c_pow "pow" (x: float, y: float) -> float
+extern "msvcrt.dll" fn c_abs "abs" (x: i32) -> i32
+
+var failures = 0
+
+fn assert_eq(label, actual, expected):
+    if actual != expected:
+        print("FAIL:", label, "| got:", actual, "| expected:", expected)
+        failures += 1
+
+fn assert_true(label, cond):
+    if not cond:
+        print("FAIL:", label)
+        failures += 1
+
+gran:
+    // 1. Litteraux 0x, 0b et separateurs '_'
+    assert_eq("hex_ff", 0xFF, 255)
+    assert_eq("hex_sep", 0xDE_AD_BE_EF, 3735928559)
+    assert_eq("bin_basic", 0b1010_0101, 165)
+    assert_eq("dec_sep", 1_000_000, 1000000)
+
+    // 2. Operateurs &, |, ^, ~, <<, >>
+    assert_eq("bit_and", 0xF0 & 0x3C, 0x30)
+    assert_eq("bit_or", 0xF0 | 0x0F, 0xFF)
+    assert_eq("bit_xor", 0xAA ^ 0xFF, 0x55)
+    assert_eq("bit_not_0", ~0, -1)
+    assert_eq("bit_not_neg1", ~(-1), 0)
+    assert_eq("bit_not_42", ~42, -43)
+    assert_eq("bit_shl", 1 << 10, 1024)
+    assert_eq("bit_shl_32", 1 << 32, 4294967296)
+    assert_eq("bit_shr_pos", 1024 >> 3, 128)
+    assert_eq("bit_shr_neg", (-16) >> 2, -4)
+
+    // 3. Gardes de decalage hors bornes (pas de UB x86 modulo 64)
+    assert_eq("shl_neg_shift", 5 << (-1), 0)
+    assert_eq("shl_huge_shift", 1 << 64, 0)
+    assert_eq("shl_48", 1 << 48, 0)
+    assert_eq("shr_neg_shift", 100 >> (-1), 0)
+    assert_eq("shr_huge_pos", 100 >> 64, 0)
+    assert_eq("shr_huge_neg", (-100) >> 64, -1)
+
+    // 4. Precedence bitwise vs comparaisons (comme Rust/Python)
+    assert_true("prec_and_eq", (6 & 1 == 0))
+    assert_true("prec_or_eq", (4 | 2 == 6))
+    assert_true("prec_xor_shift", (1 << 3 ^ 2) == 10)
+
+    // 5. Affectations composees bitwise
+    var flags = 0b0001
+    flags |= 0b0100
+    assert_eq("or_eq", flags, 0b0101)
+    flags ^= 0b0111
+    assert_eq("xor_eq", flags, 0b0010)
+    flags <<= 4
+    assert_eq("shl_eq", flags, 0b0010_0000)
+    flags >>= 2
+    assert_eq("shr_eq", flags, 0b1000)
+    flags &= 0b1100
+    assert_eq("and_eq", flags, 0b1000)
+
+    // 6. FFI natif Win64 (kernel32.dll + msvcrt.dll)
+    var pid = GetCurrentProcessId()
+    assert_true("ffi_pid_positive", pid > 0)
+
+    assert_eq("ffi_muldiv", MulDiv(100, 3, 4), 75)
+    assert_eq("ffi_muldiv_neg", MulDiv(-50, 2, 5), -20)
+
+    var cmdline = GetCommandLineA()
+    assert_true("ffi_cmdline_nonempty", cmdline != null and cmdline.length() > 0)
+
+    assert_eq("ffi_strlen_ascii", c_strlen("Bonjour Gran!"), 13)
+    assert_eq("ffi_strlen_empty", c_strlen(""), 0)
+    assert_eq("ffi_abs_i32", c_abs(-12345), 12345)
+
+    // FFI flottant SSE2 (XMM0/XMM1)
+    assert_eq("ffi_fabs", c_fabs(-42.5), 42.5)
+    assert_eq("ffi_pow", c_pow(2.0, 10.0), 1024.0)
+
+    // Stress boucle FFI + ARC (zero fuite / zero corruption registres callee-saved)
+    var acc = 0
+    var i = 0
+    while i < 1000:
+        acc += c_strlen("abc")
+        i += 1
+    assert_eq("ffi_loop_stress", acc, 3000)
+
+    if failures == 0:
+        print("ALL_BITWISE_AND_FFI_TESTS_PASSED")
+    else:
+        print("BITWISE_AND_FFI_TESTS_FAILED:", failures)

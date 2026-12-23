@@ -463,6 +463,36 @@ fn emit_sar_ri(buf, dst, count):
     buf.add(emit_modrm(3, 7, dst))
     write_u8(buf, count)
 
+fn emit_mov_r32r32(buf, dst, src):
+    emit_rex_rb(buf, 0, src, dst)
+    buf.add(137) // 0x89 (32-bit zero-extending mov r32, r32)
+    buf.add(emit_modrm(3, src, dst))
+
+fn emit_movsxd_rr(buf, dst, src):
+    emit_rex_rb(buf, 1, dst, src)
+    buf.add(99) // 0x63 movsxd r64, r32
+    buf.add(emit_modrm(3, dst, src))
+
+fn emit_not_r(buf, dst):
+    emit_rex_rb(buf, 1, 0, dst)
+    buf.add(247) // 0xF7 /2
+    buf.add(emit_modrm(3, 2, dst))
+
+fn emit_shl_r_cl(buf, dst):
+    emit_rex_rb(buf, 1, 0, dst)
+    buf.add(211) // 0xD3 /4
+    buf.add(emit_modrm(3, 4, dst))
+
+fn emit_shr_r_cl(buf, dst):
+    emit_rex_rb(buf, 1, 0, dst)
+    buf.add(211) // 0xD3 /5
+    buf.add(emit_modrm(3, 5, dst))
+
+fn emit_sar_r_cl(buf, dst):
+    emit_rex_rb(buf, 1, 0, dst)
+    buf.add(211) // 0xD3 /7
+    buf.add(emit_modrm(3, 7, dst))
+
 fn emit_neg_r(buf, dst):
     emit_rex_rb(buf, 1, 0, dst)
     buf.add(247) // 0xF7 /3

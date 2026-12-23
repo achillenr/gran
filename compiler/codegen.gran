@@ -565,6 +565,11 @@ fn emit_binop_call(buf, op, ctx):
     elif op == "*": emit_call_rt(buf, ctx, "rt_mul")
     elif op == "/": emit_call_rt(buf, ctx, "rt_div")
     elif op == "%": emit_call_rt(buf, ctx, "rt_mod")
+    elif op == "&": emit_call_rt(buf, ctx, "rt_bitand")
+    elif op == "|": emit_call_rt(buf, ctx, "rt_bitor")
+    elif op == "^": emit_call_rt(buf, ctx, "rt_bitxor")
+    elif op == "<<": emit_call_rt(buf, ctx, "rt_shl")
+    elif op == ">>": emit_call_rt(buf, ctx, "rt_shr")
     elif op == "==": emit_call_rt(buf, ctx, "rt_eq")
     elif op == "!=": emit_call_rt(buf, ctx, "rt_neq")
     elif op == "<": emit_call_rt(buf, ctx, "rt_lt")
@@ -931,6 +936,143 @@ fn emit_rt_call_args(buf, arg_exprs, rt_name, env, ctx):
         env_free_temp(env, t_slots[fi])
         fi -= 1
 
+// Helper d'appel FFI natif Win64 (`extern "dll" fn ...`) : marshaling strict + ABI Win64 + zero leak
+fn emit_ffi_call(buf, ef, arg_exprs, ln, env, ctx):
+    var ptypes = ef["param_types"]
+    var argc = arg_exprs.length()
+    if not check_arity(ctx, ef["name"], argc, ptypes.length(), ln):
+        emit_xor_rr(buf, reg_rax(), reg_rax())
+        return
+
+    var t_vals = []
+    var t_scals = []
+    var t_raw = []
+    var i = 0
+    while i < argc:
+        compile_expr(buf, arg_exprs[i], env, ctx)
+        var tv = env_alloc_temp(env)
+        emit_mov_mr(buf, reg_rbp(), -tv, reg_rax())
+        t_vals.add(tv)
+        t_scals.add(is_scalar_expr(arg_exprs[i], ctx))
+        i += 1
+
+    i = 0
+    while i < argc:
+        var pt = ptypes[i]
+        var tr = env_alloc_temp(env)
+        if pt == "float" or pt == "f64":
+            emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_vals[i])
+            emit_call_rt(buf, ctx, "rt_to_double")
+            emit_mov_mr(buf, reg_rbp(), -tr, reg_rax())
+        elif pt == "bool":
+            emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_vals[i])
+            emit_call_rt(buf, ctx, "rt_is_truthy")
+            emit_mov_mr(buf, reg_rbp(), -tr, reg_rax())
+        elif pt == "cstr" or pt == "str" or pt == "string":
+            emit_mov_rm(buf, reg_rax(), reg_rbp(), -t_vals[i])
+            var nh_cs = emit_jcc_not_heap(buf, reg_rax(), reg_r10())
+            emit_cmp_mi(buf, reg_rax(), 8, -2)
+            var jne_cs = emit_jcc_ph(buf, cond_jne())
+            emit_lea_rm(buf, reg_rax(), reg_rax(), 24)
+            var jmp_cs_ok = emit_jmp_ph(buf)
+            patch_jmps(buf, nh_cs)
+            patch_here(buf, jne_cs)
+            emit_xor_rr(buf, reg_rax(), reg_rax())
+            patch_here(buf, jmp_cs_ok)
+            emit_mov_mr(buf, reg_rbp(), -tr, reg_rax())
+        else:
+            emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_vals[i])
+            emit_call_rt(buf, ctx, "rt_to_int")
+            emit_unbox_int(buf, reg_rax(), reg_r10())
+            if pt == "i32":
+                emit_movsxd_rr(buf, reg_rax(), reg_rax())
+            elif pt == "u32":
+                emit_mov_r32r32(buf, reg_rax(), reg_rax())
+            emit_mov_mr(buf, reg_rbp(), -tr, reg_rax())
+        t_raw.add(tr)
+        i += 1
+
+    var call_stack = 0
+    if argc > 4:
+        call_stack = align_up(32 + ((argc - 4) * 8), 16)
+        emit_sub_ri(buf, reg_rsp(), call_stack)
+        var si = 4
+        while si < argc:
+            emit_mov_rm(buf, reg_rax(), reg_rbp(), -t_raw[si])
+            emit_mov_mr(buf, reg_rsp(), 32 + ((si - 4) * 8), reg_rax())
+            si += 1
+
+    if argc >= 1:
+        emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_raw[0])
+        if ptypes[0] == "float" or ptypes[0] == "f64":
+            emit_movq_xmm_r(buf, xmm0(), reg_rcx())
+    if argc >= 2:
+        emit_mov_rm(buf, reg_rdx(), reg_rbp(), -t_raw[1])
+        if ptypes[1] == "float" or ptypes[1] == "f64":
+            emit_movq_xmm_r(buf, xmm1(), reg_rdx())
+    if argc >= 3:
+        emit_mov_rm(buf, reg_r8(), reg_rbp(), -t_raw[2])
+        if ptypes[2] == "float" or ptypes[2] == "f64":
+            emit_movq_xmm_r(buf, xmm2(), reg_r8())
+    if argc >= 4:
+        emit_mov_rm(buf, reg_r9(), reg_rbp(), -t_raw[3])
+        if ptypes[3] == "float" or ptypes[3] == "f64":
+            emit_movq_xmm_r(buf, xmm3(), reg_r9())
+
+    emit_call_iat(buf, ctx, ef["iat_key"])
+
+    if call_stack > 0:
+        emit_add_ri(buf, reg_rsp(), call_stack)
+
+    var rt = ef["ret_type"]
+    if rt == "void":
+        emit_xor_rr(buf, reg_rax(), reg_rax())
+    elif rt == "bool":
+        emit_test_r32r32(buf, reg_rax(), reg_rax())
+        emit_setcc_al(buf, set_ne())
+        emit_movzx_rax_al(buf)
+        emit_shl_ri(buf, reg_rax(), 2)
+        emit_or_ri(buf, reg_rax(), 2)
+    elif rt == "float" or rt == "f64":
+        emit_movq_r_xmm(buf, reg_rcx(), xmm0())
+        emit_call_rt(buf, ctx, "rt_float_new")
+    elif rt == "cstr" or rt == "str" or rt == "string":
+        emit_mov_rr(buf, reg_rcx(), reg_rax())
+        emit_call_rt(buf, ctx, "rt_cstr_to_str")
+    elif rt == "i32":
+        emit_movsxd_rr(buf, reg_rcx(), reg_rax())
+        emit_call_rt(buf, ctx, "rt_box_i64_safe")
+    elif rt == "u32":
+        emit_mov_r32r32(buf, reg_rcx(), reg_rax())
+        emit_call_rt(buf, ctx, "rt_box_i64_safe")
+    else:
+        emit_mov_rr(buf, reg_rcx(), reg_rax())
+        emit_call_rt(buf, ctx, "rt_box_i64_safe")
+
+    var need_r = false
+    var ri = 0
+    while ri < argc:
+        if not t_scals[ri]: need_r = true
+        ri += 1
+    if need_r:
+        var t_ret = env_alloc_temp(env)
+        emit_mov_mr(buf, reg_rbp(), -t_ret, reg_rax())
+        var rj = argc - 1
+        while rj >= 0:
+            emit_release_temp(buf, t_vals[rj], t_scals[rj], ctx)
+            rj -= 1
+        emit_mov_rm(buf, reg_rax(), reg_rbp(), -t_ret)
+        env_free_temp(env, t_ret)
+
+    var fi = argc - 1
+    while fi >= 0:
+        env_free_temp(env, t_raw[fi])
+        fi -= 1
+    fi = argc - 1
+    while fi >= 0:
+        env_free_temp(env, t_vals[fi])
+        fi -= 1
+
 // --- [1] COMPILATION DES EXPRESSIONS (retourne TOUJOURS une valeur OWNED +1 ou scalaire) ---
 
 fn compile_expr(buf, expr, env, ctx):
@@ -1026,6 +1168,9 @@ fn compile_expr(buf, expr, env, ctx):
             emit_xor_ri(buf, reg_rax(), 1)
             emit_shl_ri(buf, reg_rax(), 2)
             emit_or_ri(buf, reg_rax(), 2)
+        elif expr["op"] == "~":
+            emit_mov_rr(buf, reg_rcx(), reg_rax())
+            emit_call_rt(buf, ctx, "rt_bitnot")
         if t_opd >= 0:
             emit_release_temp_keep_rax(buf, t_opd, false, env, ctx)
             env_free_temp(env, t_opd)
@@ -1706,7 +1851,12 @@ fn compile_expr(buf, expr, env, ctx):
                 emit_xor_rr(buf, reg_rax(), reg_rax())
             return
 
-        // 3. Appel indirect via variable locale ou globale
+        // 3. Appel FFI natif (extern "dll" fn ...)
+        if fn_name != "" and ctx["extern_fns"][fn_name] != null:
+            emit_ffi_call(buf, ctx["extern_fns"][fn_name], cargs, ln, env, ctx)
+            return
+
+        // 4. Appel indirect via variable locale ou globale
         if fn_name != "" and (env["locals"][fn_name] != null or ctx["globals"][fn_name] != null):
             emit_win64_call(buf, cargs, null, callee, env, ctx)
             return

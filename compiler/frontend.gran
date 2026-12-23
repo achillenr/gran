@@ -6,6 +6,12 @@
 // ===================================================================
 
 fn is_digit(c): return c >= "0" and c <= "9"
+fn is_hex_digit(c): return (c >= "0" and c <= "9") or (c >= "a" and c <= "f") or (c >= "A" and c <= "F")
+fn hex_digit_val(c):
+    if c >= "0" and c <= "9": return ord(c) - 48
+    if c >= "a" and c <= "f": return ord(c) - 87
+    if c >= "A" and c <= "F": return ord(c) - 55
+    return -1
 fn is_alpha(c): return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or c == "_"
 fn is_alnum(c): return is_alpha(c) or is_digit(c)
 
@@ -146,6 +152,7 @@ fn direct_tokenize(source, errors):
             elif word == "entity": tokens.add({ "type": "ENTITY", "val": word, "line": line })
             elif word == "struct": tokens.add({ "type": "STRUCT", "val": word, "line": line })
             elif word == "enum": tokens.add({ "type": "ENUM", "val": word, "line": line })
+            elif word == "extern": tokens.add({ "type": "EXTERN", "val": word, "line": line })
             elif word == "import": tokens.add({ "type": "IMPORT", "val": word, "line": line })
             elif word == "break": tokens.add({ "type": "BREAK", "val": word, "line": line })
             elif word == "continue": tokens.add({ "type": "CONTINUE", "val": word, "line": line })
@@ -157,27 +164,58 @@ fn direct_tokenize(source, errors):
 
         elif is_digit(c):
             var start = pos
-            var is_float = false
-            while pos < len and is_digit(source[pos]):
-                pos += 1
-            if pos + 1 < len and source[pos] == "." and is_digit(source[pos + 1]):
-                is_float = true
-                pos += 1
-                while pos < len and is_digit(source[pos]):
+            if c == "0" and pos + 1 < len and (source[pos + 1] == "x" or source[pos + 1] == "X"):
+                pos += 2
+                var hval = 0
+                var hdigits = 0
+                while pos < len and (is_hex_digit(source[pos]) or source[pos] == "_"):
+                    if source[pos] != "_":
+                        hval = (hval * 16) + hex_digit_val(source[pos])
+                        hdigits += 1
                     pos += 1
-            if pos < len and (source[pos] == "e" or source[pos] == "E"):
-                var epos = pos + 1
-                if epos < len and (source[epos] == "+" or source[epos] == "-"):
-                    epos += 1
-                if epos < len and is_digit(source[epos]):
-                    is_float = true
-                    pos = epos
-                    while pos < len and is_digit(source[pos]):
-                        pos += 1
-            if is_float:
-                tokens.add({ "type": "FLOAT", "val": source[start:pos], "line": line })
+                if hdigits == 0:
+                    errors.add("Erreur lexicale [Ligne " + str(line) + "] : Litteral hexadecimal invalide")
+                tokens.add({ "type": "NUMBER", "val": str(hval), "line": line })
+            elif c == "0" and pos + 1 < len and (source[pos + 1] == "b" or source[pos + 1] == "B"):
+                pos += 2
+                var bval = 0
+                var bdigits = 0
+                while pos < len and (source[pos] == "0" or source[pos] == "1" or source[pos] == "_"):
+                    if source[pos] != "_":
+                        bval = (bval * 2) + (ord(source[pos]) - 48)
+                        bdigits += 1
+                    pos += 1
+                if bdigits == 0:
+                    errors.add("Erreur lexicale [Ligne " + str(line) + "] : Litteral binaire invalide")
+                tokens.add({ "type": "NUMBER", "val": str(bval), "line": line })
             else:
-                tokens.add({ "type": "NUMBER", "val": source[start:pos], "line": line })
+                var is_float = false
+                var num_clean = ""
+                while pos < len and (is_digit(source[pos]) or source[pos] == "_"):
+                    if source[pos] != "_": num_clean += source[pos]
+                    pos += 1
+                if pos + 1 < len and source[pos] == "." and is_digit(source[pos + 1]):
+                    is_float = true
+                    num_clean += "."
+                    pos += 1
+                    while pos < len and (is_digit(source[pos]) or source[pos] == "_"):
+                        if source[pos] != "_": num_clean += source[pos]
+                        pos += 1
+                if pos < len and (source[pos] == "e" or source[pos] == "E"):
+                    var epos = pos + 1
+                    if epos < len and (source[epos] == "+" or source[epos] == "-"):
+                        epos += 1
+                    if epos < len and is_digit(source[epos]):
+                        is_float = true
+                        num_clean += source[pos:epos]
+                        pos = epos
+                        while pos < len and (is_digit(source[pos]) or source[pos] == "_"):
+                            if source[pos] != "_": num_clean += source[pos]
+                            pos += 1
+                if is_float:
+                    tokens.add({ "type": "FLOAT", "val": num_clean, "line": line })
+                else:
+                    tokens.add({ "type": "NUMBER", "val": num_clean, "line": line })
 
         elif c == "\"" or c == "'":
             var qchar = c
@@ -212,6 +250,30 @@ fn direct_tokenize(source, errors):
                 errors.add("Erreur lexicale [Ligne " + str(start_line) + "] : Chaine de caracteres non fermee")
             tokens.add({ "type": "STRING", "val": str_val, "line": start_line })
 
+        elif c == "<" and pos + 2 < len and source[pos + 1] == "<" and source[pos + 2] == "=":
+            tokens.add({ "type": "SHL_EQ", "val": "<<=", "line": line })
+            pos += 3
+        elif c == ">" and pos + 2 < len and source[pos + 1] == ">" and source[pos + 2] == "=":
+            tokens.add({ "type": "SHR_EQ", "val": ">>=", "line": line })
+            pos += 3
+        elif c == "<" and pos + 1 < len and source[pos + 1] == "<":
+            tokens.add({ "type": "SHL", "val": "<<", "line": line })
+            pos += 2
+        elif c == ">" and pos + 1 < len and source[pos + 1] == ">":
+            tokens.add({ "type": "SHR", "val": ">>", "line": line })
+            pos += 2
+        elif c == "-" and pos + 1 < len and source[pos + 1] == ">":
+            tokens.add({ "type": "ARROW", "val": "->", "line": line })
+            pos += 2
+        elif c == "&" and pos + 1 < len and source[pos + 1] == "=":
+            tokens.add({ "type": "AMP_EQ", "val": "&=", "line": line })
+            pos += 2
+        elif c == "|" and pos + 1 < len and source[pos + 1] == "=":
+            tokens.add({ "type": "PIPE_EQ", "val": "|=", "line": line })
+            pos += 2
+        elif c == "^" and pos + 1 < len and source[pos + 1] == "=":
+            tokens.add({ "type": "CARET_EQ", "val": "^=", "line": line })
+            pos += 2
         elif c == "=" and pos + 1 < len and source[pos + 1] == "=":
             tokens.add({ "type": "EQ", "val": "==", "line": line })
             pos += 2
@@ -268,6 +330,18 @@ fn direct_tokenize(source, errors):
             pos += 1
         elif c == ">":
             tokens.add({ "type": "GT", "val": ">", "line": line })
+            pos += 1
+        elif c == "&":
+            tokens.add({ "type": "AMP", "val": "&", "line": line })
+            pos += 1
+        elif c == "|":
+            tokens.add({ "type": "PIPE", "val": "|", "line": line })
+            pos += 1
+        elif c == "^":
+            tokens.add({ "type": "CARET", "val": "^", "line": line })
+            pos += 1
+        elif c == "~":
+            tokens.add({ "type": "TILDE", "val": "~", "line": line })
             pos += 1
         elif c == "(":
             paren_depth += 1
@@ -500,6 +574,8 @@ fn dp_parse_unary(p):
         return { "kind": "UnaryOp", "op": "-", "operand": dp_parse_unary(p), "line": ln }
     if dp_match(p, "NOT"):
         return { "kind": "UnaryOp", "op": "not", "operand": dp_parse_unary(p), "line": ln }
+    if dp_match(p, "TILDE"):
+        return { "kind": "UnaryOp", "op": "~", "operand": dp_parse_unary(p), "line": ln }
     return dp_parse_calls(p)
 
 fn dp_parse_factor(p):
@@ -518,11 +594,43 @@ fn dp_parse_term(p):
         left = { "kind": "BinaryOp", "op": tok["val"], "left": left, "right": right, "line": tok["line"] }
     return left
 
-fn dp_parse_comparison(p):
+fn dp_parse_shift(p):
     var left = dp_parse_term(p)
-    while dp_check(p, "LT") or dp_check(p, "LTE") or dp_check(p, "GT") or dp_check(p, "GTE"):
+    while dp_check(p, "SHL") or dp_check(p, "SHR"):
         var tok = dp_adv(p)
         var right = dp_parse_term(p)
+        left = { "kind": "BinaryOp", "op": tok["val"], "left": left, "right": right, "line": tok["line"] }
+    return left
+
+fn dp_parse_bitand(p):
+    var left = dp_parse_shift(p)
+    while dp_check(p, "AMP"):
+        var tok = dp_adv(p)
+        var right = dp_parse_shift(p)
+        left = { "kind": "BinaryOp", "op": "&", "left": left, "right": right, "line": tok["line"] }
+    return left
+
+fn dp_parse_bitxor(p):
+    var left = dp_parse_bitand(p)
+    while dp_check(p, "CARET"):
+        var tok = dp_adv(p)
+        var right = dp_parse_bitand(p)
+        left = { "kind": "BinaryOp", "op": "^", "left": left, "right": right, "line": tok["line"] }
+    return left
+
+fn dp_parse_bitor(p):
+    var left = dp_parse_bitxor(p)
+    while dp_check(p, "PIPE"):
+        var tok = dp_adv(p)
+        var right = dp_parse_bitxor(p)
+        left = { "kind": "BinaryOp", "op": "|", "left": left, "right": right, "line": tok["line"] }
+    return left
+
+fn dp_parse_comparison(p):
+    var left = dp_parse_bitor(p)
+    while dp_check(p, "LT") or dp_check(p, "LTE") or dp_check(p, "GT") or dp_check(p, "GTE"):
+        var tok = dp_adv(p)
+        var right = dp_parse_bitor(p)
         left = { "kind": "BinaryOp", "op": tok["val"], "left": left, "right": right, "line": tok["line"] }
     return left
 
@@ -785,6 +893,47 @@ fn dp_parse_stmt(p):
     if dp_match(p, "ENUM"):
         return dp_parse_enum_decl(p)
 
+    if dp_match(p, "EXTERN"):
+        var dll_tok = dp_curr(p)
+        var dll_name = ""
+        if dp_match(p, "STRING"):
+            dll_name = dll_tok["val"]
+        else:
+            p["errors"].add("Erreur syntaxique [Ligne " + str(ln) + "] : Nom de DLL entre guillemets attendu apres 'extern'")
+        dp_expect(p, "FN", "'fn' attendu apres extern \"dll\"")
+        var ex_name = dp_adv(p)["val"]
+        var ex_sym = ex_name
+        if dp_check(p, "STRING"):
+            ex_sym = dp_adv(p)["val"]
+        dp_expect(p, "LPAREN", "'(' attendu apres le nom de fonction extern")
+        var ex_ptypes = []
+        if not dp_check(p, "RPAREN"):
+            var ptok = dp_adv(p)
+            var ptype = "int"
+            if dp_match(p, "COLON"):
+                ptype = dp_adv(p)["val"]
+            ex_ptypes.add(ptype)
+            while dp_match(p, "COMMA"):
+                if dp_check(p, "RPAREN"): break
+                var ptok2 = dp_adv(p)
+                var ptype2 = "int"
+                if dp_match(p, "COLON"):
+                    ptype2 = dp_adv(p)["val"]
+                ex_ptypes.add(ptype2)
+        dp_expect(p, "RPAREN", "')' attendu apres les parametres extern")
+        var ex_ret = "int"
+        if dp_match(p, "ARROW"):
+            ex_ret = dp_adv(p)["val"]
+        return {
+            "kind": "ExternFnDecl",
+            "dll": dll_name,
+            "name": ex_name,
+            "sym": ex_sym,
+            "param_types": ex_ptypes,
+            "ret_type": ex_ret,
+            "line": ln
+        }
+
     if dp_match(p, "GRAN_MAIN"):
         var body = dp_parse_block(p)
         return { "kind": "GranMain", "body": body, "line": ln }
@@ -813,6 +962,21 @@ fn dp_parse_stmt(p):
     if dp_match(p, "PERCENT_EQ"):
         dp_check_assign_target(p, expr, ln)
         return { "kind": "CompoundAssignStmt", "target": expr, "op": "%", "val": dp_parse_expr(p), "line": ln }
+    if dp_match(p, "AMP_EQ"):
+        dp_check_assign_target(p, expr, ln)
+        return { "kind": "CompoundAssignStmt", "target": expr, "op": "&", "val": dp_parse_expr(p), "line": ln }
+    if dp_match(p, "PIPE_EQ"):
+        dp_check_assign_target(p, expr, ln)
+        return { "kind": "CompoundAssignStmt", "target": expr, "op": "|", "val": dp_parse_expr(p), "line": ln }
+    if dp_match(p, "CARET_EQ"):
+        dp_check_assign_target(p, expr, ln)
+        return { "kind": "CompoundAssignStmt", "target": expr, "op": "^", "val": dp_parse_expr(p), "line": ln }
+    if dp_match(p, "SHL_EQ"):
+        dp_check_assign_target(p, expr, ln)
+        return { "kind": "CompoundAssignStmt", "target": expr, "op": "<<", "val": dp_parse_expr(p), "line": ln }
+    if dp_match(p, "SHR_EQ"):
+        dp_check_assign_target(p, expr, ln)
+        return { "kind": "CompoundAssignStmt", "target": expr, "op": ">>", "val": dp_parse_expr(p), "line": ln }
     if dp_match(p, "PLUS_PLUS"):
         dp_check_assign_target(p, expr, ln)
         return { "kind": "CompoundAssignStmt", "target": expr, "op": "+", "val": { "kind": "LiteralNumber", "val": "1", "line": ln }, "line": ln }
@@ -931,7 +1095,7 @@ fn expand_imports(stmts, imported_map, base_dir, compiler_dir, parse_errors):
                     while ri < rec_stmts.length():
                         var item = rec_stmts[ri]
                         var ik = item["kind"]
-                        if ik == "FnDecl" or ik == "EntityDecl" or ik == "EnumDecl" or ik == "ConstDecl" or ik == "VarDecl":
+                        if ik == "FnDecl" or ik == "EntityDecl" or ik == "EnumDecl" or ik == "ConstDecl" or ik == "VarDecl" or ik == "ExternFnDecl":
                             expanded.add(item)
                         ri += 1
             else:

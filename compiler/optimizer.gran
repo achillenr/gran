@@ -372,11 +372,11 @@ fn is_scalar_expr(expr, ctx):
     if k == "MemberExpr" and expr["target"]["kind"] == "Identifier":
         if ctx["enums"][expr["target"]["name"]] != null:
             return true
-    if k == "UnaryOp" and (expr["op"] == "not" or expr["op"] == "-"):
+    if k == "UnaryOp" and (expr["op"] == "not" or expr["op"] == "-" or expr["op"] == "~"):
         return true
     if k == "BinaryOp":
         var op = expr["op"]
-        if op == "-" or op == "*" or op == "/" or op == "%" or op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">=" or op == "and" or op == "or":
+        if op == "-" or op == "*" or op == "/" or op == "%" or op == "&" or op == "|" or op == "^" or op == "<<" or op == ">>" or op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">=" or op == "and" or op == "or":
             return true
     if k == "CallExpr" and expr["callee"]["kind"] == "Identifier" and ctx != null:
         if ctx["void_fns"] != null and ctx["void_fns"][expr["callee"]["name"]] == true:
