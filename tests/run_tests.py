@@ -265,8 +265,24 @@ def main() -> int:
                     else:
                         print(f"[PASS] selfhost Stage-2 == Stage-3 ({stage2.stat().st_size} octets, SHA-256: {h2[:16]}...)")
                         total_passed += 1
-                        # Verifier que Stage-2 compile et execute correctement types/floats + regressions
-                        for srel in ("tests/test_types_and_floats.gran", "tests/test_stress_and_regressions.gran"):
+                        # Verifier l'hygiene PE32+ du binaire Stage-2 (ImageBase 0x140000000, .rdata, .pdata, kernel32.dll seul)
+                        pe_p = _run(["objdump", "-p", str(stage2)], ROOT)
+                        pe_ok = (
+                            pe_p.returncode == 0
+                            and "0000000140000000" in pe_p.stdout
+                            and "Exception Directory [.pdata]" in pe_p.stdout
+                            and "DLL Name: kernel32.dll" in pe_p.stdout
+                            and "DLL Name: user32.dll" not in pe_p.stdout
+                            and "DLL Name: gdi32.dll" not in pe_p.stdout
+                        )
+                        if pe_ok:
+                            print("[PASS] pe32+:ImageBase=0x140000000 + .rdata + .pdata + kernel32-only CLI")
+                            total_passed += 1
+                        else:
+                            print(f"[FAIL] pe32+ hygiene check failed\n{pe_p.stdout[:1200]}", file=sys.stderr)
+                            total_failed += 1
+                        # Rejouer TOUS les tests natifs sous le compilateur Stage-2 autonome !
+                        for srel in NATIVE_TESTS:
                             ssrc = ROOT / srel
                             sexe = ROOT / "build" / f"_s2_{ssrc.stem}.exe"
                             generated.append(sexe)

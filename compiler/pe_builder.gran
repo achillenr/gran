@@ -1,7 +1,8 @@
 // ===================================================================
 // COMPILER/PE_BUILDER.GRAN - Constructeur PE32+ Windows x86-64 Dynamique
-// Aucune limite de taille sur .text (IDATA_RVA calcule dynamiquement)
-// Mitigations actives : DEP (NX_COMPAT) + ASLR (DYNAMIC_BASE + HIGH_ENTROPY_VA)
+// Sections : .text (RX) + .rdata (R: GranStr immortelles + xdata) +
+//            .pdata (R: tables SEH x64) + .idata (RW: imports a la demande) +
+//            .reloc (R/discardable: ASLR HIGH_ENTROPY_VA a 0x140000000)
 // ===================================================================
 
 fn pe_get_import_specs():
@@ -24,14 +25,12 @@ fn pe_get_import_specs():
                 ["iat_getfilesize", "GetFileSize"],
                 ["iat_getfileattr", "GetFileAttributesA"],
                 ["iat_deletefile", "DeleteFileA"],
-                ["iat_setconcp", "SetConsoleOutputCP"],
-                ["iat_getmodfile", "GetModuleFileNameA"]
+                ["iat_setconcp", "SetConsoleOutputCP"]
             ]
         },
         {
             "dll": "user32.dll",
             "funcs": [
-                ["iat_msgbox", "MessageBoxA"],
                 ["iat_asynckey", "GetAsyncKeyState"],
                 ["iat_regclass", "RegisterClassA"],
                 ["iat_createwin", "CreateWindowExA"],
@@ -46,33 +45,48 @@ fn pe_get_import_specs():
                 ["iat_releasedc", "ReleaseDC"],
                 ["iat_fillrect", "FillRect"],
                 ["iat_getclientrect", "GetClientRect"],
-                ["iat_iswindow", "IsWindow"],
-                ["iat_destroywin", "DestroyWindow"]
+                ["iat_iswindow", "IsWindow"]
             ]
         },
         {
             "dll": "gdi32.dll",
             "funcs": [
-                ["iat_stock", "GetStockObject"],
                 ["iat_createbrush", "CreateSolidBrush"],
                 ["iat_deleteobj", "DeleteObject"]
-            ]
-        },
-        {
-            "dll": "winmm.dll",
-            "funcs": [
-                ["iat_playsound", "PlaySoundA"]
             ]
         }
     ]
 
-// Construit la section .idata dynamiquement et retourne { "bytes": [...], "iat_rvas": {...}, "idt_size": n, "iat_off": n, "iat_size": n }
-fn pe_build_idata(idata_rva):
-    var specs = pe_get_import_specs()
+// Filtre les DLL et fonctions pour n'importer QUE les APIs reellement referencees (0 DLL GUI sur CLI!)
+fn pe_filter_import_specs(iat_patches):
+    var used = {}
+    var pi = 0
+    while pi < iat_patches.length():
+        used[iat_patches[pi][1]] = true
+        pi += 1
+
+    var all_specs = pe_get_import_specs()
+    var filtered = []
+    var di = 0
+    while di < all_specs.length():
+        var spec = all_specs[di]
+        var funcs = spec["funcs"]
+        var kept = []
+        var fi = 0
+        while fi < funcs.length():
+            if used[funcs[fi][0]] == true:
+                kept.add(funcs[fi])
+            fi += 1
+        if kept.length() > 0:
+            filtered.add({ "dll": spec["dll"], "funcs": kept })
+        di += 1
+    return filtered
+
+// Construit la section .idata dynamiquement
+fn pe_build_idata(idata_rva, specs):
     var dll_count = specs.length()
     var idt_size = (dll_count + 1) * 20
 
-    // Calcul des offsets internes de .idata
     var cur = align_up(idt_size, 16)
     var ilt_offs = []
     var i = 0
@@ -132,7 +146,6 @@ fn pe_build_idata(idata_rva):
         write_u32(idata, idata_rva + dll_name_offs[i])
         write_u32(idata, idata_rva + iat_offs[i])
         i += 1
-    // Null descriptor
     write_u32(idata, 0)
     write_u32(idata, 0)
     write_u32(idata, 0)
@@ -203,12 +216,68 @@ fn pe_patch_iat_calls(code_buf, iat_patches, iat_rvas, text_rva):
         patch_u32(code_buf, ppos, target_rva - next_rip_rva)
         i += 1
 
-// Construit l'executable PE32+ complet (.text + .idata + .reloc pour ASLR/DEP)
-fn build_pe_executable(output_filename, text_bytes, iat_patches):
+// Patch toutes les references RIP-relatives vers .rdata (GranStr immortelles & cstr)
+fn pe_patch_rdata_refs(code_buf, rdata_patches, text_rva, rdata_rva):
+    var i = 0
+    while i < rdata_patches.length():
+        var item = rdata_patches[i]
+        var lea_pos = item[0]
+        var rdata_off = item[1]
+        var target_rva = rdata_rva + rdata_off
+        var next_rip_rva = text_rva + lea_pos + 7
+        patch_u32(code_buf, lea_pos + 3, target_rva - next_rip_rva)
+        i += 1
+
+// Emet un UNWIND_INFO Win64 x64 dans rdata_buf et retourne son offset dans .rdata
+// pushed_regs : liste de [end_off, reg_num] dans l'ordre d'execution du prologue (apres push rbp; mov rbp, rsp)
+fn pe_emit_unwind_info(rdata_buf, prolog_size, frame_size, pushed_regs):
+    pad_to(rdata_buf, align_up(rdata_buf.length(), 4))
+    var uw_off = rdata_buf.length()
+
+    // Construire les UNWIND_CODE en ordre inverse d'execution
+    var codes = [] // liste de u16
+    if frame_size > 0:
+        if frame_size <= 128:
+            var alloc_info = floor(frame_size / 8) - 1
+            codes.add(prolog_size + ((alloc_info * 16 + 2) * 256)) // UWOP_ALLOC_SMALL (2)
+        else:
+            codes.add(prolog_size + (1 * 256)) // UWOP_ALLOC_LARGE (1), info=0
+            codes.add(floor(frame_size / 8))
+
+    var ri = pushed_regs.length() - 1
+    while ri >= 0:
+        var pr = pushed_regs[ri]
+        var poff = pr[0]
+        var preg = pr[1]
+        codes.add(poff + ((preg * 16) * 256)) // UWOP_PUSH_NONVOL (0)
+        ri -= 1
+
+    // mov rbp, rsp (fin a offset 4) -> UWOP_SET_FPREG (3)
+    codes.add(4 + (3 * 256))
+    // push rbp (fin a offset 1) -> UWOP_PUSH_NONVOL (0), reg=5 (RBP)
+    codes.add(1 + ((5 * 16) * 256))
+
+    // En-tete UNWIND_INFO (4 octets)
+    rdata_buf.add(1) // Version=1, Flags=0
+    write_u8(rdata_buf, prolog_size)
+    write_u8(rdata_buf, codes.length())
+    rdata_buf.add(5) // FrameRegister=RBP(5), FrameOffset=0
+
+    var ci = 0
+    while ci < codes.length():
+        write_u16(rdata_buf, codes[ci])
+        ci += 1
+    if (codes.length() % 2) != 0:
+        write_u16(rdata_buf, 0)
+    return uw_off
+
+// Construit l'executable PE32+ complet (.text + .rdata + .pdata + .idata + .reloc)
+// ImageBase = 0x140000000 -> active reellement HIGH_ENTROPY_VA sous Windows 64-bit !
+fn build_pe_executable(output_filename, text_bytes, rdata_bytes, rdata_patches, pdata_entries, iat_patches):
     var FILE_ALIGNMENT = 512
     var SECTION_ALIGNMENT = 4096
-    var IMAGE_BASE_LOW = 4194304 // 0x400000
-    var IMAGE_BASE_HIGH = 0
+    var IMAGE_BASE_LOW = 1073741824 // 0x40000000
+    var IMAGE_BASE_HIGH = 1         // 0x00000001 -> 0x140000000
     var TEXT_RVA = 4096
 
     var text_len = text_bytes.length()
@@ -219,9 +288,47 @@ fn build_pe_executable(output_filename, text_bytes, iat_patches):
     if text_raw_size < FILE_ALIGNMENT:
         text_raw_size = FILE_ALIGNMENT
 
-    // .idata placé dynamiquement juste après .text !
-    var IDATA_RVA = TEXT_RVA + text_virt_span
-    var idata_info = pe_build_idata(IDATA_RVA)
+    // .rdata : chaines immortelles + UNWIND_INFO (.xdata)
+    var RDATA_RVA = TEXT_RVA + text_virt_span
+
+    // Generer les UNWIND_INFO dans rdata_bytes et construire .pdata (trie par begin_off croissant)
+    var pdata_bytes = []
+    var pei = 0
+    while pei < pdata_entries.length():
+        var ent = pdata_entries[pei]
+        var uw_off = pe_emit_unwind_info(rdata_bytes, ent["prolog_size"], ent["frame_size"], ent["pushed_regs"])
+        write_u32(pdata_bytes, TEXT_RVA + ent["begin_off"])
+        write_u32(pdata_bytes, TEXT_RVA + ent["end_off"])
+        write_u32(pdata_bytes, RDATA_RVA + uw_off)
+        pei += 1
+
+    if rdata_bytes.length() == 0:
+        write_u32(rdata_bytes, 0)
+    var rdata_len = rdata_bytes.length()
+    var rdata_virt_span = align_up(rdata_len, SECTION_ALIGNMENT)
+    if rdata_virt_span < SECTION_ALIGNMENT:
+        rdata_virt_span = SECTION_ALIGNMENT
+    var rdata_raw_size = align_up(rdata_len, FILE_ALIGNMENT)
+    if rdata_raw_size < FILE_ALIGNMENT:
+        rdata_raw_size = FILE_ALIGNMENT
+
+    // Patcher toutes les references .rdata dans .text
+    pe_patch_rdata_refs(text_bytes, rdata_patches, TEXT_RVA, RDATA_RVA)
+
+    // .pdata : table d'exceptions Win64 x64 (Entry 3)
+    var PDATA_RVA = RDATA_RVA + rdata_virt_span
+    var pdata_len = pdata_bytes.length()
+    var pdata_virt_span = align_up(pdata_len, SECTION_ALIGNMENT)
+    if pdata_virt_span < SECTION_ALIGNMENT:
+        pdata_virt_span = SECTION_ALIGNMENT
+    var pdata_raw_size = align_up(pdata_len, FILE_ALIGNMENT)
+    if pdata_raw_size < FILE_ALIGNMENT:
+        pdata_raw_size = FILE_ALIGNMENT
+
+    // .idata : uniquement les DLL/fonctions utilisees !
+    var IDATA_RVA = PDATA_RVA + pdata_virt_span
+    var active_specs = pe_filter_import_specs(iat_patches)
+    var idata_info = pe_build_idata(IDATA_RVA, active_specs)
     var idata_bytes = idata_info["bytes"]
     var idata_len = idata_bytes.length()
     var idata_virt_span = align_up(idata_len, SECTION_ALIGNMENT)
@@ -231,21 +338,19 @@ fn build_pe_executable(output_filename, text_bytes, iat_patches):
     if idata_raw_size < FILE_ALIGNMENT:
         idata_raw_size = FILE_ALIGNMENT
 
-    // Patcher tous les appels IAT dans text_bytes avec le vrai IDATA_RVA
     pe_patch_iat_calls(text_bytes, iat_patches, idata_info["iat_rvas"], TEXT_RVA)
 
-    // .reloc minimal (1 bloc vide 12 octets -> autorise ASLR HIGH_ENTROPY_VA sur code 100% RIP-relatif)
+    // .reloc minimal (12 octets, code 100% PIC -> ASLR HIGH_ENTROPY_VA reel !)
     var RELOC_RVA = IDATA_RVA + idata_virt_span
     var reloc_bytes = []
-    write_u32(reloc_bytes, TEXT_RVA) // PageRVA
-    write_u32(reloc_bytes, 12)       // BlockSize (8 header + 4 padding entries)
-    write_u16(reloc_bytes, 0)        // IMAGE_REL_BASED_ABSOLUTE (no-op)
+    write_u32(reloc_bytes, TEXT_RVA)
+    write_u32(reloc_bytes, 12)
+    write_u16(reloc_bytes, 0)
     write_u16(reloc_bytes, 0)
     var reloc_len = reloc_bytes.length()
     var reloc_raw_size = FILE_ALIGNMENT
 
     var SIZE_OF_IMAGE = RELOC_RVA + SECTION_ALIGNMENT
-    // 128 (DOS) + 4 (PE) + 20 (COFF) + 240 (Opt) + 3*40 (Sections) = 512 octets exacts (on aligne a 1024 par securite)
     var HEADERS_RAW_SIZE = 1024
 
     var buf = []
@@ -289,12 +394,12 @@ fn build_pe_executable(output_filename, text_bytes, iat_patches):
         si += 1
 
     // 3. PE Signature + COFF Header
-    buf.add(80) // 'P'
-    buf.add(69) // 'E'
+    buf.add(80)
+    buf.add(69)
     buf.add(0)
     buf.add(0)
     write_u16(buf, 34404) // AMD64 (0x8664)
-    write_u16(buf, 3)     // NumberOfSections = 3 (.text, .idata, .reloc)
+    write_u16(buf, 5)     // NumberOfSections = 5 (.text, .rdata, .pdata, .idata, .reloc)
     write_u32(buf, 0)     // TimeDateStamp = 0 (deterministe!)
     write_u32(buf, 0)
     write_u32(buf, 0)
@@ -303,14 +408,14 @@ fn build_pe_executable(output_filename, text_bytes, iat_patches):
 
     // 4. Optional Header PE32+
     write_u16(buf, 523)   // Magic PE32+ (0x20B)
-    write_u8(buf, 2)      // MajorLinkerVersion
-    write_u8(buf, 1)      // MinorLinkerVersion
+    write_u8(buf, 2)
+    write_u8(buf, 1)
     write_u32(buf, text_raw_size)
-    write_u32(buf, idata_raw_size + reloc_raw_size)
+    write_u32(buf, rdata_raw_size + pdata_raw_size + idata_raw_size + reloc_raw_size)
     write_u32(buf, 0)
-    write_u32(buf, TEXT_RVA) // AddressOfEntryPoint
-    write_u32(buf, TEXT_RVA) // BaseOfCode
-    write_u64(buf, IMAGE_BASE_LOW, IMAGE_BASE_HIGH)
+    write_u32(buf, TEXT_RVA)
+    write_u32(buf, TEXT_RVA)
+    write_u64(buf, IMAGE_BASE_LOW, IMAGE_BASE_HIGH) // 0x140000000 !
     write_u32(buf, SECTION_ALIGNMENT)
     write_u32(buf, FILE_ALIGNMENT)
     write_u16(buf, 6)
@@ -324,14 +429,13 @@ fn build_pe_executable(output_filename, text_bytes, iat_patches):
     write_u32(buf, HEADERS_RAW_SIZE)
     write_u32(buf, 0)
     write_u16(buf, 3)     // IMAGE_SUBSYSTEM_WINDOWS_CUI
-    // DllCharacteristics: HIGH_ENTROPY_VA (0x20) | DYNAMIC_BASE (0x40) | NX_COMPAT (0x100) | TERMINAL_SERVER_AWARE (0x8000) = 0x8160 = 33120
-    write_u16(buf, 33120)
-    write_u64(buf, 8388608, 0) // SizeOfStackReserve = 8 MB (permet recursion profonde)
-    write_u64(buf, 65536, 0)   // SizeOfStackCommit = 64 KB
+    write_u16(buf, 33120) // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE
+    write_u64(buf, 8388608, 0)
+    write_u64(buf, 65536, 0)
     write_u64(buf, 1048576, 0)
     write_u64(buf, 4096, 0)
     write_u32(buf, 0)
-    write_u32(buf, 16)    // NumberOfRvaAndSizes
+    write_u32(buf, 16)
 
     // Data Directories (16)
     var d = 0
@@ -339,6 +443,9 @@ fn build_pe_executable(output_filename, text_bytes, iat_patches):
         if d == 1: // Import Table
             write_u32(buf, IDATA_RVA)
             write_u32(buf, idata_info["idt_size"])
+        elif d == 3: // Exception Table (.pdata)
+            write_u32(buf, PDATA_RVA)
+            write_u32(buf, pdata_len)
         elif d == 5: // Base Relocation Table (.reloc)
             write_u32(buf, RELOC_RVA)
             write_u32(buf, reloc_len)
@@ -350,7 +457,13 @@ fn build_pe_executable(output_filename, text_bytes, iat_patches):
             write_u32(buf, 0)
         d += 1
 
-    // 5. Section Headers
+    // 5. Section Headers (5 sections)
+    var off_text = HEADERS_RAW_SIZE
+    var off_rdata = off_text + text_raw_size
+    var off_pdata = off_rdata + rdata_raw_size
+    var off_idata = off_pdata + pdata_raw_size
+    var off_reloc = off_idata + idata_raw_size
+
     // .text
     write_str(buf, ".text")
     buf.add(0)
@@ -359,12 +472,40 @@ fn build_pe_executable(output_filename, text_bytes, iat_patches):
     write_u32(buf, text_len)
     write_u32(buf, TEXT_RVA)
     write_u32(buf, text_raw_size)
-    write_u32(buf, HEADERS_RAW_SIZE)
+    write_u32(buf, off_text)
     write_u32(buf, 0)
     write_u32(buf, 0)
     write_u16(buf, 0)
     write_u16(buf, 0)
     write_u32(buf, 1610612768) // 0x60000020 (CODE | EXECUTE | READ)
+
+    // .rdata
+    write_str(buf, ".rdata")
+    buf.add(0)
+    buf.add(0)
+    write_u32(buf, rdata_len)
+    write_u32(buf, RDATA_RVA)
+    write_u32(buf, rdata_raw_size)
+    write_u32(buf, off_rdata)
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    write_u16(buf, 0)
+    write_u16(buf, 0)
+    write_u32(buf, 1073741888) // 0x40000040 (INITIALIZED_DATA | READ)
+
+    // .pdata
+    write_str(buf, ".pdata")
+    buf.add(0)
+    buf.add(0)
+    write_u32(buf, pdata_len)
+    write_u32(buf, PDATA_RVA)
+    write_u32(buf, pdata_raw_size)
+    write_u32(buf, off_pdata)
+    write_u32(buf, 0)
+    write_u32(buf, 0)
+    write_u16(buf, 0)
+    write_u16(buf, 0)
+    write_u32(buf, 1073741888) // 0x40000040 (INITIALIZED_DATA | READ)
 
     // .idata
     write_str(buf, ".idata")
@@ -373,7 +514,7 @@ fn build_pe_executable(output_filename, text_bytes, iat_patches):
     write_u32(buf, idata_len)
     write_u32(buf, IDATA_RVA)
     write_u32(buf, idata_raw_size)
-    write_u32(buf, HEADERS_RAW_SIZE + text_raw_size)
+    write_u32(buf, off_idata)
     write_u32(buf, 0)
     write_u32(buf, 0)
     write_u16(buf, 0)
@@ -387,34 +528,42 @@ fn build_pe_executable(output_filename, text_bytes, iat_patches):
     write_u32(buf, reloc_len)
     write_u32(buf, RELOC_RVA)
     write_u32(buf, reloc_raw_size)
-    write_u32(buf, HEADERS_RAW_SIZE + text_raw_size + idata_raw_size)
+    write_u32(buf, off_reloc)
     write_u32(buf, 0)
     write_u32(buf, 0)
     write_u16(buf, 0)
     write_u16(buf, 0)
-    write_u32(buf, 1107296320) // 0x42000040 (INITIALIZED_DATA | MEM_DISCARDABLE | MEM_READ)
+    write_u32(buf, 1107296320) // 0x42000040 (INITIALIZED_DATA | DISCARDABLE | READ)
 
-    pad_to(buf, HEADERS_RAW_SIZE)
-
-    // Copier .text
+    pad_to(buf, off_text)
     var ti = 0
     while ti < text_len:
         buf.add(text_bytes[ti])
         ti += 1
-    pad_to(buf, HEADERS_RAW_SIZE + text_raw_size)
+    pad_to(buf, off_rdata)
 
-    // Copier .idata
+    var rdi = 0
+    while rdi < rdata_len:
+        buf.add(rdata_bytes[rdi])
+        rdi += 1
+    pad_to(buf, off_pdata)
+
+    var pdi = 0
+    while pdi < pdata_len:
+        buf.add(pdata_bytes[pdi])
+        pdi += 1
+    pad_to(buf, off_idata)
+
     var idi = 0
     while idi < idata_len:
         buf.add(idata_bytes[idi])
         idi += 1
-    pad_to(buf, HEADERS_RAW_SIZE + text_raw_size + idata_raw_size)
+    pad_to(buf, off_reloc)
 
-    // Copier .reloc
     var rli = 0
     while rli < reloc_len:
         buf.add(reloc_bytes[rli])
         rli += 1
-    pad_to(buf, HEADERS_RAW_SIZE + text_raw_size + idata_raw_size + reloc_raw_size)
+    pad_to(buf, off_reloc + reloc_raw_size)
 
     return file_write_bytes(output_filename, buf)

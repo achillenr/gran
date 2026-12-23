@@ -44,18 +44,34 @@ fn rt_end(buf, frame):
         i -= 1
     emit_ret(buf)
 
-// Enregistre une chaine statique dedupliquee dans ctx et emet lea reg, [rip+str]
-fn emit_load_cstr(buf, ctx, dst_reg, text):
-    var s_idx = ctx["string_map"][text]
-    if s_idx == null:
-        s_idx = ctx["string_table"].length()
-        ctx["string_map"][text] = s_idx
-        ctx["string_table"].add(text)
-        ctx["string_offsets"].add(ctx["total_str_bytes"])
-        ctx["total_str_bytes"] = ctx["total_str_bytes"] + text.length() + 1
+// Enregistre une GranStr immortelle (rc=-1, type=-2, len, bytes+'\0') dedupliquee dans .rdata
+fn emit_register_rdata_str(ctx, text):
+    var off = ctx["string_map"][text]
+    if off != null:
+        return off
+    var rbuf = ctx["rdata_buf"]
+    pad_to(rbuf, align_up(rbuf.length(), 8))
+    off = rbuf.length()
+    ctx["string_map"][text] = off
+    write_i64(rbuf, -1)           // [0] ref_count = -1 (immortel!)
+    write_i64(rbuf, -2)           // [8] type_id = -2 (string)
+    write_i64(rbuf, text.length()) // [16] len
+    write_str_z(rbuf, text)       // [24..] bytes + '\0'
+    return off
+
+// Emet lea dst_reg, [rip + GranStr*] (immortelle dans .rdata : 7 octets, 0 HeapAlloc, 0 ARC !)
+fn emit_load_immortal_str(buf, ctx, dst_reg, text):
+    var off = emit_register_rdata_str(ctx, text)
     var lea_pos = buf.length()
     emit_lea_rip(buf, dst_reg, 0)
-    ctx["string_patches"].add([lea_pos, s_idx])
+    ctx["rdata_patches"].add([lea_pos, off])
+
+// Emet lea dst_reg, [rip + cstr] (pointe vers [GranStr + 24] dans .rdata !)
+fn emit_load_cstr(buf, ctx, dst_reg, text):
+    var off = emit_register_rdata_str(ctx, text)
+    var lea_pos = buf.length()
+    emit_lea_rip(buf, dst_reg, 0)
+    ctx["rdata_patches"].add([lea_pos, off + 24])
 
 fn emit_rt_core(buf, ctx):
     // -------------------------------------------------------------
@@ -571,12 +587,10 @@ fn emit_rt_core(buf, ctx):
     emit_shr_ri(buf, reg_rax(), 1) // rax = abs_bits
     emit_movq_xmm_r(buf, xmm0(), reg_rax()) // xmm0 = |x|
 
-    // Zero exact (+0.0 ou -0.0) -> "0.0"
+    // Zero exact (+0.0 ou -0.0) -> "0.0" (immortel .rdata!)
     emit_test_rr(buf, reg_rax(), reg_rax())
     var jnz_fts_nz = emit_jcc_ph(buf, cond_jne())
-    emit_load_cstr(buf, ctx, reg_rcx(), "0.0")
-    emit_mov_ri32(buf, reg_rdx(), 3)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_load_immortal_str(buf, ctx, reg_rax(), "0.0")
     var jmp_fts_done0 = emit_jmp_ph(buf)
 
     patch_here(buf, jnz_fts_nz)
@@ -589,21 +603,15 @@ fn emit_rt_core(buf, ctx):
     emit_shl_ri(buf, reg_rax(), 12)
     emit_test_rr(buf, reg_rax(), reg_rax())
     var jz_fts_inf = emit_jcc_ph(buf, cond_je())
-    emit_load_cstr(buf, ctx, reg_rcx(), "nan")
-    emit_mov_ri32(buf, reg_rdx(), 3)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_load_immortal_str(buf, ctx, reg_rax(), "nan")
     var jmp_fts_done1 = emit_jmp_ph(buf)
     patch_here(buf, jz_fts_inf)
     emit_test_rr(buf, reg_rbx(), reg_rbx())
     var jz_fts_pinf = emit_jcc_ph(buf, cond_je())
-    emit_load_cstr(buf, ctx, reg_rcx(), "-inf")
-    emit_mov_ri32(buf, reg_rdx(), 4)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_load_immortal_str(buf, ctx, reg_rax(), "-inf")
     var jmp_fts_done2 = emit_jmp_ph(buf)
     patch_here(buf, jz_fts_pinf)
-    emit_load_cstr(buf, ctx, reg_rcx(), "inf")
-    emit_mov_ri32(buf, reg_rdx(), 3)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_load_immortal_str(buf, ctx, reg_rax(), "inf")
     var jmp_fts_done3 = emit_jmp_ph(buf)
 
     patch_here(buf, jne_fts_fin)
@@ -1109,31 +1117,25 @@ fn emit_rt_core(buf, ctx):
     rt_end(buf, f_stf)
 
     // -------------------------------------------------------------
-    // 17. rt_to_str(rcx = tagged_val) -> rax = GranStr* (owned +1)
+    // 17. rt_to_str(rcx = tagged_val) -> rax = GranStr* (immortel .rdata ou owned +1)
     // -------------------------------------------------------------
     var f_ts = rt_begin(buf, ctx, "rt_to_str", [reg_rbx(), reg_rsi(), reg_rdi()], 32)
     emit_mov_rr(buf, reg_rbx(), reg_rcx())
     emit_test_rr(buf, reg_rbx(), reg_rbx())
     var jnz_ts_nnull = emit_jcc_ph(buf, cond_jne())
-    emit_load_cstr(buf, ctx, reg_rcx(), "null")
-    emit_mov_ri32(buf, reg_rdx(), 4)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_load_immortal_str(buf, ctx, reg_rax(), "null")
     var jmp_ts_done1 = emit_jmp_ph(buf)
 
     patch_here(buf, jnz_ts_nnull)
     emit_cmp_ri(buf, reg_rbx(), 2) // false
     var jne_ts_nf = emit_jcc_ph(buf, cond_jne())
-    emit_load_cstr(buf, ctx, reg_rcx(), "false")
-    emit_mov_ri32(buf, reg_rdx(), 5)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_load_immortal_str(buf, ctx, reg_rax(), "false")
     var jmp_ts_done2 = emit_jmp_ph(buf)
 
     patch_here(buf, jne_ts_nf)
     emit_cmp_ri(buf, reg_rbx(), 6) // true
     var jne_ts_nt = emit_jcc_ph(buf, cond_jne())
-    emit_load_cstr(buf, ctx, reg_rcx(), "true")
-    emit_mov_ri32(buf, reg_rdx(), 4)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_load_immortal_str(buf, ctx, reg_rax(), "true")
     var jmp_ts_done3 = emit_jmp_ph(buf)
 
     patch_here(buf, jne_ts_nt)
@@ -1166,46 +1168,26 @@ fn emit_rt_core(buf, ctx):
     emit_mov_rm(buf, reg_rax(), reg_r15(), 16)
     emit_cmp_ri(buf, reg_rax(), 32)
     var jl_ts_l_ok = emit_jcc_ph(buf, cond_jl())
-    emit_load_cstr(buf, ctx, reg_rcx(), "[...]")
-    emit_mov_ri32(buf, reg_rdx(), 5)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_load_immortal_str(buf, ctx, reg_rax(), "[...]")
     var jmp_ts_done_cyc = emit_jmp_ph(buf)
     patch_here(buf, jl_ts_l_ok)
     emit_inc_m(buf, reg_r15(), 16)
-    emit_load_cstr(buf, ctx, reg_rcx(), ", ")
-    emit_mov_ri32(buf, reg_rdx(), 2)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
-    emit_mov_rr(buf, reg_rsi(), reg_rax()) // sep
+    emit_load_immortal_str(buf, ctx, reg_rdx(), ", ")
     emit_mov_rr(buf, reg_rcx(), reg_rbx())
-    emit_mov_rr(buf, reg_rdx(), reg_rsi())
     emit_call_rt(buf, ctx, "rt_list_join")
     emit_mov_rr(buf, reg_rdi(), reg_rax()) // body
     emit_dec_m(buf, reg_r15(), 16)
-    emit_mov_rr(buf, reg_rcx(), reg_rsi())
-    emit_call_rt(buf, ctx, "rt_release")
-    emit_load_cstr(buf, ctx, reg_rcx(), "[")
-    emit_mov_ri32(buf, reg_rdx(), 1)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
-    emit_mov_rr(buf, reg_rsi(), reg_rax())
-    emit_mov_rr(buf, reg_rcx(), reg_rsi())
+    emit_load_immortal_str(buf, ctx, reg_rcx(), "[")
     emit_mov_rr(buf, reg_rdx(), reg_rdi())
     emit_call_rt(buf, ctx, "rt_str_concat")
     emit_mov_rr(buf, reg_rbx(), reg_rax())
-    emit_mov_rr(buf, reg_rcx(), reg_rsi())
-    emit_call_rt(buf, ctx, "rt_release")
     emit_mov_rr(buf, reg_rcx(), reg_rdi())
     emit_call_rt(buf, ctx, "rt_release")
-    emit_load_cstr(buf, ctx, reg_rcx(), "]")
-    emit_mov_ri32(buf, reg_rdx(), 1)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
-    emit_mov_rr(buf, reg_rsi(), reg_rax())
     emit_mov_rr(buf, reg_rcx(), reg_rbx())
-    emit_mov_rr(buf, reg_rdx(), reg_rsi())
+    emit_load_immortal_str(buf, ctx, reg_rdx(), "]")
     emit_call_rt(buf, ctx, "rt_str_concat")
     emit_mov_rr(buf, reg_rdi(), reg_rax())
     emit_mov_rr(buf, reg_rcx(), reg_rbx())
-    emit_call_rt(buf, ctx, "rt_release")
-    emit_mov_rr(buf, reg_rcx(), reg_rsi())
     emit_call_rt(buf, ctx, "rt_release")
     emit_mov_rr(buf, reg_rax(), reg_rdi())
     var jmp_ts_done7 = emit_jmp_ph(buf)
@@ -1213,29 +1195,22 @@ fn emit_rt_core(buf, ctx):
     patch_here(buf, jne_ts_nlist)
     emit_cmp_ri(buf, reg_rax(), -3) // dict
     var jne_ts_ndict = emit_jcc_ph(buf, cond_jne())
-    emit_load_cstr(buf, ctx, reg_rcx(), "<dict>")
-    emit_mov_ri32(buf, reg_rdx(), 6)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_load_immortal_str(buf, ctx, reg_rax(), "<dict>")
     var jmp_ts_done8 = emit_jmp_ph(buf)
 
     patch_here(buf, jne_ts_ndict)
     emit_cmp_ri(buf, reg_rax(), -6) // fn
     var jne_ts_nfn = emit_jcc_ph(buf, cond_jne())
-    emit_load_cstr(buf, ctx, reg_rcx(), "<fn>")
-    emit_mov_ri32(buf, reg_rdx(), 4)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_load_immortal_str(buf, ctx, reg_rax(), "<fn>")
     var jmp_ts_done9 = emit_jmp_ph(buf)
 
     patch_here(buf, jne_ts_nfn)
-    // Entity/Struct : utiliser rt_entity_type_name(type_id)
     emit_mov_rr(buf, reg_rcx(), reg_rax())
     emit_call_rt(buf, ctx, "rt_entity_type_name")
     var jmp_ts_done10 = emit_jmp_ph(buf)
 
     patch_here(buf, jnz_ts_bad)
-    emit_load_cstr(buf, ctx, reg_rcx(), "null")
-    emit_mov_ri32(buf, reg_rdx(), 4)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_load_immortal_str(buf, ctx, reg_rax(), "null")
 
     patch_here(buf, jmp_ts_done1)
     patch_here(buf, jmp_ts_done2)
@@ -1264,27 +1239,21 @@ fn emit_rt_core(buf, ctx):
     rt_end(buf, f_pv)
 
     // -------------------------------------------------------------
-    // 19. rt_typeof(rcx = tagged_val) -> rax = GranStr*
+    // 19. rt_typeof(rcx = tagged_val) -> rax = GranStr* immortel (.rdata, 0 HeapAlloc!)
     // -------------------------------------------------------------
     var f_to = rt_begin(buf, ctx, "rt_typeof", [reg_rbx()], 32)
     emit_mov_rr(buf, reg_rbx(), reg_rcx())
     emit_test_rr(buf, reg_rbx(), reg_rbx())
     var jnz_to_nn = emit_jcc_ph(buf, cond_jne())
-    emit_load_cstr(buf, ctx, reg_rcx(), "null")
-    emit_mov_ri32(buf, reg_rdx(), 4)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_load_immortal_str(buf, ctx, reg_rax(), "null")
     var jmp_to_d1 = emit_jmp_ph(buf)
     patch_here(buf, jnz_to_nn)
     var jne_to_ni = emit_jcc_not_int(buf, reg_rbx(), reg_r10())
-    emit_load_cstr(buf, ctx, reg_rcx(), "int")
-    emit_mov_ri32(buf, reg_rdx(), 3)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_load_immortal_str(buf, ctx, reg_rax(), "int")
     var jmp_to_d2 = emit_jmp_ph(buf)
     patch_here(buf, jne_to_ni)
     var jae_to_nf = emit_jcc_not_float(buf, reg_rbx(), reg_r10())
-    emit_load_cstr(buf, ctx, reg_rcx(), "float")
-    emit_mov_ri32(buf, reg_rdx(), 5)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_load_immortal_str(buf, ctx, reg_rax(), "float")
     var jmp_to_d6 = emit_jmp_ph(buf)
     patch_here(buf, jae_to_nf)
     emit_cmp_ri(buf, reg_rbx(), 2)
@@ -1292,9 +1261,7 @@ fn emit_rt_core(buf, ctx):
     emit_cmp_ri(buf, reg_rbx(), 6)
     var jne_to_nb = emit_jcc_ph(buf, cond_jne())
     patch_here(buf, je_to_b)
-    emit_load_cstr(buf, ctx, reg_rcx(), "bool")
-    emit_mov_ri32(buf, reg_rdx(), 4)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_load_immortal_str(buf, ctx, reg_rax(), "bool")
     var jmp_to_d3 = emit_jmp_ph(buf)
     patch_here(buf, jne_to_nb)
     emit_test_ri(buf, reg_rbx(), 7)
@@ -1302,39 +1269,29 @@ fn emit_rt_core(buf, ctx):
     emit_mov_rm(buf, reg_rax(), reg_rbx(), 8)
     emit_cmp_ri(buf, reg_rax(), -2)
     var jne_to_ns = emit_jcc_ph(buf, cond_jne())
-    emit_load_cstr(buf, ctx, reg_rcx(), "string")
-    emit_mov_ri32(buf, reg_rdx(), 6)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_load_immortal_str(buf, ctx, reg_rax(), "string")
     var jmp_to_d4 = emit_jmp_ph(buf)
     patch_here(buf, jne_to_ns)
     emit_cmp_ri(buf, reg_rax(), -3)
     var jne_to_nd = emit_jcc_ph(buf, cond_jne())
-    emit_load_cstr(buf, ctx, reg_rcx(), "dict")
-    emit_mov_ri32(buf, reg_rdx(), 4)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_load_immortal_str(buf, ctx, reg_rax(), "dict")
     var jmp_to_d5 = emit_jmp_ph(buf)
     patch_here(buf, jne_to_nd)
     emit_cmp_ri(buf, reg_rax(), -5)
     var jne_to_nl = emit_jcc_ph(buf, cond_jne())
-    emit_load_cstr(buf, ctx, reg_rcx(), "list")
-    emit_mov_ri32(buf, reg_rdx(), 4)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_load_immortal_str(buf, ctx, reg_rax(), "list")
     var jmp_to_d7 = emit_jmp_ph(buf)
     patch_here(buf, jne_to_nl)
     emit_cmp_ri(buf, reg_rax(), -6)
     var jne_to_nfn = emit_jcc_ph(buf, cond_jne())
-    emit_load_cstr(buf, ctx, reg_rcx(), "fn")
-    emit_mov_ri32(buf, reg_rdx(), 2)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_load_immortal_str(buf, ctx, reg_rax(), "fn")
     var jmp_to_d8 = emit_jmp_ph(buf)
     patch_here(buf, jne_to_nfn)
     emit_mov_rr(buf, reg_rcx(), reg_rax())
     emit_call_rt(buf, ctx, "rt_entity_type_name")
     var jmp_to_d9 = emit_jmp_ph(buf)
     patch_here(buf, jnz_to_bad)
-    emit_load_cstr(buf, ctx, reg_rcx(), "null")
-    emit_mov_ri32(buf, reg_rdx(), 4)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_load_immortal_str(buf, ctx, reg_rax(), "null")
     patch_here(buf, jmp_to_d1)
     patch_here(buf, jmp_to_d2)
     patch_here(buf, jmp_to_d3)

@@ -142,7 +142,9 @@ char* gran_to_string(GranValue val) {
         case GRAN_VAL_BOOL:
             return strdup(val.as.boolean ? "true" : "false");
         case GRAN_VAL_NUMBER: {
-            if (val.as.number == floor(val.as.number) && !isinf(val.as.number)) {
+            if (!isnan(val.as.number) && !isinf(val.as.number) &&
+                val.as.number >= -9007199254740992.0 && val.as.number <= 9007199254740992.0 &&
+                val.as.number == floor(val.as.number)) {
                 snprintf(buf, sizeof(buf), "%lld", (long long)val.as.number);
             } else {
                 snprintf(buf, sizeof(buf), "%g", val.as.number);
@@ -548,10 +550,10 @@ GranValue gran_list_length(GranValue list_val) {
 
 GranValue gran_list_remove(GranValue list_val, GranValue index_val) {
     if (list_val.type == GRAN_VAL_MAP) return gran_map_remove(list_val, index_val);
-    if (list_val.type != GRAN_VAL_LIST) return gran_val_null();
+    if (list_val.type != GRAN_VAL_LIST || index_val.type != GRAN_VAL_NUMBER) return gran_val_null();
     GranList* list = list_val.as.list;
     long long idx = (long long)index_val.as.number;
-    if (idx < 0) idx += list->length;
+    if (idx < 0) idx += (long long)list->length;
     if (idx < 0 || (size_t)idx >= list->length) return gran_val_null();
     GranValue removed = list->items[idx];
     for (size_t i = (size_t)idx; i + 1 < list->length; i++) {
@@ -562,7 +564,7 @@ GranValue gran_list_remove(GranValue list_val, GranValue index_val) {
 }
 
 GranValue gran_list_insert(GranValue list_val, GranValue index_val, GranValue elem) {
-    if (list_val.type != GRAN_VAL_LIST) return list_val;
+    if (list_val.type != GRAN_VAL_LIST || index_val.type != GRAN_VAL_NUMBER) return list_val;
     GranList* list = list_val.as.list;
     long long idx = (long long)index_val.as.number;
     if (idx < 0) idx = 0;
@@ -2230,19 +2232,29 @@ GranValue gran_list_join(GranValue list_val, GranValue delim_val) {
         return gran_val_string("");
     }
     char** parts = (char**)malloc(sizeof(char*) * l->length);
+    size_t* lens = (size_t*)malloc(sizeof(size_t) * l->length);
     size_t total_len = 0;
     for (size_t i = 0; i < l->length; i++) {
         parts[i] = gran_to_string(l->items[i]);
-        total_len += strlen(parts[i]);
+        lens[i] = strlen(parts[i]);
+        total_len += lens[i];
         if (i > 0) total_len += dlen;
     }
     char* res = (char*)malloc(total_len + 1);
-    res[0] = '\0';
+    char* cur = res;
     for (size_t i = 0; i < l->length; i++) {
-        if (i > 0) strcat(res, delim);
-        strcat(res, parts[i]);
+        if (i > 0 && dlen > 0) {
+            memcpy(cur, delim, dlen);
+            cur += dlen;
+        }
+        if (lens[i] > 0) {
+            memcpy(cur, parts[i], lens[i]);
+            cur += lens[i];
+        }
         free(parts[i]);
     }
+    *cur = '\0';
+    free(lens);
     free(parts);
     free(delim);
     GranValue v;

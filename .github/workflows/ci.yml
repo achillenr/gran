@@ -2,9 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
-    branches: [main]
 
 jobs:
   bootstrap-and-test:
@@ -20,5 +18,5 @@ jobs:
         run: gcc -fsyntax-only -Wall -Wextra -Wshadow -Wundef -Igran gran/runtime.c
       - name: Bootstrap compilers and verify Stage-2 == Stage-3 self-hosting
         run: python -m gran.cli bootstrap --verify-selfhost
-      - name: Run full test suite (native, negative, examples, Python, self-host)
+      - name: Run full test suite (native, negative, examples, Python, PE32+ & Stage-2)
         run: python tests/run_tests.py

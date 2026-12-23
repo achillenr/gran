@@ -346,8 +346,9 @@ fn emit_rt_containers_sys(buf, ctx):
     patch_here(buf, je_lc_t)
     rt_end(buf, f_lc)
 
-    // rt_list_join(rcx = list, rdx = sep GranStr*) -> rax = GranStr* (gardes type!)
-    var f_lj = rt_begin(buf, ctx, "rt_list_join", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 48)
+    // rt_list_join(rcx = list, rdx = sep GranStr*) -> rax = GranStr* (O(N) 2 passes + gardes!)
+    // [rsp+32] = sep, [rsp+40] = tmp_strs_ptr, [rsp+48] = total_bytes, [rsp+56] = res_str
+    var f_lj = rt_begin(buf, ctx, "rt_list_join", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 64)
     var lj_nh1 = emit_jcc_not_heap(buf, reg_rcx(), reg_r10())
     emit_cmp_mi(buf, reg_rcx(), 8, -5)
     var jne_lj_b1 = emit_jcc_ph(buf, cond_jne())
@@ -356,46 +357,88 @@ fn emit_rt_containers_sys(buf, ctx):
     var jne_lj_b2 = emit_jcc_ph(buf, cond_jne())
     emit_mov_rr(buf, reg_rbx(), reg_rcx()) // list
     emit_mov_mr(buf, reg_rsp(), 32, reg_rdx()) // sep
-    emit_xor_rr(buf, reg_rcx(), reg_rcx())
-    emit_call_rt(buf, ctx, "rt_str_new")
-    emit_mov_rr(buf, reg_r14(), reg_rax()) // acc = ""
-    emit_xor_rr(buf, reg_rsi(), reg_rsi()) // i = 0
     emit_mov_rm(buf, reg_rdi(), reg_rbx(), 16) // len
-    var lj_loop = buf.length()
+    emit_test_rr(buf, reg_rdi(), reg_rdi())
+    var jz_lj_empty = emit_jcc_ph(buf, cond_je())
+
+    // Allouer tableau temporaire de len pointeurs GranStr*
+    emit_mov_rr(buf, reg_rcx(), reg_rdi())
+    emit_shl_ri(buf, reg_rcx(), 3)
+    emit_call_rt(buf, ctx, "rt_alloc")
+    emit_mov_mr(buf, reg_rsp(), 40, reg_rax()) // tmp_strs_ptr
+    emit_mov_mi32(buf, reg_rsp(), 48, 0)       // total_bytes = 0
+
+    // Passe 1 : convertir chaque element en GranStr* et sommer les longueurs
+    emit_xor_rr(buf, reg_rsi(), reg_rsi()) // i = 0
+    var lj_p1 = buf.length()
     emit_cmp_rr(buf, reg_rsi(), reg_rdi())
-    var jge_lj_done = emit_jcc_ph(buf, cond_jge())
-    emit_test_rr(buf, reg_rsi(), reg_rsi())
-    var jz_lj_nosep = emit_jcc_ph(buf, cond_je())
-    emit_mov_rr(buf, reg_rcx(), reg_r14())
-    emit_mov_rm(buf, reg_rdx(), reg_rsp(), 32)
-    emit_call_rt(buf, ctx, "rt_str_concat")
-    emit_mov_rr(buf, reg_rcx(), reg_r14())
-    emit_mov_rr(buf, reg_r14(), reg_rax())
-    emit_call_rt(buf, ctx, "rt_release")
-    patch_here(buf, jz_lj_nosep)
-    emit_mov_rm(buf, reg_rax(), reg_rbx(), 24)
+    var jge_lj_p1d = emit_jcc_ph(buf, cond_jge())
+    emit_mov_rm(buf, reg_rax(), reg_rbx(), 24) // items
     emit_mov_rm_idx(buf, reg_rcx(), reg_rax(), reg_rsi(), 3, 0)
     emit_call_rt(buf, ctx, "rt_to_str")
-    emit_mov_mr(buf, reg_rsp(), 40, reg_rax()) // elem_str
-    emit_mov_rr(buf, reg_rcx(), reg_r14())
-    emit_mov_rr(buf, reg_rdx(), reg_rax())
-    emit_call_rt(buf, ctx, "rt_str_concat")
-    emit_mov_rr(buf, reg_rcx(), reg_r14())
-    emit_mov_rr(buf, reg_r14(), reg_rax())
-    emit_call_rt(buf, ctx, "rt_release")
-    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 40)
-    emit_call_rt(buf, ctx, "rt_release")
+    emit_mov_rm(buf, reg_rdx(), reg_rsp(), 40) // tmp_strs_ptr
+    emit_mov_mr_idx(buf, reg_rdx(), reg_rsi(), 3, 0, reg_rax())
+    emit_mov_rm(buf, reg_rcx(), reg_rax(), 16) // elem_len
+    emit_mov_rm(buf, reg_rdx(), reg_rsp(), 48)
+    emit_add_rr(buf, reg_rdx(), reg_rcx())
+    emit_mov_mr(buf, reg_rsp(), 48, reg_rdx())
     emit_inc_r(buf, reg_rsi())
-    emit_jmp_to(buf, lj_loop)
-    patch_here(buf, jge_lj_done)
-    emit_mov_rr(buf, reg_rax(), reg_r14())
+    emit_jmp_to(buf, lj_p1)
+
+    patch_here(buf, jge_lj_p1d)
+    // Ajouter (len - 1) * sep_len
+    emit_mov_rr(buf, reg_rax(), reg_rdi())
+    emit_dec_r(buf, reg_rax())
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 32) // sep
+    emit_mov_rm(buf, reg_rcx(), reg_rcx(), 16) // sep_len
+    emit_imul_rr(buf, reg_rax(), reg_rcx())
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 48)
+    emit_add_rr(buf, reg_rcx(), reg_rax()) // total_len final
+    emit_call_rt(buf, ctx, "rt_str_new")
+    emit_mov_mr(buf, reg_rsp(), 56, reg_rax()) // res_str
+    emit_lea_rm(buf, reg_r14(), reg_rax(), 24) // dst cursor
+
+    // Passe 2 : copier sep + elements en 1 passe lineaire O(N) et liberer tmp_strs
+    emit_xor_rr(buf, reg_rbx(), reg_rbx()) // i = 0 (rbx libre maintenant, len dans [rsp+48]!)
+    emit_mov_mr(buf, reg_rsp(), 48, reg_rdi()) // save len
+    var lj_p2 = buf.length()
+    emit_mov_rm(buf, reg_rax(), reg_rsp(), 48) // len
+    emit_cmp_rr(buf, reg_rbx(), reg_rax())
+    var jge_lj_p2d = emit_jcc_ph(buf, cond_jge())
+    emit_test_rr(buf, reg_rbx(), reg_rbx())
+    var jz_lj_nosep = emit_jcc_ph(buf, cond_je())
+    emit_mov_rm(buf, reg_rax(), reg_rsp(), 32) // sep
+    emit_mov_rm(buf, reg_rcx(), reg_rax(), 16) // sep_len
+    emit_lea_rm(buf, reg_rsi(), reg_rax(), 24)
+    emit_mov_rr(buf, reg_rdi(), reg_r14())
+    emit_rep_movsb(buf)
+    emit_mov_rr(buf, reg_r14(), reg_rdi())
+    patch_here(buf, jz_lj_nosep)
+    emit_mov_rm(buf, reg_rax(), reg_rsp(), 40) // tmp_strs_ptr
+    emit_mov_rm_idx(buf, reg_rax(), reg_rax(), reg_rbx(), 3, 0) // elem_str
+    emit_mov_rm(buf, reg_rcx(), reg_rax(), 16) // elem_len
+    emit_lea_rm(buf, reg_rsi(), reg_rax(), 24)
+    emit_mov_rr(buf, reg_rdi(), reg_r14())
+    emit_rep_movsb(buf)
+    emit_mov_rr(buf, reg_r14(), reg_rdi())
+    // Liberer elem_str
+    emit_mov_rm(buf, reg_rax(), reg_rsp(), 40)
+    emit_mov_rm_idx(buf, reg_rcx(), reg_rax(), reg_rbx(), 3, 0)
+    emit_call_rt(buf, ctx, "rt_release")
+    emit_inc_r(buf, reg_rbx())
+    emit_jmp_to(buf, lj_p2)
+
+    patch_here(buf, jge_lj_p2d)
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 40)
+    emit_call_rt(buf, ctx, "rt_free")
+    emit_mov_rm(buf, reg_rax(), reg_rsp(), 56)
     var jmp_lj_end = emit_jmp_ph(buf)
     patch_jmps(buf, lj_nh1)
     patch_here(buf, jne_lj_b1)
     patch_jmps(buf, lj_nh2)
     patch_here(buf, jne_lj_b2)
-    emit_xor_rr(buf, reg_rcx(), reg_rcx())
-    emit_call_rt(buf, ctx, "rt_str_new")
+    patch_here(buf, jz_lj_empty)
+    emit_load_immortal_str(buf, ctx, reg_rax(), "")
     patch_here(buf, jmp_lj_end)
     rt_end(buf, f_lj)
 
@@ -1292,6 +1335,9 @@ fn emit_rt_containers_sys(buf, ctx):
     emit_call_iat(buf, ctx, "iat_ticks")
     emit_box_int(buf, reg_rax(), reg_r10())
     rt_end(buf, f_tks)
+
+    if ctx["uses_gui"] != true:
+        return
 
     var f_gk = rt_begin(buf, ctx, "rt_get_key", [], 32)
     emit_call_rt(buf, ctx, "rt_to_int")

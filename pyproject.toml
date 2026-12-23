@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "gran-lang"
 version = "2.1.0"
-description = "Langage de programmation compilé auto-hébergé (PE32+ x86-64 natif, valeurs taggées, floats, structs, entities, enums)"
+description = "Langage de programmation compilé auto-hébergé (PE32+ x86-64 natif, NaN-boxing 64-bit, floats, structs, entities, enums)"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
@@ -14,4 +14,9 @@ requires-python = ">=3.10"
 gran = "gran.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["gran*"]
+include = ["gran*", "compiler*", "stdlib*"]
+
+[tool.setuptools.package-data]
+gran = ["runtime.c", "runtime.h"]
+compiler = ["*.gran"]
+stdlib = ["*.gran"]

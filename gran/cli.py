@@ -206,12 +206,13 @@ def cmd_repl(args):
                 block_lines.append(cont.rstrip())
         block = "\n".join(block_lines)
 
-        is_top_decl = any(line.startswith(kw) for kw in ("fn ", "entity ", "struct ", "enum ", "import "))
+        is_top_decl = any(line.startswith(kw) for kw in ("fn ", "entity ", "struct ", "enum ", "import ", "const "))
         is_decl = _is_repl_declaration(block)
         is_control = any(line.startswith(kw) for kw in ("if ", "while ", "for ", "print"))
+        is_mutating_stmt = is_decl or bool(re.search(r"(\+\+|--)\s*$", line)) or ".add(" in line or ".remove(" in line
 
         test_block = block
-        if not is_decl and not is_control and len(block_lines) == 1:
+        if not is_mutating_stmt and not is_control and len(block_lines) == 1:
             test_block = f"print({line})"
 
         candidate_source = _build_repl_program(session_decls, session_stmts, test_block, is_top_decl)
@@ -226,7 +227,7 @@ def cmd_repl(args):
                 print(proc.stdout, end="")
             if proc.stderr:
                 print(proc.stderr, end="", file=sys.stderr)
-            if proc.returncode == 0 and is_decl:
+            if proc.returncode == 0 and (is_mutating_stmt or (is_control and not line.startswith("print"))):
                 if is_top_decl:
                     session_decls.append(block)
                 else:
@@ -287,7 +288,7 @@ def main():
 
     run_parser = subparsers.add_parser("run", help="Compiler et exécuter immédiatement un fichier .gran")
     run_parser.add_argument("input_file", help="Chemin du fichier source .gran")
-    run_parser.add_argument("extra_args", nargs="*", help="Arguments à passer au programme")
+    run_parser.add_argument("extra_args", nargs=argparse.REMAINDER, help="Arguments à passer au programme")
     run_parser.set_defaults(func=cmd_run)
 
     compile_parser = subparsers.add_parser("compile", help="Compiler un fichier .gran en exécutable Windows (.exe)")

@@ -1176,6 +1176,16 @@ fn compile_program_to_c(stmts):
 
     return c_code
 
+fn is_safe_shell_path(p):
+    var i = 0
+    var l = p.length()
+    while i < l:
+        var ch = p[i]
+        if ch == "\"" or ch == "&" or ch == "|" or ch == ";" or ch == "<" or ch == ">" or ch == "^" or ch == "%" or ch == "`" or ch == "\n" or ch == "\r":
+            return false
+        i += 1
+    return true
+
 // --- [5] DRIVER CLI DU COMPILATEUR ---
 
 gran:
@@ -1214,7 +1224,10 @@ gran:
         else:
             arg_idx += 1
 
-    // Vérifier l'existence du fichier source
+    // Vérifier l'existence du fichier source et valider l'absence de metacaracteres shell
+    if not is_safe_shell_path(input_file) or not is_safe_shell_path(output_exe):
+        print("Erreur : Chemin de fichier invalide (caracteres shell interdits).")
+        return 1
     if not file_exists(input_file):
         print("Erreur : Le fichier source introuvable :", input_file)
         return 1

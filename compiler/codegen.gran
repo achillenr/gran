@@ -189,7 +189,11 @@ fn env_declare_local(env, name, is_const, vtype, ln, ctx):
         frame["saved_regs"][name] = env["reg_vars"][name]
     var b_reg = null
     var b_slot = -1
-    if env["free_regs"].length() > 0:
+    var use_reg = (env["free_regs"].length() > 0)
+    if use_reg and env["hot_vars"] != null and env["hot_vars"]["__active"] == true:
+        if env["hot_vars"][name] != true:
+            use_reg = false
+    if use_reg:
         b_reg = env["free_regs"][0]
         env["free_regs"].remove(0)
         env["reg_vars"][name] = b_reg
@@ -240,10 +244,81 @@ fn reject_named_args(arg_list, desc, ln, ctx):
         i += 1
     return false
 
+fn is_pure_arg(expr, env):
+    if expr == null: return false
+    var k = expr["kind"]
+    if k == "LiteralNumber" or k == "LiteralFloat" or k == "LiteralBool" or k == "LiteralNull" or k == "LiteralString":
+        return true
+    if k == "Identifier" and env["locals"][expr["name"]] != null:
+        return true
+    return false
+
+fn all_pure_args(arg_list, env):
+    var i = 0
+    while i < arg_list.length():
+        if not is_pure_arg(arg_list[i], env):
+            return false
+        i += 1
+    return true
+
+// Charge un argument pur directement dans dst_reg (ne clobber aucun autre registre d'argument !)
+fn emit_load_pure_arg(buf, expr, dst_reg, env, ctx):
+    var k = expr["kind"]
+    if k == "LiteralNumber":
+        var nstr = expr["val"]
+        if int_str_fits_int48(nstr):
+            emit_mov_int_lit(buf, dst_reg, gran_str_to_int(nstr))
+        else:
+            emit_load_float_lit(buf, ctx, dst_reg, nstr)
+        return
+    if k == "LiteralFloat":
+        emit_load_float_lit(buf, ctx, dst_reg, expr["val"])
+        return
+    if k == "LiteralBool":
+        if expr["val"]: emit_mov_ri32(buf, dst_reg, 6)
+        else: emit_mov_ri32(buf, dst_reg, 2)
+        return
+    if k == "LiteralNull":
+        emit_xor_rr(buf, dst_reg, dst_reg)
+        return
+    if k == "LiteralString":
+        emit_load_immortal_str(buf, ctx, dst_reg, expr["val"])
+        return
+    if k == "Identifier":
+        emit_load_local(buf, env, expr["name"], dst_reg)
+        return
+
 // Appel Win64 generique (fonction directe ou indirecte)
-// ZERO ecriture dans le shadow space [rsp+0..31], verification arity sur appels indirects, liberation temporaires !
+// Fast-path arguments purs (0 spill, 0 retain/release) + chemin general sans shadow space violation !
 fn emit_win64_call(buf, arg_exprs, target_fn_name, callee_expr, env, ctx):
     var argc = arg_exprs.length()
+
+    // Fast-path : appel direct avec arguments 100% purs (litteraux / variables locales)
+    if target_fn_name != null and all_pure_args(arg_exprs, env):
+        var p_cstack = 0
+        if argc > 4:
+            p_cstack = align_up(32 + ((argc - 4) * 8), 16)
+            emit_sub_ri(buf, reg_rsp(), p_cstack)
+            var psi = 4
+            while psi < argc:
+                emit_load_pure_arg(buf, arg_exprs[psi], reg_rax(), env, ctx)
+                emit_mov_mr(buf, reg_rsp(), 32 + ((psi - 4) * 8), reg_rax())
+                psi += 1
+        if argc >= 1: emit_load_pure_arg(buf, arg_exprs[0], reg_rcx(), env, ctx)
+        if argc >= 2: emit_load_pure_arg(buf, arg_exprs[1], reg_rdx(), env, ctx)
+        if argc >= 3: emit_load_pure_arg(buf, arg_exprs[2], reg_r8(), env, ctx)
+        if argc >= 4: emit_load_pure_arg(buf, arg_exprs[3], reg_r9(), env, ctx)
+        var p_toff = ctx["fn_table"][target_fn_name]
+        if p_toff != null:
+            emit_call_rel32(buf, p_toff - (buf.length() + 5))
+        else:
+            var p_cpos = buf.length()
+            emit_call_rel32(buf, 0)
+            ctx["fn_patches"].add([p_cpos, target_fn_name])
+        if p_cstack > 0:
+            emit_add_ri(buf, reg_rsp(), p_cstack)
+        return
+
     var t_callee = -1
     var callee_is_scal = true
     if target_fn_name == null:
@@ -497,8 +572,12 @@ fn emit_binop_call(buf, op, ctx):
     elif op == ">": emit_call_rt(buf, ctx, "rt_gt")
     elif op == ">=": emit_call_rt(buf, ctx, "rt_gte")
 
-// Fast-path inline entier (AVEC garde overflow int48 -> auto-promo float!) + SSE2 float
+// Fast-path inline entier + SSE2 float dans les boucles chaudes (loop_depth > 0) ;
+// hors boucle, appel compact 5 octets vers rt_* pour garder un binaire < 300 Ko !
 fn emit_binop_fast(buf, op, ctx):
+    if ctx["loop_depth"] <= 0:
+        emit_binop_call(buf, op, ctx)
+        return
     if op == "+" or op == "-" or op == "*":
         // 1. Fast-path deux entiers
         var jne_ni = emit_jcc_not_both_int(buf, reg_rcx(), reg_rdx(), reg_r10())
@@ -604,10 +683,33 @@ fn cmp_inv_cond(op):
     if op == "==": return cond_jne()
     return cond_je() // !=
 
-// Branchement conditionnel fusionne (if / while) -> liste de patchs vers le label FAUX
-// Libere proprement tous les temporaires possedes avant de sauter !
+// Branchement conditionnel fusionne (inline dans boucles chaudes, compact hors boucle) -> liste de patchs FAUX
 fn emit_jump_if_false(buf, cond, env, ctx):
     var false_jmps = []
+    if ctx["loop_depth"] <= 0:
+        if cond["kind"] == "BinaryOp":
+            var op0 = cond["op"]
+            if op0 == "<" or op0 == "<=" or op0 == ">" or op0 == ">=" or op0 == "==" or op0 == "!=":
+                compile_expr(buf, cond, env, ctx)
+                emit_cmp_ri(buf, reg_rax(), 6)
+                false_jmps.add(emit_jcc_ph(buf, cond_jne()))
+                return false_jmps
+        compile_expr(buf, cond, env, ctx)
+        var c_scal0 = is_scalar_expr(cond, ctx)
+        if c_scal0:
+            emit_mov_rr(buf, reg_rcx(), reg_rax())
+            emit_call_rt(buf, ctx, "rt_is_truthy")
+        else:
+            var t_c0 = env_alloc_temp(env)
+            emit_mov_mr(buf, reg_rbp(), -t_c0, reg_rax())
+            emit_mov_rr(buf, reg_rcx(), reg_rax())
+            emit_call_rt(buf, ctx, "rt_is_truthy")
+            emit_release_temp_keep_rax(buf, t_c0, false, env, ctx)
+            env_free_temp(env, t_c0)
+        emit_test_rr(buf, reg_rax(), reg_rax())
+        false_jmps.add(emit_jcc_ph(buf, cond_je()))
+        return false_jmps
+
     if cond["kind"] == "BinaryOp":
         var op = cond["op"]
         if op == "<" or op == "<=" or op == ">" or op == ">=" or op == "==" or op == "!=":
@@ -770,10 +872,16 @@ fn check_arity(ctx, name, got, expected, ln):
         return false
     return true
 
-// Helper interne pour appels builtins runtime (1, 2 ou 3 args) sans shadow space violation ni fuite !
+// Helper interne pour appels builtins runtime (0..3 args) : fast-path arguments purs + zero fuite !
 fn emit_rt_call_args(buf, arg_exprs, rt_name, env, ctx):
     var argc = arg_exprs.length()
     if argc == 0:
+        emit_call_rt(buf, ctx, rt_name)
+        return
+    if all_pure_args(arg_exprs, env):
+        if argc >= 1: emit_load_pure_arg(buf, arg_exprs[0], reg_rcx(), env, ctx)
+        if argc >= 2: emit_load_pure_arg(buf, arg_exprs[1], reg_rdx(), env, ctx)
+        if argc >= 3: emit_load_pure_arg(buf, arg_exprs[2], reg_r8(), env, ctx)
         emit_call_rt(buf, ctx, rt_name)
         return
     if argc == 1:
@@ -854,10 +962,7 @@ fn compile_expr(buf, expr, env, ctx):
         return
 
     if k == "LiteralString":
-        var s = expr["val"]
-        emit_load_cstr(buf, ctx, reg_rcx(), s)
-        emit_mov_ri32(buf, reg_rdx(), s.length())
-        emit_call_rt(buf, ctx, "rt_str_from_literal")
+        emit_load_immortal_str(buf, ctx, reg_rax(), expr["val"])
         return
 
     if k == "Identifier":
@@ -971,12 +1076,16 @@ fn compile_expr(buf, expr, env, ctx):
         var left = expr["left"]
         var right = expr["right"]
 
-        // Specialisation zero-spill : expr (+|-) imm_int (avec garde overflow int48!)
+        // Specialisation zero-spill : expr (+|-) imm_int (inline en boucle chaude, compact hors boucle)
         if (op == "+" or op == "-") and right["kind"] == "LiteralNumber" and int_str_fits_int48(right["val"]):
             var rv = gran_str_to_int(right["val"])
             if rv >= -2147483647 and rv <= 2147483647:
                 if left["kind"] == "Identifier" and env["locals"][left["name"]] != null:
                     emit_load_local(buf, env, left["name"], reg_rcx())
+                    if ctx["loop_depth"] <= 0:
+                        emit_mov_int_lit(buf, reg_rdx(), rv)
+                        emit_binop_call(buf, op, ctx)
+                        return
                     var jne_is1 = emit_jcc_not_int(buf, reg_rcx(), reg_r10())
                     emit_mov_rr(buf, reg_rax(), reg_rcx())
                     if op == "+": emit_add_ri(buf, reg_rax(), rv)
@@ -997,16 +1106,20 @@ fn compile_expr(buf, expr, env, ctx):
                     t_bl1 = env_alloc_temp(env)
                     emit_mov_mr(buf, reg_rbp(), -t_bl1, reg_rax())
                 emit_mov_rr(buf, reg_rcx(), reg_rax())
-                var jne_islow = emit_jcc_not_int(buf, reg_rcx(), reg_r10())
-                if op == "+": emit_add_ri(buf, reg_rax(), rv)
-                else: emit_sub_ri(buf, reg_rax(), rv)
-                var jne_iovf = emit_jcc_not_int(buf, reg_rax(), reg_r10())
-                var jmp_id = emit_jmp_ph(buf)
-                patch_here(buf, jne_islow)
-                patch_here(buf, jne_iovf)
-                emit_mov_int_lit(buf, reg_rdx(), rv)
-                emit_binop_call(buf, op, ctx)
-                patch_here(buf, jmp_id)
+                if ctx["loop_depth"] <= 0:
+                    emit_mov_int_lit(buf, reg_rdx(), rv)
+                    emit_binop_call(buf, op, ctx)
+                else:
+                    var jne_islow = emit_jcc_not_int(buf, reg_rcx(), reg_r10())
+                    if op == "+": emit_add_ri(buf, reg_rax(), rv)
+                    else: emit_sub_ri(buf, reg_rax(), rv)
+                    var jne_iovf = emit_jcc_not_int(buf, reg_rax(), reg_r10())
+                    var jmp_id = emit_jmp_ph(buf)
+                    patch_here(buf, jne_islow)
+                    patch_here(buf, jne_iovf)
+                    emit_mov_int_lit(buf, reg_rdx(), rv)
+                    emit_binop_call(buf, op, ctx)
+                    patch_here(buf, jmp_id)
                 if t_bl1 >= 0:
                     emit_release_temp_keep_rax(buf, t_bl1, false, env, ctx)
                     env_free_temp(env, t_bl1)
@@ -1706,6 +1819,12 @@ fn compile_stmt(buf, stmt, env, ctx):
         return
 
     if k == "IndexAssignStmt":
+        if is_pure_arg(stmt["target"], env) and is_pure_arg(stmt["index"], env) and is_pure_arg(stmt["val"], env):
+            emit_load_pure_arg(buf, stmt["target"], reg_rcx(), env, ctx)
+            emit_load_pure_arg(buf, stmt["index"], reg_rdx(), env, ctx)
+            emit_load_pure_arg(buf, stmt["val"], reg_r8(), env, ctx)
+            emit_call_rt(buf, ctx, "rt_index_set")
+            return
         compile_expr(buf, stmt["target"], env, ctx)
         var t_ia_t = env_alloc_temp(env)
         var s_ia_t = is_scalar_expr(stmt["target"], ctx)
@@ -1793,10 +1912,18 @@ fn compile_stmt(buf, stmt, env, ctx):
 
             var lreg = env["reg_vars"][name]
             var vexpr = stmt["val"]
-            // Ultra fast-path : var (+=|-=) imm_int (AVEC garde overflow int48 !)
+            // Ultra fast-path : var (+=|-=) imm_int (inline en boucle chaude, compact hors boucle)
             if (op == "+" or op == "-") and vexpr["kind"] == "LiteralNumber" and int_str_fits_int48(vexpr["val"]):
                 var cv = gran_str_to_int(vexpr["val"])
                 if cv >= -2147483647 and cv <= 2147483647:
+                    if ctx["loop_depth"] <= 0:
+                        emit_load_local(buf, env, name, reg_rcx())
+                        emit_mov_int_lit(buf, reg_rdx(), cv)
+                        emit_binop_call(buf, op, ctx)
+                        emit_load_local(buf, env, name, reg_rcx())
+                        emit_inline_release_rcx_keep_rax(buf, env, ctx)
+                        emit_store_local(buf, env, name, reg_rax())
+                        return
                     if lreg != null:
                         var jne_cas1 = emit_jcc_not_int(buf, lreg, reg_r10())
                         emit_mov_rr(buf, reg_rax(), lreg)
@@ -2320,13 +2447,7 @@ fn compile_stmt(buf, stmt, env, ctx):
             emit_cleanup_scopes_from(buf, 0, env, ctx)
             emit_xor_rr(buf, reg_rax(), reg_rax())
 
-        emit_lea_rm(buf, reg_rsp(), reg_rbp(), -32)
-        emit_pop_r(buf, reg_r14())
-        emit_pop_r(buf, reg_rdi())
-        emit_pop_r(buf, reg_rsi())
-        emit_pop_r(buf, reg_rbx())
-        emit_pop_r(buf, reg_rbp())
-        emit_ret(buf)
+        emit_fn_epilogue(buf, env)
         return
 
     if k == "PrintStmt":
@@ -2361,53 +2482,239 @@ fn compile_stmt(buf, stmt, env, ctx):
         return
 
     if k == "ExprStmt":
-        compile_expr(buf, stmt["expr"], env, ctx)
-        if not is_scalar_expr(stmt["expr"], ctx):
+        var ex = stmt["expr"]
+        // Fast-path compact : local.add(expr_scalaire_ou_local) sans surcharge struct -> 0 retain/release !
+        if ex["kind"] == "MethodCall" and ex["method"] == "add" and ex["args"].length() == 1:
+            var mc_add = ctx["method_dispatch"]["add"]
+            if (mc_add == null or mc_add.length() == 0) and ex["target"]["kind"] == "Identifier" and env["locals"][ex["target"]["name"]] != null:
+                var add_arg = ex["args"][0]
+                if add_arg["kind"] != "NamedArg" and is_scalar_expr(add_arg, ctx):
+                    compile_expr(buf, add_arg, env, ctx)
+                    emit_mov_rr(buf, reg_rdx(), reg_rax())
+                    emit_load_local(buf, env, ex["target"]["name"], reg_rcx())
+                    emit_call_rt(buf, ctx, "rt_list_push_raw")
+                    return
+        compile_expr(buf, ex, env, ctx)
+        if not is_scalar_expr(ex, ctx):
             emit_mov_rr(buf, reg_rcx(), reg_rax())
             emit_inline_release_rcx(buf, ctx)
         return
 
-// --- [3] COMPILATION D'UNE FONCTION (ABI WIN64 COMPLET) ---
+// --- [3] COMPILATION D'UNE FONCTION (PROLOGUE ADAPTATIF + REGALLOC PONDERE + PDATA) ---
+
+fn emit_fn_epilogue(buf, env):
+    var sregs = env["saved_regs"]
+    var n = sregs.length()
+    if n == 0:
+        emit_mov_rr(buf, reg_rsp(), reg_rbp())
+    else:
+        emit_lea_rm(buf, reg_rsp(), reg_rbp(), -(n * 8))
+    var i = n - 1
+    while i >= 0:
+        emit_pop_r(buf, sregs[i])
+        i -= 1
+    emit_pop_r(buf, reg_rbp())
+    emit_ret(buf)
+
+fn cg_add_weight(weights, names, vname, w):
+    if weights[vname] == null:
+        weights[vname] = w
+        names.add(vname)
+    else:
+        weights[vname] = weights[vname] + w
+
+fn cg_scan_expr_weights(e, w, weights, names):
+    if e == null: return
+    var k = e["kind"]
+    if k == "Identifier":
+        cg_add_weight(weights, names, e["name"], w)
+    elif k == "UnaryOp":
+        cg_scan_expr_weights(e["operand"], w, weights, names)
+    elif k == "BinaryOp":
+        cg_scan_expr_weights(e["left"], w, weights, names)
+        cg_scan_expr_weights(e["right"], w, weights, names)
+    elif k == "CallExpr":
+        cg_scan_expr_weights(e["callee"], w, weights, names)
+        var ca = e["args"]
+        var i = 0
+        while i < ca.length():
+            if ca[i]["kind"] == "NamedArg": cg_scan_expr_weights(ca[i]["val"], w, weights, names)
+            else: cg_scan_expr_weights(ca[i], w, weights, names)
+            i += 1
+    elif k == "MethodCall":
+        cg_scan_expr_weights(e["target"], w, weights, names)
+        var ma = e["args"]
+        var i2 = 0
+        while i2 < ma.length():
+            if ma[i2]["kind"] == "NamedArg": cg_scan_expr_weights(ma[i2]["val"], w, weights, names)
+            else: cg_scan_expr_weights(ma[i2], w, weights, names)
+            i2 += 1
+    elif k == "IndexExpr":
+        cg_scan_expr_weights(e["target"], w, weights, names)
+        cg_scan_expr_weights(e["index"], w, weights, names)
+    elif k == "SliceExpr":
+        cg_scan_expr_weights(e["target"], w, weights, names)
+        cg_scan_expr_weights(e["start"], w, weights, names)
+        cg_scan_expr_weights(e["end"], w, weights, names)
+    elif k == "MemberExpr":
+        cg_scan_expr_weights(e["target"], w, weights, names)
+    elif k == "ListLiteral":
+        var its = e["items"]
+        var i3 = 0
+        while i3 < its.length():
+            cg_scan_expr_weights(its[i3], w, weights, names)
+            i3 += 1
+    elif k == "DictLiteral":
+        var ents = e["entries"]
+        var i4 = 0
+        while i4 < ents.length():
+            cg_scan_expr_weights(ents[i4]["key"], w, weights, names)
+            cg_scan_expr_weights(ents[i4]["val"], w, weights, names)
+            i4 += 1
+
+fn cg_scan_stmt_weights(stmts, w, weights, names, decl_count_box):
+    if stmts == null: return
+    var i = 0
+    while i < stmts.length():
+        var st = stmts[i]
+        var k = st["kind"]
+        if k == "VarDecl" or k == "ConstDecl":
+            decl_count_box[0] = decl_count_box[0] + 1
+            cg_add_weight(weights, names, st["name"], w)
+            cg_scan_expr_weights(st["init"], w, weights, names)
+        elif k == "AssignStmt":
+            cg_add_weight(weights, names, st["target"]["name"], w)
+            cg_scan_expr_weights(st["val"], w, weights, names)
+        elif k == "CompoundAssignStmt":
+            cg_scan_expr_weights(st["target"], w, weights, names)
+            cg_scan_expr_weights(st["val"], w, weights, names)
+        elif k == "IndexAssignStmt":
+            cg_scan_expr_weights(st["target"], w, weights, names)
+            cg_scan_expr_weights(st["index"], w, weights, names)
+            cg_scan_expr_weights(st["val"], w, weights, names)
+        elif k == "MemberAssignStmt":
+            cg_scan_expr_weights(st["target"], w, weights, names)
+            cg_scan_expr_weights(st["val"], w, weights, names)
+        elif k == "ReturnStmt":
+            cg_scan_expr_weights(st["expr"], w, weights, names)
+        elif k == "ExprStmt":
+            cg_scan_expr_weights(st["expr"], w, weights, names)
+        elif k == "PrintStmt":
+            var pa = st["args"]
+            var pi = 0
+            while pi < pa.length():
+                cg_scan_expr_weights(pa[pi], w, weights, names)
+                pi += 1
+        elif k == "IfStmt":
+            cg_scan_expr_weights(st["cond"], w, weights, names)
+            cg_scan_stmt_weights(st["then"], w, weights, names, decl_count_box)
+            cg_scan_stmt_weights(st["else"], w, weights, names, decl_count_box)
+        elif k == "WhileStmt":
+            var w_in = w * 10
+            if w_in > 100000: w_in = 100000
+            cg_scan_expr_weights(st["cond"], w_in, weights, names)
+            cg_scan_stmt_weights(st["body"], w_in, weights, names, decl_count_box)
+        elif k == "ForInStmt":
+            decl_count_box[0] = decl_count_box[0] + 1
+            var w_in2 = w * 10
+            if w_in2 > 100000: w_in2 = 100000
+            cg_scan_expr_weights(st["iter"], w, weights, names)
+            cg_add_weight(weights, names, st["var"], w_in2)
+            cg_scan_stmt_weights(st["body"], w_in2, weights, names, decl_count_box)
+        i += 1
 
 fn compile_fn_decl(buf, stmt, ctx):
     var fn_name = stmt["name"]
     var ln = stmt["line"]
-    ctx["fn_table"][fn_name] = buf.length()
+    var fn_start = buf.length()
+    ctx["fn_table"][fn_name] = fn_start
 
+    var params = stmt["params"]
+    var body = stmt["body"]
+
+    // Analyse de poids des variables par profondeur de boucle (top-4 -> RBX/RSI/RDI/R14)
+    var weights = {}
+    var wnames = []
+    var decl_box = [params.length()]
+    var pwi = 0
+    while pwi < params.length():
+        cg_add_weight(weights, wnames, params[pwi], 2)
+        pwi += 1
+    cg_scan_stmt_weights(body, 1, weights, wnames, decl_box)
+
+    var total_vars = decl_box[0]
+    var all_pool = [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()]
+    var reg_count = total_vars
+    if reg_count > 4: reg_count = 4
+    var saved_regs = []
+    var free_regs = []
+    var rci = 0
+    while rci < reg_count:
+        saved_regs.add(all_pool[rci])
+        free_regs.add(all_pool[rci])
+        rci += 1
+
+    // Selectionner les top-4 variables les plus chaudes si > 4 variables dans la fonction
+    var hot_vars = {}
+    if total_vars > 4:
+        hot_vars["__active"] = true
+        var picked = {}
+        var pk = 0
+        while pk < 4:
+            var best_n = ""
+            var best_w = -1
+            var wi = 0
+            while wi < wnames.length():
+                var wn = wnames[wi]
+                if picked[wn] != true and weights[wn] > best_w:
+                    best_w = weights[wn]
+                    best_n = wn
+                wi += 1
+            if best_n == "":
+                break
+            picked[best_n] = true
+            hot_vars[best_n] = true
+            pk += 1
+
+    var base_slot = (reg_count * 8) + 8
     var env = {
         "locals": {},
         "reg_vars": {},
-        "free_regs": [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()],
+        "free_regs": free_regs,
+        "saved_regs": saved_regs,
+        "hot_vars": hot_vars,
         "scopes": [],
-        "next_slot": 40, // [rbp-8..rbp-32] = rbx, rsi, rdi, r14
-        "max_slot": 40,
+        "next_slot": base_slot,
+        "max_slot": base_slot,
         "free_temps": [],
         "var_types": {},
         "consts": {},
         "is_main": false,
         "in_top_level": false,
         "fn_name": fn_name,
-        "param_names": stmt["params"],
+        "param_names": params,
         "param_bindings": [],
         "fn_body_start": 0
     }
     env_push_scope(env)
 
-    // Prologue ABI Win64 (sauve rbp, rbx, rsi, rdi, r14 -> 5 pushs, RSP%16 == 0)
+    // Prologue ABI Win64 adaptatif (enregistre les offsets exacts pour .pdata / UNWIND_INFO !)
     emit_push_r(buf, reg_rbp())
     emit_mov_rr(buf, reg_rbp(), reg_rsp())
-    emit_push_r(buf, reg_rbx())
-    emit_push_r(buf, reg_rsi())
-    emit_push_r(buf, reg_rdi())
-    emit_push_r(buf, reg_r14())
-    // sub rsp, imm32 (toujours 7 octets pour patcher proprement !)
+    var pushed_regs_meta = []
+    var sri = 0
+    while sri < saved_regs.length():
+        emit_push_r(buf, saved_regs[sri])
+        pushed_regs_meta.add([buf.length() - fn_start, saved_regs[sri]])
+        sri += 1
+    // sub rsp, imm32 (7 octets, patche en fin de fonction)
     buf.add(72)
     buf.add(129)
     buf.add(236)
     var frame_patch = buf.length()
     write_u32(buf, 0)
+    var prolog_size = buf.length() - fn_start
 
-    var params = stmt["params"]
     var seen_params = {}
     var pi = 0
     while pi < params.length():
@@ -2441,10 +2748,8 @@ fn compile_fn_decl(buf, stmt, ctx):
                 emit_store_binding(buf, pbnd, reg_rax())
         pi += 1
 
-    // Cible de saut pour Tail-Call Optimization (TCO)
     env["fn_body_start"] = buf.length()
 
-    var body = stmt["body"]
     var bi = 0
     while bi < body.length():
         compile_stmt(buf, body[bi], env, ctx)
@@ -2453,23 +2758,29 @@ fn compile_fn_decl(buf, stmt, ctx):
     emit_cleanup_scopes_from(buf, 0, env, ctx)
     emit_xor_rr(buf, reg_rax(), reg_rax()) // retour implicite null
 
-    var locals_bytes = env["max_slot"] - 32
-    var frame_size = align_up(locals_bytes + 32, 16)
-    if frame_size < 64: frame_size = 64
+    // Alignement strict Win64 : (reg_count * 8 + frame_size) % 16 == 0, >= locals_bytes + 32
+    var locals_bytes = env["max_slot"] - (reg_count * 8)
+    var frame_size = locals_bytes + 32
+    if frame_size < 32: frame_size = 32
+    var fpar = ((reg_count * 8) + frame_size) % 16
+    if fpar != 0:
+        frame_size += (16 - fpar)
     patch_u32(buf, frame_patch, frame_size)
 
-    emit_lea_rm(buf, reg_rsp(), reg_rbp(), -32)
-    emit_pop_r(buf, reg_r14())
-    emit_pop_r(buf, reg_rdi())
-    emit_pop_r(buf, reg_rsi())
-    emit_pop_r(buf, reg_rbx())
-    emit_pop_r(buf, reg_rbp())
-    emit_ret(buf)
+    emit_fn_epilogue(buf, env)
 
-// --- [4] TABLE DES NOMS DE TYPES PERSONNALISES (rt_entity_type_name) ---
+    ctx["pdata_entries"].add({
+        "begin_off": fn_start,
+        "end_off": buf.length(),
+        "prolog_size": prolog_size,
+        "frame_size": frame_size,
+        "pushed_regs": pushed_regs_meta
+    })
+
+// --- [4] TABLE DES NOMS DE TYPES PERSONNALISES (rt_entity_type_name, immortel .rdata!) ---
 
 fn emit_entity_type_name_helper(buf, ctx):
-    var f_etn = rt_begin(buf, ctx, "rt_entity_type_name", [], 32)
+    ctx["rt_table"]["rt_entity_type_name"] = buf.length()
     var elist = ctx["entity_list"]
     var end_jmps = []
     var i = 0
@@ -2479,20 +2790,16 @@ fn emit_entity_type_name_helper(buf, ctx):
         var ename = item[1]
         emit_cmp_ri(buf, reg_rcx(), tid)
         var jne_next = emit_jcc_ph(buf, cond_jne())
-        emit_load_cstr(buf, ctx, reg_rcx(), ename)
-        emit_mov_ri32(buf, reg_rdx(), ename.length())
-        emit_call_rt(buf, ctx, "rt_str_from_literal")
+        emit_load_immortal_str(buf, ctx, reg_rax(), ename)
         end_jmps.add(emit_jmp_ph(buf))
         patch_here(buf, jne_next)
         i += 1
-    emit_load_cstr(buf, ctx, reg_rcx(), "entity")
-    emit_mov_ri32(buf, reg_rdx(), 6)
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_load_immortal_str(buf, ctx, reg_rax(), "entity")
     var ej = 0
     while ej < end_jmps.length():
         patch_here(buf, end_jmps[ej])
         ej += 1
-    rt_end(buf, f_etn)
+    emit_ret(buf)
 
 // --- [5] INITIALISATION DU POOL DE CONSTANTES FLOAT (rt_init_floats) ---
 

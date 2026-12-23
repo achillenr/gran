@@ -14,14 +14,14 @@ fn str_contains(s, sub):
     var i = 0
     var max_i = slen - sublen
     while i <= max_i:
-        var match = true
+        var is_match = true
         var j = 0
         while j < sublen:
             if s[i + j] != sub[j]:
-                match = false
+                is_match = false
                 break
             j += 1
-        if match:
+        if is_match:
             return true
         i += 1
     return false

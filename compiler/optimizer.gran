@@ -1,9 +1,11 @@
 // ===================================================================
-// COMPILER/OPTIMIZER.GRAN - Passe d'optimisation AST / IR (v2.2)
-// - Constant Folding (arithmetique, comparaisons, logique, unaires, chaines)
-// - Dead Branch Elimination (if true / if false / while false)
-// - Elimination du code mort apres return / break / continue
-// - Analyse statique des expressions scalaires (skip ARC)
+// COMPILER/OPTIMIZER.GRAN - Passe d'Optimisation AST
+// - Inlining de fonctions feuilles constantes (ex: reg_rax(), cond_je())
+// - Propagation des constantes globales scalaires (const)
+// - Constant folding entier, booleen et chaines
+// - Dead branch elimination (if true / if false / while false)
+// - Unreachable code elimination (apres return / break / continue)
+// - Analyse statique des expressions sans ARC (scalaires + LiteralString immortels .rdata)
 // ===================================================================
 
 fn opt_str_is_small_int(s):
@@ -24,14 +26,33 @@ fn opt_str_is_small_int(s):
     var dlen = l - i
     return dlen <= 9
 
-fn opt_expr(expr):
+fn opt_is_pure_const_lit(e):
+    if e == null: return false
+    var k = e["kind"]
+    return k == "LiteralNumber" or k == "LiteralFloat" or k == "LiteralBool" or k == "LiteralNull" or k == "LiteralString"
+
+fn opt_clone_lit(lit, ln):
+    var k = lit["kind"]
+    if k == "LiteralNull":
+        return { "kind": "LiteralNull", "line": ln }
+    return { "kind": k, "val": lit["val"], "line": ln }
+
+fn opt_expr_ctx(expr, octx):
     if expr == null:
         return null
     var k = expr["kind"]
     var ln = expr["line"]
 
+    if k == "Identifier":
+        var vname = expr["name"]
+        if octx != null and octx["shadowed"][vname] != true:
+            var cv = octx["consts"][vname]
+            if cv != null:
+                return opt_clone_lit(cv, ln)
+        return expr
+
     if k == "UnaryOp":
-        var sub = opt_expr(expr["operand"])
+        var sub = opt_expr_ctx(expr["operand"], octx)
         expr["operand"] = sub
         var op = expr["op"]
         if op == "-" and sub["kind"] == "LiteralNumber":
@@ -45,13 +66,13 @@ fn opt_expr(expr):
         return expr
 
     if k == "BinaryOp":
-        var left = opt_expr(expr["left"])
-        var right = opt_expr(expr["right"])
+        var left = opt_expr_ctx(expr["left"], octx)
+        var right = opt_expr_ctx(expr["right"], octx)
         expr["left"] = left
         expr["right"] = right
         var op = expr["op"]
 
-        // Constant folding entier <-> entier (borne stricte sur la chaine avant conversion)
+        // Constant folding entier <-> entier (borne stricte avant conversion)
         if left["kind"] == "LiteralNumber" and right["kind"] == "LiteralNumber":
             if opt_str_is_small_int(left["val"]) and opt_str_is_small_int(right["val"]):
                 var a = gran_str_to_int(left["val"])
@@ -61,65 +82,88 @@ fn opt_expr(expr):
                 if op == "-":
                     return { "kind": "LiteralNumber", "val": str(a - b), "line": ln }
                 if op == "*":
-                    if a >= -30000 and a <= 30000 and b >= -30000 and b <= 30000:
-                        return { "kind": "LiteralNumber", "val": str(a * b), "line": ln }
-                if op == "/" and b != 0:
-                    // Division tronquee vers zero identique en Stage-0 (C double) et Stage-2 (int63)
-                    if a >= 0 and b > 0:
-                        return { "kind": "LiteralNumber", "val": str(floor(a / b)), "line": ln }
-                if op == "%" and b != 0:
-                    if a >= 0 and b > 0:
-                        return { "kind": "LiteralNumber", "val": str(a % b), "line": ln }
-                if op == "==": return { "kind": "LiteralBool", "val": a == b, "line": ln }
-                if op == "!=": return { "kind": "LiteralBool", "val": a != b, "line": ln }
-                if op == "<":  return { "kind": "LiteralBool", "val": a < b, "line": ln }
-                if op == "<=": return { "kind": "LiteralBool", "val": a <= b, "line": ln }
-                if op == ">":  return { "kind": "LiteralBool", "val": a > b, "line": ln }
-                if op == ">=": return { "kind": "LiteralBool", "val": a >= b, "line": ln }
+                    var prod = a * b
+                    if prod >= -1000000000 and prod <= 1000000000:
+                        return { "kind": "LiteralNumber", "val": str(prod), "line": ln }
+                if op == "==":
+                    return { "kind": "LiteralBool", "val": a == b, "line": ln }
+                if op == "!=":
+                    return { "kind": "LiteralBool", "val": a != b, "line": ln }
+                if op == "<":
+                    return { "kind": "LiteralBool", "val": a < b, "line": ln }
+                if op == "<=":
+                    return { "kind": "LiteralBool", "val": a <= b, "line": ln }
+                if op == ">":
+                    return { "kind": "LiteralBool", "val": a > b, "line": ln }
+                if op == ">=":
+                    return { "kind": "LiteralBool", "val": a >= b, "line": ln }
 
-        // Constant folding chaines
-        if op == "+" and left["kind"] == "LiteralString" and right["kind"] == "LiteralString":
-            return { "kind": "LiteralString", "val": left["val"] + right["val"], "line": ln }
-
-        // Constant folding booleens
+        // Constant folding booleen
         if left["kind"] == "LiteralBool" and right["kind"] == "LiteralBool":
             if op == "and": return { "kind": "LiteralBool", "val": left["val"] and right["val"], "line": ln }
             if op == "or":  return { "kind": "LiteralBool", "val": left["val"] or right["val"], "line": ln }
             if op == "==":  return { "kind": "LiteralBool", "val": left["val"] == right["val"], "line": ln }
             if op == "!=":  return { "kind": "LiteralBool", "val": left["val"] != right["val"], "line": ln }
+
+        // Constant folding concatenation de chaines
+        if op == "+" and left["kind"] == "LiteralString" and right["kind"] == "LiteralString":
+            return { "kind": "LiteralString", "val": left["val"] + right["val"], "line": ln }
+
         return expr
 
     if k == "CallExpr":
-        expr["callee"] = opt_expr(expr["callee"])
+        expr["callee"] = opt_expr_ctx(expr["callee"], octx)
         var cargs = expr["args"]
-        var i = 0
-        while i < cargs.length():
-            var a = cargs[i]
+        var ci = 0
+        while ci < cargs.length():
+            var a = cargs[ci]
             if a["kind"] == "NamedArg":
-                a["val"] = opt_expr(a["val"])
+                a["val"] = opt_expr_ctx(a["val"], octx)
             else:
-                cargs[i] = opt_expr(a)
-            i += 1
+                cargs[ci] = opt_expr_ctx(a, octx)
+            ci += 1
+        // Inlining des fonctions feuilles 0-arg retournant un litteral constant !
+        if cargs.length() == 0 and expr["callee"]["kind"] == "Identifier" and octx != null:
+            var fname = expr["callee"]["name"]
+            if octx["shadowed"][fname] != true:
+                var leaf_val = octx["leaf_fns"][fname]
+                if leaf_val != null:
+                    return opt_clone_lit(leaf_val, ln)
         return expr
 
     if k == "MethodCall":
-        expr["target"] = opt_expr(expr["target"])
+        expr["target"] = opt_expr_ctx(expr["target"], octx)
         var margs = expr["args"]
         var mi = 0
         while mi < margs.length():
             var ma = margs[mi]
             if ma["kind"] == "NamedArg":
-                ma["val"] = opt_expr(ma["val"])
+                ma["val"] = opt_expr_ctx(ma["val"], octx)
             else:
-                margs[mi] = opt_expr(ma)
+                margs[mi] = opt_expr_ctx(ma, octx)
             mi += 1
+        return expr
+
+    if k == "IndexExpr":
+        expr["target"] = opt_expr_ctx(expr["target"], octx)
+        expr["index"] = opt_expr_ctx(expr["index"], octx)
+        return expr
+
+    if k == "SliceExpr":
+        expr["target"] = opt_expr_ctx(expr["target"], octx)
+        expr["start"] = opt_expr_ctx(expr["start"], octx)
+        expr["end"] = opt_expr_ctx(expr["end"], octx)
+        return expr
+
+    if k == "MemberExpr":
+        expr["target"] = opt_expr_ctx(expr["target"], octx)
         return expr
 
     if k == "ListLiteral":
         var items = expr["items"]
         var li = 0
         while li < items.length():
-            items[li] = opt_expr(items[li])
+            items[li] = opt_expr_ctx(items[li], octx)
             li += 1
         return expr
 
@@ -127,27 +171,15 @@ fn opt_expr(expr):
         var entries = expr["entries"]
         var di = 0
         while di < entries.length():
-            entries[di]["key"] = opt_expr(entries[di]["key"])
-            entries[di]["val"] = opt_expr(entries[di]["val"])
+            entries[di]["key"] = opt_expr_ctx(entries[di]["key"], octx)
+            entries[di]["val"] = opt_expr_ctx(entries[di]["val"], octx)
             di += 1
         return expr
 
-    if k == "IndexExpr":
-        expr["target"] = opt_expr(expr["target"])
-        expr["index"] = opt_expr(expr["index"])
-        return expr
-
-    if k == "SliceExpr":
-        expr["target"] = opt_expr(expr["target"])
-        expr["start"] = opt_expr(expr["start"])
-        expr["end"] = opt_expr(expr["end"])
-        return expr
-
-    if k == "MemberExpr":
-        expr["target"] = opt_expr(expr["target"])
-        return expr
-
     return expr
+
+fn opt_expr(expr):
+    return opt_expr_ctx(expr, null)
 
 fn block_has_decl(stmts):
     var i = 0
@@ -158,61 +190,82 @@ fn block_has_decl(stmts):
         i += 1
     return false
 
-fn opt_stmt_list(stmts, is_top_level):
+fn opt_collect_local_names(stmts, out_map):
+    if stmts == null: return
+    var i = 0
+    while i < stmts.length():
+        var st = stmts[i]
+        var k = st["kind"]
+        if k == "VarDecl" or k == "ConstDecl":
+            out_map[st["name"]] = true
+        elif k == "ForInStmt":
+            out_map[st["var"]] = true
+            opt_collect_local_names(st["body"], out_map)
+        elif k == "IfStmt":
+            opt_collect_local_names(st["then"], out_map)
+            opt_collect_local_names(st["else"], out_map)
+        elif k == "WhileStmt":
+            opt_collect_local_names(st["body"], out_map)
+        i += 1
+
+fn opt_stmt_list(stmts, is_top_level, octx):
     var out = []
     var i = 0
     while i < stmts.length():
         var st = stmts[i]
         var k = st["kind"]
-
         if k == "VarDecl" or k == "ConstDecl":
-            st["init"] = opt_expr(st["init"])
+            st["init"] = opt_expr_ctx(st["init"], octx)
             out.add(st)
         elif k == "AssignStmt":
-            st["val"] = opt_expr(st["val"])
+            st["val"] = opt_expr_ctx(st["val"], octx)
             out.add(st)
         elif k == "CompoundAssignStmt":
-            st["target"] = opt_expr(st["target"])
-            st["val"] = opt_expr(st["val"])
+            var tgt = st["target"]
+            if tgt["kind"] == "IndexExpr":
+                tgt["target"] = opt_expr_ctx(tgt["target"], octx)
+                tgt["index"] = opt_expr_ctx(tgt["index"], octx)
+            elif tgt["kind"] == "MemberExpr":
+                tgt["target"] = opt_expr_ctx(tgt["target"], octx)
+            st["val"] = opt_expr_ctx(st["val"], octx)
             out.add(st)
         elif k == "IndexAssignStmt":
-            st["target"] = opt_expr(st["target"])
-            st["index"] = opt_expr(st["index"])
-            st["val"] = opt_expr(st["val"])
+            st["target"] = opt_expr_ctx(st["target"], octx)
+            st["index"] = opt_expr_ctx(st["index"], octx)
+            st["val"] = opt_expr_ctx(st["val"], octx)
             out.add(st)
         elif k == "MemberAssignStmt":
-            st["target"] = opt_expr(st["target"])
-            st["val"] = opt_expr(st["val"])
-            out.add(st)
-        elif k == "ExprStmt":
-            st["expr"] = opt_expr(st["expr"])
+            st["target"] = opt_expr_ctx(st["target"], octx)
+            st["val"] = opt_expr_ctx(st["val"], octx)
             out.add(st)
         elif k == "PrintStmt":
             var pargs = st["args"]
             var pi = 0
             while pi < pargs.length():
-                pargs[pi] = opt_expr(pargs[pi])
+                pargs[pi] = opt_expr_ctx(pargs[pi], octx)
                 pi += 1
             out.add(st)
+        elif k == "ExprStmt":
+            st["expr"] = opt_expr_ctx(st["expr"], octx)
+            out.add(st)
         elif k == "ReturnStmt":
-            st["expr"] = opt_expr(st["expr"])
+            st["expr"] = opt_expr_ctx(st["expr"], octx)
             out.add(st)
             if not is_top_level:
-                break // Elimination du code inaccessible apres return (jamais au top-level)
+                break
         elif k == "BreakStmt" or k == "ContinueStmt":
             out.add(st)
             if not is_top_level:
-                break // Elimination du code inaccessible apres break / continue
+                break
         elif k == "IfStmt":
-            st["cond"] = opt_expr(st["cond"])
-            st["then"] = opt_stmt_list(st["then"], false)
+            st["cond"] = opt_expr_ctx(st["cond"], octx)
+            st["then"] = opt_stmt_list(st["then"], false, octx)
             if st["else"] != null:
-                st["else"] = opt_stmt_list(st["else"], false)
-            // Dead branch elimination (preserve la portee si la branche contient VarDecl/ConstDecl)
+                st["else"] = opt_stmt_list(st["else"], false, octx)
             if st["cond"]["kind"] == "LiteralBool":
                 if st["cond"]["val"] == true:
-                    if not block_has_decl(st["then"]):
-                        var tb = st["then"]
+                    var tb = st["then"]
+                    if not block_has_decl(tb):
                         var ti = 0
                         while ti < tb.length():
                             out.add(tb[ti])
@@ -222,8 +275,8 @@ fn opt_stmt_list(stmts, is_top_level):
                         out.add(st)
                 else:
                     if st["else"] != null:
-                        if not block_has_decl(st["else"]):
-                            var eb = st["else"]
+                        var eb = st["else"]
+                        if not block_has_decl(eb):
                             var ei = 0
                             while ei < eb.length():
                                 out.add(eb[ei])
@@ -234,33 +287,53 @@ fn opt_stmt_list(stmts, is_top_level):
             else:
                 out.add(st)
         elif k == "WhileStmt":
-            st["cond"] = opt_expr(st["cond"])
-            st["body"] = opt_stmt_list(st["body"], false)
+            st["cond"] = opt_expr_ctx(st["cond"], octx)
+            st["body"] = opt_stmt_list(st["body"], false, octx)
             if st["cond"]["kind"] == "LiteralBool" and st["cond"]["val"] == false:
                 i += 1
                 continue
             out.add(st)
         elif k == "ForInStmt":
-            st["iter"] = opt_expr(st["iter"])
-            st["body"] = opt_stmt_list(st["body"], false)
+            st["iter"] = opt_expr_ctx(st["iter"], octx)
+            st["body"] = opt_stmt_list(st["body"], false, octx)
             out.add(st)
         elif k == "FnDecl":
-            st["body"] = opt_stmt_list(st["body"], false)
+            var sh = {}
+            var ps = st["params"]
+            var psi = 0
+            while psi < ps.length():
+                sh[ps[psi]] = true
+                psi += 1
+            opt_collect_local_names(st["body"], sh)
+            var fn_octx = { "leaf_fns": octx["leaf_fns"], "consts": octx["consts"], "shadowed": sh }
+            st["body"] = opt_stmt_list(st["body"], false, fn_octx)
             out.add(st)
         elif k == "GranMain":
-            st["body"] = opt_stmt_list(st["body"], false)
+            var shm = {}
+            opt_collect_local_names(st["body"], shm)
+            var m_octx = { "leaf_fns": octx["leaf_fns"], "consts": octx["consts"], "shadowed": shm }
+            st["body"] = opt_stmt_list(st["body"], false, m_octx)
             out.add(st)
         elif k == "EntityDecl":
             var defs = st["defaults"]
             var di = 0
             while di < defs.length():
-                defs[di] = opt_expr(defs[di])
+                if defs[di] != null:
+                    defs[di] = opt_expr_ctx(defs[di], octx)
                 di += 1
             var meths = st["methods"]
             if meths != null:
                 var mi = 0
                 while mi < meths.length():
-                    meths[mi]["body"] = opt_stmt_list(meths[mi]["body"], false)
+                    var shm2 = {}
+                    var mps = meths[mi]["params"]
+                    var mpsi = 0
+                    while mpsi < mps.length():
+                        shm2[mps[mpsi]] = true
+                        mpsi += 1
+                    opt_collect_local_names(meths[mi]["body"], shm2)
+                    var meth_octx = { "leaf_fns": octx["leaf_fns"], "consts": octx["consts"], "shadowed": shm2 }
+                    meths[mi]["body"] = opt_stmt_list(meths[mi]["body"], false, meth_octx)
                     mi += 1
             out.add(st)
         else:
@@ -269,13 +342,32 @@ fn opt_stmt_list(stmts, is_top_level):
     return out
 
 fn optimize_program(stmts):
-    return opt_stmt_list(stmts, true)
+    // Passe 0 : collecter les fonctions feuilles constantes 0-arg et constantes globales scalaires
+    var leaf_fns = {}
+    var consts = {}
+    var i = 0
+    while i < stmts.length():
+        var st = stmts[i]
+        var k = st["kind"]
+        if k == "FnDecl" and st["params"].length() == 0:
+            var b = st["body"]
+            if b.length() == 1 and b[0]["kind"] == "ReturnStmt":
+                var re = opt_expr(b[0]["expr"])
+                if opt_is_pure_const_lit(re):
+                    leaf_fns[st["name"]] = re
+        elif k == "ConstDecl":
+            var ci = opt_expr(st["init"])
+            if opt_is_pure_const_lit(ci):
+                consts[st["name"]] = ci
+        i += 1
+    var octx = { "leaf_fns": leaf_fns, "consts": consts, "shadowed": {} }
+    return opt_stmt_list(stmts, true, octx)
 
-// Indique si une expression produit GARANTIE une valeur scalaire (jamais sur le tas)
+// Indique si une expression ne necessite AUCUN rt_release (scalaire OU LiteralString immortel dans .rdata !)
 fn is_scalar_expr(expr, ctx):
     if expr == null: return true
     var k = expr["kind"]
-    if k == "LiteralNumber" or k == "LiteralFloat" or k == "LiteralBool" or k == "LiteralNull":
+    if k == "LiteralNumber" or k == "LiteralFloat" or k == "LiteralBool" or k == "LiteralNull" or k == "LiteralString":
         return true
     if k == "MemberExpr" and expr["target"]["kind"] == "Identifier":
         if ctx["enums"][expr["target"]["name"]] != null:
@@ -285,5 +377,8 @@ fn is_scalar_expr(expr, ctx):
     if k == "BinaryOp":
         var op = expr["op"]
         if op == "-" or op == "*" or op == "/" or op == "%" or op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">=" or op == "and" or op == "or":
+            return true
+    if k == "CallExpr" and expr["callee"]["kind"] == "Identifier" and ctx != null:
+        if ctx["void_fns"] != null and ctx["void_fns"][expr["callee"]["name"]] == true:
             return true
     return false

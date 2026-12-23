@@ -19,6 +19,113 @@ import "frontend.gran"
 import "optimizer.gran"
 import "codegen.gran"
 
+fn expr_uses_gui(e):
+    if e == null: return false
+    var k = e["kind"]
+    if k == "CallExpr":
+        if e["callee"]["kind"] == "Identifier":
+            var nm = e["callee"]["name"]
+            if nm == "window_create" or nm == "window_poll" or nm == "window_clear" or nm == "draw_rect" or nm == "get_key" or nm == "rgb":
+                return true
+        if expr_uses_gui(e["callee"]): return true
+        var ca = e["args"]
+        var i = 0
+        while i < ca.length():
+            if ca[i]["kind"] == "NamedArg":
+                if expr_uses_gui(ca[i]["val"]): return true
+            else:
+                if expr_uses_gui(ca[i]): return true
+            i += 1
+    elif k == "MethodCall":
+        if expr_uses_gui(e["target"]): return true
+        var ma = e["args"]
+        var i2 = 0
+        while i2 < ma.length():
+            if ma[i2]["kind"] == "NamedArg":
+                if expr_uses_gui(ma[i2]["val"]): return true
+            else:
+                if expr_uses_gui(ma[i2]): return true
+            i2 += 1
+    elif k == "BinaryOp":
+        return expr_uses_gui(e["left"]) or expr_uses_gui(e["right"])
+    elif k == "UnaryOp":
+        return expr_uses_gui(e["operand"])
+    elif k == "IndexExpr":
+        return expr_uses_gui(e["target"]) or expr_uses_gui(e["index"])
+    elif k == "SliceExpr":
+        return expr_uses_gui(e["target"]) or expr_uses_gui(e["start"]) or expr_uses_gui(e["end"])
+    elif k == "MemberExpr":
+        return expr_uses_gui(e["target"])
+    elif k == "ListLiteral":
+        var its = e["items"]
+        var i3 = 0
+        while i3 < its.length():
+            if expr_uses_gui(its[i3]): return true
+            i3 += 1
+    elif k == "DictLiteral":
+        var ents = e["entries"]
+        var i4 = 0
+        while i4 < ents.length():
+            if expr_uses_gui(ents[i4]["key"]) or expr_uses_gui(ents[i4]["val"]): return true
+            i4 += 1
+    return false
+
+fn stmts_use_gui(stmts):
+    if stmts == null: return false
+    var i = 0
+    while i < stmts.length():
+        var st = stmts[i]
+        var k = st["kind"]
+        if k == "VarDecl" or k == "ConstDecl":
+            if expr_uses_gui(st["init"]): return true
+        elif k == "AssignStmt" or k == "CompoundAssignStmt" or k == "MemberAssignStmt":
+            if expr_uses_gui(st["val"]): return true
+        elif k == "IndexAssignStmt":
+            if expr_uses_gui(st["target"]) or expr_uses_gui(st["index"]) or expr_uses_gui(st["val"]): return true
+        elif k == "ReturnStmt" or k == "ExprStmt":
+            if expr_uses_gui(st["expr"]): return true
+        elif k == "PrintStmt":
+            var pa = st["args"]
+            var pi = 0
+            while pi < pa.length():
+                if expr_uses_gui(pa[pi]): return true
+                pi += 1
+        elif k == "IfStmt":
+            if expr_uses_gui(st["cond"]) or stmts_use_gui(st["then"]) or stmts_use_gui(st["else"]): return true
+        elif k == "WhileStmt":
+            if expr_uses_gui(st["cond"]) or stmts_use_gui(st["body"]): return true
+        elif k == "ForInStmt":
+            if expr_uses_gui(st["iter"]) or stmts_use_gui(st["body"]): return true
+        elif k == "FnDecl" or k == "GranMain":
+            if stmts_use_gui(st["body"]): return true
+        elif k == "EntityDecl":
+            var ms = st["methods"]
+            if ms != null:
+                var mi = 0
+                while mi < ms.length():
+                    if stmts_use_gui(ms[mi]["body"]): return true
+                    mi += 1
+        i += 1
+    return false
+
+fn stmts_has_value_return(stmts):
+    if stmts == null: return false
+    var i = 0
+    while i < stmts.length():
+        var st = stmts[i]
+        var k = st["kind"]
+        if k == "ReturnStmt":
+            if st["expr"] != null:
+                return true
+        elif k == "IfStmt":
+            if stmts_has_value_return(st["then"]) or stmts_has_value_return(st["else"]):
+                return true
+        elif k == "WhileStmt" or k == "ForInStmt":
+            if stmts_has_value_return(st["body"]):
+                return true
+        i += 1
+    return false
+
 fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, compiler_dir):
     var parse_errors = []
     var tokens = direct_tokenize(source_code, parse_errors)
@@ -39,16 +146,16 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
     stmts = optimize_program(stmts)
 
     var ctx = {
-        "string_table": [],
+        "rdata_buf": [],
+        "rdata_patches": [],
+        "pdata_entries": [],
         "string_map": {},
-        "string_offsets": [],
-        "string_patches": [],
-        "total_str_bytes": 0,
         "rt_table": {},
         "rt_patches": [],
         "iat_patches": [],
         "fn_table": {},
         "fn_arities": {},
+        "void_fns": {},
         "fn_patches": [],
         "fn_lea_patches": [],
         "entities": {},
@@ -67,6 +174,7 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
         "loop_continues": [],
         "loop_depth": 0,
         "loop_scope_depth": 0,
+        "uses_gui": stmts_use_gui(stmts),
         "has_error": false
     }
 
@@ -126,6 +234,8 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
         var gst = stmts[gi]
         if gst["kind"] == "FnDecl":
             ctx["fn_arities"][gst["name"]] = gst["params"].length()
+            if not stmts_has_value_return(gst["body"]):
+                ctx["void_fns"][gst["name"]] = true
         elif gst["kind"] == "VarDecl" or gst["kind"] == "ConstDecl":
             var gname = gst["name"]
             if ctx["globals"][gname] == null:
@@ -158,6 +268,7 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
 
     // 5. Point d'entree principal (gran: + initialisations globales)
     patch_here(code_buf, jmp_entry_patch)
+    var main_begin_off = code_buf.length()
 
     // Prologue main (push rbp -> RSP%16 == 0)
     emit_push_r(code_buf, reg_rbp())
@@ -167,6 +278,7 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
     code_buf.add(236)
     var main_frame_patch = code_buf.length()
     write_u32(code_buf, 0)
+    var main_prolog_size = code_buf.length() - main_begin_off
 
     // Configurer UTF-8 sur la console Windows : SetConsoleOutputCP(65001)
     emit_mov_ri32(code_buf, reg_rcx(), 65001)
@@ -208,6 +320,8 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
         "locals": {},
         "reg_vars": {},
         "free_regs": [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()],
+        "saved_regs": [],
+        "hot_vars": {},
         "scopes": [],
         "next_slot": 8,
         "max_slot": 8,
@@ -250,6 +364,13 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
     // Epilogue : ExitProcess(0)
     emit_xor_rr(code_buf, reg_rcx(), reg_rcx())
     emit_call_iat(code_buf, ctx, "iat_exit")
+    ctx["pdata_entries"].add({
+        "begin_off": main_begin_off,
+        "end_off": code_buf.length(),
+        "prolog_size": main_prolog_size,
+        "frame_size": main_frame_size,
+        "pushed_regs": []
+    })
 
     // Patcher la taille finale de R15 (globales + constantes float) et emettre rt_init_floats
     var final_globals_bytes = align_up(ctx["next_global_idx"] * 8, 16)
@@ -297,26 +418,10 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
             patch_u32(code_buf, lpos + 3, ftarget2 - (lpos + 7))
         fli += 1
 
-    // 9. Table des chaines litterales dedupliquees en fin de .text
-    var str_base_off = code_buf.length()
-    var ski = 0
-    while ski < ctx["string_table"].length():
-        write_str_z(code_buf, ctx["string_table"][ski])
-        ski += 1
-
-    var spi = 0
-    while spi < ctx["string_patches"].length():
-        var sp_item = ctx["string_patches"][spi]
-        var lea_p = sp_item[0]
-        var s_idx = sp_item[1]
-        var target_str_off = str_base_off + ctx["string_offsets"][s_idx]
-        patch_u32(code_buf, lea_p + 3, target_str_off - (lea_p + 7))
-        spi += 1
-
     if ctx["has_error"]:
         return false
 
-    return build_pe_executable(output_file, code_buf, ctx["iat_patches"])
+    return build_pe_executable(output_file, code_buf, ctx["rdata_buf"], ctx["rdata_patches"], ctx["pdata_entries"], ctx["iat_patches"])
 
 // --- DRIVER CLI ---
 

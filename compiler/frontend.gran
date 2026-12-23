@@ -126,7 +126,7 @@ fn direct_tokenize(source, errors):
             while pos < len and is_alnum(source[pos]):
                 pos += 1
             var word = source[start:pos]
-            if word == "gran" and pos < len and source[pos] == ":":
+            if word == "gran" and pos < len and source[pos] == ":" and indent_stack.length() == 1 and paren_depth == 0:
                 pos += 1
                 tokens.add({ "type": "GRAN_MAIN", "val": "gran:", "line": line })
             elif word == "var": tokens.add({ "type": "VAR", "val": word, "line": line })
@@ -194,7 +194,10 @@ fn direct_tokenize(source, errors):
                     break
                 if source[pos] == "\\" and pos + 1 < len:
                     var nc = source[pos + 1]
-                    if nc == "n": str_val += "\n"
+                    if nc == "\n":
+                        line += 1
+                        str_val += "\n"
+                    elif nc == "n": str_val += "\n"
                     elif nc == "r": str_val += "\r"
                     elif nc == "t": str_val += "\t"
                     elif nc == "\"": str_val += "\""
