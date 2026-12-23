@@ -1,0 +1,138 @@
+// ===================================================================
+// TEST LOW-LEVEL C MEMORY (Etape 6 - Roadmap B.1)
+// Couvre :
+//  - Structs valeur allouees sur la pile (0 HeapAlloc, 0 ARC, copie valeur)
+//  - Benchmark boucle chaude 200 000 iterations sur struct pile
+//  - Buffers contigus types : bytes / u8[], i64[], f64[]
+//  - Indexation O(1) positive/negative + bornes + .length() + .fill() + .ptr()
+//  - Zero-copy FFI avec msvcrt.dll (memset / memcmp directement sur b.ptr() !)
+//  - Zero-copy I/O binaire file_write_bytes / file_read_bytes (incluant octets 0x00)
+// ===================================================================
+
+extern "msvcrt.dll" fn c_memset "memset" (dst: ptr, val: i32, count: int) -> ptr
+extern "msvcrt.dll" fn c_memcmp "memcmp" (a: ptr, b: ptr, count: int) -> i32
+
+var failures = 0
+
+fn assert_eq(label, actual, expected):
+    if actual != expected:
+        print("FAIL:", label, "| got:", actual, "| expected:", expected)
+        failures += 1
+
+fn assert_true(label, cond):
+    if not cond:
+        print("FAIL:", label)
+        failures += 1
+
+struct Vec2 { x: float, y: float }
+struct ColorRGB { r: int, g: int, b: int }
+
+fn stack_struct_bench(n: int) -> float:
+    let mut sum: float = 0.0
+    let mut i: int = 0
+    while i < n:
+        // Non-echappant -> alloue 100% sur la pile (0 HeapAlloc, 0 HeapFree, 0 ARC !)
+        let mut p: Vec2 = Vec2(1.5, 2.5)
+        p.x += 0.5
+        p.y = p.y * 2.0
+        sum = sum + (p.x * p.y)
+        i += 1
+    return sum
+
+fn test_value_copy_semantics() -> int:
+    let mut a: ColorRGB = ColorRGB(10, 20, 30)
+    let mut b: ColorRGB = a // Copie par valeur sur la pile !
+    b.r = 99
+    // a.r doit rester 10 !
+    return a.r * 1000 + b.r
+
+gran:
+    // 1. Structs valeur sur la pile + semantique de copie valeur
+    assert_eq("stack_value_copy", test_value_copy_semantics(), 10099)
+
+    let mut pt: Vec2 = Vec2(3.0, 4.0)
+    assert_eq("stack_read_x", pt.x, 3.0)
+    assert_eq("stack_read_y", pt.y, 4.0)
+    pt.x += 1.0
+    pt.y *= 2.0
+    assert_eq("stack_mut_x", pt.x, 4.0)
+    assert_eq("stack_mut_y", pt.y, 8.0)
+    pt = Vec2(10.0, 20.0)
+    assert_eq("stack_reassign", pt.x + pt.y, 30.0)
+
+    // Benchmark 200 000 iterations sur struct pile (2.0 * 5.0 = 10.0 * 200000 = 2000000.0)
+    let t0 = get_ticks()
+    let total = stack_struct_bench(200000)
+    let elapsed = get_ticks() - t0
+    assert_eq("stack_bench_sum", total, 2000000.0)
+    print("BENCH_STACK_STRUCT_200K_MS:", elapsed)
+
+    // 2. Buffer bytes / u8[]
+    let b: bytes = bytes(16)
+    assert_eq("bytes_typeof", typeof(b), "bytes")
+    assert_eq("bytes_len", b.length(), 16)
+    assert_eq("bytes_zero_init", b[0], 0)
+    b[0] = 0xDE
+    b[1] = 0xAD
+    b[15] = 0xFF
+    assert_eq("bytes_get_0", b[0], 222)
+    assert_eq("bytes_get_neg1", b[-1], 255)
+    assert_eq("bytes_oob", b[99], null)
+    b[2] = 258 // tronque a 2 (u8)
+    assert_eq("bytes_wrap_u8", b[2], 2)
+
+    b.fill(0x5A)
+    assert_eq("bytes_fill_0", b[0], 0x5A)
+    assert_eq("bytes_fill_15", b[15], 0x5A)
+
+    // 3. Zero-copy FFI directement sur .ptr() via msvcrt.dll !
+    let b2: u8[] = u8_buf(16)
+    assert_true("bytes_ptr_nonzero", b.ptr() != 0 and b2.ptr() != 0)
+    c_memset(b2.ptr(), 0x5A, 16)
+    assert_eq("ffi_memcmp_eq", c_memcmp(b.ptr(), b2.ptr(), 16), 0)
+    b2[7] = 0x00
+    assert_true("ffi_memcmp_diff", c_memcmp(b.ptr(), b2.ptr(), 16) != 0)
+
+    // 4. Buffer i64[]
+    let ints: i64[] = i64_buf(8)
+    assert_eq("i64_typeof", typeof(ints), "i64[]")
+    assert_eq("i64_len", ints.length(), 8)
+    ints[0] = -12345678901
+    ints[-1] = 98765432109
+    assert_eq("i64_get_0", ints[0], -12345678901)
+    assert_eq("i64_get_last", ints[7], 98765432109)
+    ints.fill(42)
+    assert_eq("i64_fill", ints[0] + ints[7], 84)
+
+    // 5. Buffer f64[]
+    let flts: f64[] = f64_buf(4)
+    assert_eq("f64_typeof", typeof(flts), "f64[]")
+    assert_eq("f64_len", flts.length(), 4)
+    flts[0] = 3.14159
+    flts[3] = -2.5
+    assert_eq("f64_get_0", flts[0], 3.14159)
+    assert_eq("f64_get_neg1", flts[-1], -2.5)
+    flts.fill(1.25)
+    assert_eq("f64_fill", flts[0] + flts[1] + flts[2] + flts[3], 5.0)
+
+    // 6. Zero-copy I/O binaire (incluant octets 0x00)
+    let bin_path = "build\\_gran_bin_roundtrip_test.bin"
+    let raw_out: bytes = bytes(6)
+    raw_out[0] = 0x47 // 'G'
+    raw_out[1] = 0x00 // NUL byte !
+    raw_out[2] = 0x52 // 'R'
+    raw_out[3] = 0x00 // NUL byte !
+    raw_out[4] = 0xFF
+    raw_out[5] = 0x7F
+    assert_true("file_write_bytes_ok", file_write_bytes(bin_path, raw_out))
+    let raw_in: bytes = file_read_bytes(bin_path)
+    assert_eq("file_read_bytes_len", raw_in.length(), 6)
+    assert_eq("file_read_bytes_eq", c_memcmp(raw_out.ptr(), raw_in.ptr(), 6), 0)
+    assert_eq("file_read_bytes_nul", raw_in[1], 0)
+    assert_eq("file_read_bytes_ff", raw_in[4], 255)
+    file_remove(bin_path)
+
+    if failures == 0:
+        print("ALL_LOWLEVEL_MEMORY_TESTS_PASSED")
+    else:
+        print("LOWLEVEL_MEMORY_TESTS_FAILED:", failures)

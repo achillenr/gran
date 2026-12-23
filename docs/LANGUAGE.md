@@ -1,33 +1,37 @@
-# Documentation Officielle du Langage Gran (.gran) — v2.1 Pur Machine
+# Documentation Officielle du Langage Gran (.gran) — v2.2 Pur Machine
 
-Bienvenue dans la documentation officielle de **Gran v2.1**, un langage de programmation compilé, **auto-hébergé** (*Stage-2 == Stage-3*) et orienté **Structures, Entités & Code Natif**, compilé directement en **exécutable Windows x86-64 autonome (PE32+)** sans GCC, sans NASM et sans LibC.
+Bienvenue dans la documentation officielle de **Gran v2.2**, un langage de programmation compilé, **auto-hébergé** (*Stage-2 == Stage-3*) combinant la **sécurité inspirée de Rust** (typage graduel, `let`/`let mut`, `defer`, `Option`/`Result`, `match` exhaustif, `?`, `trait`/`impl`), le **contrôle bas niveau inspiré de C** (structs valeur sur pile, buffers contigus typés `bytes`/`i64[]`/`f64[]`, bitwise, FFI natif `extern "dll" fn`) et le **scripting CLI Unicode** (`exec`, `shell`, `env_*`, `list_dir`, `stdin_read`), compilé directement en **exécutable Windows x86-64 autonome (PE32+)** sans GCC, sans NASM et sans LibC.
 
 ---
 
 ## 1. Philosophie & Principes Fondamentaux
 
-- **Compilateur Direct Auto-Hébergé (`gran_direct.exe`)** : Écrit intégralement en Gran modulaire (`compiler/*.gran`), il émet directement les instructions machine x86-64/SSE2/x87 et construit les en-têtes binaires Windows PE32+ dynamiques (`.text` illimité, `.idata` multi-DLL, `.reloc` avec DEP + ASLR).
-- **Zéro Dépendance Externe à l'Exécution** : Chaque `.exe` produit lie uniquement les DLL système Windows (`kernel32.dll`, `user32.dll`, `gdi32.dll`, `winmm.dll`).
-- **Syntaxe Épurée par Indentation** : Aucun point-virgule ; blocs délimités par `:` et indentation.
-- **Valeurs Taggées 64 bits & Mémoire ARC** : Distinction exacte à l'exécution entre `null`, `bool`, `int` (63 bits), `float` (IEEE-754 64 bits), `string`, `list`, `dict`, `fn`, `struct`/`entity`, avec comptage de références automatique (`rt_retain` / `rt_release`).
-- **Point d'Entrée Canonique `gran:`** : Déclarez vos `enum`, `struct`, `entity`, `const`, globales et fonctions `fn` en haut du fichier, puis exécutez le programme dans `gran:`.
+- **Compilateur Direct Auto-Hébergé (`gran_direct.exe`)** : Écrit intégralement en Gran modulaire (`compiler/*.gran`), il émet directement les instructions machine x86-64/SSE2/x87 et construit les en-têtes binaires Windows PE32+ modernes (5 sections `.text`/`.rdata`/`.pdata`/`.idata`/`.reloc`, `ImageBase = 0x140000000`, `HIGH_ENTROPY_VA` ASLR réel, tables SEH `.pdata`, chaînes immortelles `.rdata` et imports à la demande).
+- **Zéro Dépendance Externe à l'Exécution** : Un binaire CLI n'importe que `kernel32.dll` (les APIs GUI `user32.dll`/`gdi32.dll`, Shell `*W` ou DLL FFI `extern` ne sont liées qu'à la demande).
+- **Syntaxe Épurée par Indentation (ou `{}` pour les `struct`)** : Aucun point-virgule ; blocs délimités par `:` et indentation.
+- **NaN-Boxing 64 bits & Mémoire ARC Sûre** : Distinction exacte à l'exécution entre `null`, `bool`, `int` (48 bits avec auto-promotion transparente en `float` sur débordement), `float` (IEEE-754 64 bits **unboxed** + NaN canonique), `string`, `list`, `dict`, `Option`/`Result`, `bytes`/`i64[]`/`f64[]`, `fn`, `struct`/`entity`, avec `rt_release` itératif (résistant aux graphes de 200k+ nœuds sans débordement de pile).
+- **Point d'Entrée Canonique `gran:`** : Déclarez vos `enum`, `struct`, `entity`, `trait`, `impl`, `extern`, `const`, globales et fonctions `fn` en haut du fichier, puis exécutez le programme dans `gran:`.
 
 ---
 
-## 2. Système de Types (Gran v2.1)
+## 2. Système de Types (Gran v2.2)
 
 | Type | Littéraux / Création | `typeof(v)` | Notes |
 | :--- | :--- | :--- | :--- |
-| `int` | `42`, `-10`, `5000000001` | `"int"` | Entier signé 48 bits NaN-boxé (`±140 000 milliards`) |
+| `int` | `42`, `0xFF`, `0b1010`, `1_000_000` | `"int"` | Entier signé 48 bits NaN-boxé (`±140 000 milliards`, auto-promo `float` si overflow) |
 | `float` | `3.14`, `-0.5`, `1.5e3`, `2.5e-2` | `"float"` | Flottant IEEE-754 64 bits **unboxed** (NaN-boxing + SSE2, zéro `HeapAlloc`) |
-| `bool` | `true`, `false` | `"bool"` | Affichage `"true"` / `"false"` |
+| `bool` | `true`, `false` | `"bool"` | Distinct de `int` (`true != 1`) |
 | `null` | `null` | `"null"` | Référence nulle (`0`) |
-| `string` | `"texte"`, `'texte'` | `"string"` | Chaîne UTF-8 dynamique avec ARC |
+| `string` | `"texte"`, `'texte'` | `"string"` | Chaîne UTF-8 dynamique avec ARC (littéraux immortels dans `.rdata`) |
 | `list` | `[1, 2, 3]` | `"list"` | Liste dynamique redimensionnable |
-| `dict` | `{"cle": val}`, `{cle: val}` | `"dict"` | Table de hachage FNV-1a à rehash dynamique |
-| `fn` | Référence à toute fonction `fn` | `"fn"` | Pointeur de fonction première classe |
-| `struct` / `entity` | `NomType(...)` | `"NomType"` | Type utilisateur à champs + méthodes |
-| `enum` | `NomEnum.MEMBRE` | `"int"` | Constantes entières évaluées à la compilation |
+| `dict` | `{"cle": val}`, `{cle: val}` | `"dict"` | Table de hachage FNV-1a à rehash dynamique et égalité SameValueZero |
+| `Option` | `Some(v)`, `None` | `"Option"` | Valeur optionnelle sûre (`.is_some()`, `.is_none()`, `.unwrap()`, `.unwrap_or(d)`) |
+| `Result` | `Ok(v)`, `Err(e)` | `"Result"` | Gestion d'erreur sans exception (`.is_ok()`, `.is_err()`, `.unwrap()`, `.unwrap_or(d)`) |
+| `bytes` / `u8[]` | `bytes(n)`, `u8_buf(n)`, `file_read_bytes(p)` | `"bytes"` | Buffer contigu d'octets bruts (`.length()`, `.fill(v)`, `.ptr()` zero-copy FFI) |
+| `i64[]` / `f64[]` | `i64_buf(n)`, `f64_buf(n)` | `"i64[]"` / `"f64[]"` | Tableaux contigus typés 64 bits natifs (O(1), `.ptr()` zero-copy FFI) |
+| `fn` | Référence à toute fonction `fn` | `"fn"` | Pointeur de fonction première classe avec vérification d'arité |
+| `struct` / `entity` | `NomType(...)` | `"NomType"` | Type utilisateur (`struct` scalaires non-échappants alloués sur la pile !) |
+| `enum` | `NomEnum.MEMBRE` | `"int"` | Constantes entières vérifiées à la compilation |
 
 ### Conversions Explicites & Introspection
 - `int(v)` : convertit `float` (troncature), `string` (`"-42"`), `bool` ou `int` en `int`.
@@ -40,27 +44,80 @@ Bienvenue dans la documentation officielle de **Gran v2.1**, un langage de progr
 
 ## 3. Syntaxe du Langage
 
-### Variables, Constantes & Portées (`var`, `const`)
-- `var` déclare une variable mutable ; `const` déclare une constante immuable (vérifiée à la compilation).
-- Les variables déclarées au niveau racine (hors `fn` et `gran:`) sont **globales**.
-- Le masquage de portée (*shadowing*) dans les blocs `if`/`while`/`for` restaure proprement la variable externe à la sortie du bloc.
+### Variables, Immutabilité (`let` / `let mut` / `var` / `const`) & `defer`
+- `let x = ...` déclare une variable **immuable par défaut** ; `let mut x = ...` (ou son alias `var x = ...`) déclare une variable mutable ; `const` déclare une constante.
+- Les annotations de type sont optionnelles (`let n: int = 42`, `fn fib(n: int) -> int:`) : dès qu'une annotation est fournie, `compiler/typecheck.gran` vérifie le programme à la compilation et `codegen.gran` émet du code spécialisé sans vérification dynamique de tag ni ARC.
+- `defer <instruction>` ou `defer:` (bloc indenté) planifie une action exécutée automatiquement en ordre **LIFO** à la sortie du bloc courant (sortie normale, `return`, `break`, `continue`, TCO ou propagation `?`).
 
 ```gran
-const PI = 3.141592653589793
-var score = 0
+let PI: float = 3.141592653589793
+let mut score: int = 0
 var vitesse = 2.5
-var nom = 'Arthur'
-var actif = true
+defer print("Nettoyage garanti en fin de portee")
 ```
 
-### Opérateurs Arithmétiques, Logiques & Composés
+### Opérateurs Arithmétiques, Bit-à-Bit, Logiques & Composés
 - **Arithmétique** : `+`, `-`, `*`, `/`, `%`, `-x`.
-  - Deux `int` donnent un `int` (`5 / 2 == 2`).
-  - Dès qu'un opérande est `float`, l'opération bascule automatiquement en `double` IEEE-754 (`5 / 2.0 == 2.5`).
+  - Deux `int` donnent un `int` (`5 / 2 == 2`) et auto-promeuvent en `float` en cas de débordement 48 bits.
+  - Dès qu'un opérande est `float`, l'opération bascule en `double` IEEE-754 (`5 / 2.0 == 2.5`).
   - La division et le modulo par zéro (`0` ou `0.0`) retournent `0` / `0.0` sans crash matériel.
-- **Comparaisons** : `==`, `!=`, `<`, `<=`, `>`, `>=` (fonctionnent entre `int`, `float`, `string`, `bool`, `null`).
+- **Bit-à-bit** : `&`, `|`, `^`, `~`, `<<`, `>>` (gardes strictes `0..47`, précédence plus forte que `==`/`!=`/`<`/`>`).
+- **Comparaisons** : `==`, `!=`, `<`, `<=`, `>`, `>=` (`true != 1`, comparaisons d'ordre entre types incompatibles retournent `false`).
 - **Logique (court-circuit)** : `and`, `or`, `not`.
-- **Opérateurs composés** : `+=`, `-=`, `*=`, `/=`, `%=`, `++`, `--` (cible évaluée une seule fois).
+- **Opérateurs composés** : `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`, `++`, `--` (cible évaluée une seule fois).
+
+### `Option` / `Result`, `match` Exhaustif & Opérateur `?`
+```gran
+fn safe_div(a: float, b: float) -> Result:
+    if b == 0.0:
+        return Err("division_par_zero")
+    return Ok(a / b)
+
+fn pipeline(a: float, b: float, c: float) -> Result:
+    let x = safe_div(a, b)?
+    let y = safe_div(x, c)?
+    return Ok(y + 1.0)
+
+gran:
+    let msg = match pipeline(20.0, 2.0, 5.0):
+        Ok(v) => "Resultat = " + str(v)
+        Err(e) => "Erreur = " + e
+    print(msg)
+```
+
+### Traits, `impl` & Structs Valeur sur la Pile
+```gran
+struct Vec2 { x: float, y: float }
+
+trait Printable:
+    fn describe(self) -> string
+
+impl Printable for Vec2:
+    fn describe(self) -> string:
+        return "Vec2(" + str(self.x) + ", " + str(self.y) + ")"
+
+fn show(item: Printable):
+    print(item.describe())
+```
+Les `struct` locaux dont tous les champs sont scalaires (`int`/`float`/`bool`) et qui ne s'échappent pas du bloc courant sont **alloués directement sur la pile `rbp`** avec copie par valeur (0 `HeapAlloc`, 0 ARC).
+
+### FFI Natif (`extern "dll" fn`) & Buffers Contigus Typés
+```gran
+extern "kernel32.dll" fn GetCurrentProcessId() -> u32
+extern "msvcrt.dll" fn c_memset "memset" (dst: ptr, val: i32, count: int) -> ptr
+
+gran:
+    let buf: bytes = bytes(64)
+    c_memset(buf.ptr(), 0x5A, 64)
+    print("PID:", GetCurrentProcessId(), "buf[0]:", buf[0])
+```
+
+### Scripting Shell & CLI Unicode (`*W`)
+- `exec(cmd)` / `shell(cmd)` : exécute un processus via `CreateProcessW` avec capture non-bloquante `stdout` + `stderr` et retourne `{ "code", "stdout", "stderr" }`.
+- `input([prompt])`, `stdin_read()` : lecture ligne par ligne ou complète de `stdin`.
+- `env_get(nom)`, `env_set(nom, valeur_ou_null)` : lecture, écriture et suppression de variables d'environnement UTF-8.
+- `cwd()`, `chdir(path)`, `mkdir(path)`, `list_dir(path)` : navigation et inspection du système de fichiers Unicode (`*W`).
+- `file_read_bytes(path)`, `file_write_bytes(path, buf)` : I/O binaire *zero-copy* sur buffers `bytes`.
 
 ### Contrôle de Flux (`if` / `elif` / `else`, `while`, `for..in`, `break`, `continue`)
 - `for x in iterable:` fonctionne sur les **listes**, les **chaînes** (caractère par caractère) et les **dictionnaires** (itération sur les clés), sans jamais détruire la collection source.
@@ -145,12 +202,14 @@ gran:
 compiler/
 ├── gran_direct_compiler.gran   # Pilote CLI, orchestration & passes de patch
 ├── x64_asm.gran                # Encodeur symbolique x86-64 / SSE2 / x87
-├── pe_builder.gran             # Générateur PE32+ dynamique (.text + .idata + .reloc)
-├── rt_core.gran                # Valeurs taggées, ARC, floats, chaînes, maths
-├── rt_containers_sys.gran      # Listes, dicts dynamiques, I/O & GUI Win32
+├── pe_builder.gran             # Générateur PE32+ (.text, .rdata, .pdata, .idata, .reloc)
+├── rt_core.gran                # NaN-boxing, ARC itératif, floats, bitwise, Option/Result
+├── rt_containers_sys.gran      # Listes, dicts, buffers typés (u8/i64/f64), I/O & GUI Win32
+├── rt_shell.gran               # Runtime Shell & CLI Unicode *W (à la demande)
 ├── frontend.gran               # Lexer, parser & résolveur d'imports
-├── optimizer.gran              # Constant folding, dead branch & élimination code mort
-└── codegen.gran                # Générateur x86-64 Win64, allocateur regs, SSE2 & TCO
+├── typecheck.gran              # Typage statique graduel, traits/impl & match exhaustif
+├── optimizer.gran              # Leaf inlining, constant folding, dead branch & code mort
+└── codegen.gran                # Générateur x86-64 Win64, structs pile, regs, SSE2 & TCO
 ```
 
 Chaîne d'auto-hébergement vérifiée en CI :

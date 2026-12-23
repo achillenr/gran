@@ -116,9 +116,11 @@ fn env_push_scope(env):
         "saved_consts": {},
         "saved_types": {},
         "saved_stypes": {},
+        "saved_sstructs": {},
         "saved_regs": {},
         "alloc_regs": {},
-        "had_local": {}
+        "had_local": {},
+        "sstruct_names": []
     })
 
 fn emit_scope_defers(buf, frame, env, ctx):
@@ -183,6 +185,16 @@ fn env_pop_scope(buf, env, ctx):
                     env["static_types"].remove(vname)
                 env["reg_vars"].remove(vname)
         i -= 1
+    var ssn = frame["sstruct_names"]
+    if ssn != null and env["stack_structs"] != null:
+        var si2 = ssn.length() - 1
+        while si2 >= 0:
+            var sn = ssn[si2]
+            if frame["saved_sstructs"][sn] != null:
+                env["stack_structs"][sn] = frame["saved_sstructs"][sn]
+            else:
+                env["stack_structs"].remove(sn)
+            si2 -= 1
     env["scopes"].remove(idx)
 
 fn emit_cleanup_scopes_from(buf, start_depth, env, ctx):
@@ -254,6 +266,20 @@ fn cg_static_scalar_type(expr, env, ctx):
     if k == "LiteralNumber" and int_str_fits_int48(expr["val"]): return "int"
     if k == "LiteralFloat": return "float"
     if k == "LiteralBool": return "bool"
+    if k == "MemberExpr" and expr["target"]["kind"] == "Identifier":
+        var tn = expr["target"]["name"]
+        var st_name = null
+        if env["stack_structs"] != null and env["stack_structs"][tn] != null:
+            st_name = env["stack_structs"][tn]["type"]
+        elif env["locals"][tn] != null:
+            st_name = env["var_types"][tn]
+        if st_name != null and ctx["entities"][st_name] != null:
+            var ed = ctx["entities"][st_name]
+            var fidx = ed["field_index"][expr["name"]]
+            if fidx != null and fidx < ed["field_types"].length():
+                var ft = ed["field_types"][fidx]
+                if ft == "int" or ft == "float" or ft == "bool":
+                    return ft
     if k == "Identifier":
         var nm = expr["name"]
         if env["locals"][nm] != null and env["static_types"] != null:
@@ -278,6 +304,145 @@ fn cg_static_scalar_type(expr, env, ctx):
         if r == "int" or r == "float" or r == "bool":
             return r
     return null
+
+// Analyse d'echappement conservatrice pour promouvoir les `struct` valeur scalaires sur la pile (0 HeapAlloc, 0 ARC !)
+fn cg_collect_escaping_expr(e, esc):
+    if e == null: return
+    var k = e["kind"]
+    if k == "Identifier":
+        esc[e["name"]] = true
+    elif k == "MemberExpr":
+        // v.field NE fait PAS echapper v (lecture directe [rbp - slot] !)
+        if e["target"]["kind"] != "Identifier":
+            cg_collect_escaping_expr(e["target"], esc)
+    elif k == "UnaryOp":
+        cg_collect_escaping_expr(e["operand"], esc)
+    elif k == "BinaryOp":
+        cg_collect_escaping_expr(e["left"], esc)
+        cg_collect_escaping_expr(e["right"], esc)
+    elif k == "TryExpr":
+        cg_collect_escaping_expr(e["expr"], esc)
+    elif k == "IndexExpr":
+        cg_collect_escaping_expr(e["target"], esc)
+        cg_collect_escaping_expr(e["index"], esc)
+    elif k == "SliceExpr":
+        cg_collect_escaping_expr(e["target"], esc)
+        cg_collect_escaping_expr(e["start"], esc)
+        cg_collect_escaping_expr(e["end"], esc)
+    elif k == "CallExpr":
+        cg_collect_escaping_expr(e["callee"], esc)
+        var ca = e["args"]
+        var i = 0
+        while i < ca.length():
+            if ca[i]["kind"] == "NamedArg": cg_collect_escaping_expr(ca[i]["val"], esc)
+            else: cg_collect_escaping_expr(ca[i], esc)
+            i += 1
+    elif k == "MethodCall":
+        // v.method() requiert un pointeur objet (self) -> marque v comme echappant
+        cg_collect_escaping_expr(e["target"], esc)
+        var ma = e["args"]
+        var i2 = 0
+        while i2 < ma.length():
+            if ma[i2]["kind"] == "NamedArg": cg_collect_escaping_expr(ma[i2]["val"], esc)
+            else: cg_collect_escaping_expr(ma[i2], esc)
+            i2 += 1
+    elif k == "ListLiteral":
+        var its = e["items"]
+        var i3 = 0
+        while i3 < its.length():
+            cg_collect_escaping_expr(its[i3], esc)
+            i3 += 1
+    elif k == "DictLiteral":
+        var ents = e["entries"]
+        var i4 = 0
+        while i4 < ents.length():
+            cg_collect_escaping_expr(ents[i4]["key"], esc)
+            cg_collect_escaping_expr(ents[i4]["val"], esc)
+            i4 += 1
+    elif k == "MatchExpr":
+        cg_collect_escaping_expr(e["expr"], esc)
+        var arms = e["arms"]
+        var ai = 0
+        while ai < arms.length():
+            if arms[ai]["pat_kind"] == "Literal":
+                cg_collect_escaping_expr(arms[ai]["val_expr"], esc)
+            cg_collect_escaping_expr(arms[ai]["body_expr"], esc)
+            ai += 1
+
+fn cg_collect_escaping_vars(stmts, esc):
+    if stmts == null: return
+    var i = 0
+    while i < stmts.length():
+        var st = stmts[i]
+        var k = st["kind"]
+        if k == "VarDecl" or k == "ConstDecl":
+            var init = st["init"]
+            // Copie directe `let q = p` ne fait PAS echapper p si p est une stack_struct !
+            if init != null and init["kind"] != "Identifier":
+                cg_collect_escaping_expr(init, esc)
+        elif k == "AssignStmt":
+            var tgt_n = st["target"]["name"]
+            var v = st["val"]
+            // Reassignation depuis constructeur ou copie directe ne fait pas echapper
+            if v != null and v["kind"] == "CallExpr" and v["callee"]["kind"] == "Identifier":
+                var ca = v["args"]
+                var ai = 0
+                while ai < ca.length():
+                    if ca[ai]["kind"] == "NamedArg": cg_collect_escaping_expr(ca[ai]["val"], esc)
+                    else: cg_collect_escaping_expr(ca[ai], esc)
+                    ai += 1
+            elif v != null and v["kind"] == "Identifier":
+                // OK copie valeur
+                var _noop = 0
+            else:
+                esc[tgt_n] = true
+                cg_collect_escaping_expr(v, esc)
+        elif k == "MemberAssignStmt":
+            if st["target"]["kind"] != "Identifier":
+                cg_collect_escaping_expr(st["target"], esc)
+            cg_collect_escaping_expr(st["val"], esc)
+        elif k == "CompoundAssignStmt":
+            var ct = st["target"]
+            if ct["kind"] == "MemberExpr":
+                if ct["target"]["kind"] != "Identifier":
+                    cg_collect_escaping_expr(ct["target"], esc)
+            else:
+                cg_collect_escaping_expr(ct, esc)
+            cg_collect_escaping_expr(st["val"], esc)
+        elif k == "IndexAssignStmt":
+            cg_collect_escaping_expr(st["target"], esc)
+            cg_collect_escaping_expr(st["index"], esc)
+            cg_collect_escaping_expr(st["val"], esc)
+        elif k == "ReturnStmt" or k == "ExprStmt":
+            cg_collect_escaping_expr(st["expr"], esc)
+        elif k == "PrintStmt":
+            var pa = st["args"]
+            var pi = 0
+            while pi < pa.length():
+                cg_collect_escaping_expr(pa[pi], esc)
+                pi += 1
+        elif k == "IfStmt":
+            cg_collect_escaping_expr(st["cond"], esc)
+            cg_collect_escaping_vars(st["then"], esc)
+            cg_collect_escaping_vars(st["else"], esc)
+        elif k == "WhileStmt":
+            cg_collect_escaping_expr(st["cond"], esc)
+            cg_collect_escaping_vars(st["body"], esc)
+        elif k == "ForInStmt":
+            cg_collect_escaping_expr(st["iter"], esc)
+            cg_collect_escaping_vars(st["body"], esc)
+        elif k == "DeferStmt":
+            cg_collect_escaping_vars(st["body"], esc)
+        elif k == "MatchStmt":
+            cg_collect_escaping_expr(st["expr"], esc)
+            var marms = st["arms"]
+            var mi = 0
+            while mi < marms.length():
+                if marms[mi]["pat_kind"] == "Literal":
+                    cg_collect_escaping_expr(marms[mi]["val_expr"], esc)
+                cg_collect_escaping_vars(marms[mi]["body"], esc)
+                mi += 1
+        i += 1
 
 // Collecte les noms de variables mutees par AssignStmt / CompoundAssignStmt (flow-sensitivity sans .keys())
 fn collect_mutated_vars(stmts, out):
@@ -1549,6 +1714,16 @@ fn compile_expr(buf, expr, env, ctx):
     if k == "MemberExpr":
         var target = expr["target"]
         var fname = expr["name"]
+        if target["kind"] == "Identifier" and env["stack_structs"] != null and env["stack_structs"][target["name"]] != null:
+            var ss = env["stack_structs"][target["name"]]
+            var sed = ctx["entities"][ss["type"]]
+            var sfidx = sed["field_index"][fname]
+            if sfidx == null:
+                cg_error(ctx, "Erreur [Ligne " + str(ln) + "] : Le type '" + ss["type"] + "' ne possede pas le champ '" + fname + "'")
+                emit_xor_rr(buf, reg_rax(), reg_rax())
+                return
+            emit_mov_rm(buf, reg_rax(), reg_rbp(), -ss["slots"][sfidx])
+            return
         if target["kind"] == "Identifier" and ctx["enums"][target["name"]] != null:
             var emap = ctx["enums"][target["name"]]
             if emap[fname] == null:
@@ -1602,8 +1777,8 @@ fn compile_expr(buf, expr, env, ctx):
             emit_win64_call(buf, method_args, target_fn, null, env, ctx)
             return
 
-        // 2. Methodes natives des conteneurs/chaines/variants (avec dispatch dynamique si surcharge + check arity!)
-        var is_builtin_m = (method == "length" or method == "first" or method == "last" or method == "add" or method == "remove" or method == "contains" or method == "replace" or method == "to_upper" or method == "to_lower" or method == "trim" or method == "split" or method == "join" or method == "keys" or method == "values" or method == "is_some" or method == "is_none" or method == "is_ok" or method == "is_err" or method == "unwrap" or method == "unwrap_or")
+        // 2. Methodes natives des conteneurs/chaines/variants/buffers (avec dispatch dynamique si surcharge + check arity!)
+        var is_builtin_m = (method == "length" or method == "first" or method == "last" or method == "add" or method == "remove" or method == "contains" or method == "replace" or method == "to_upper" or method == "to_lower" or method == "trim" or method == "split" or method == "join" or method == "keys" or method == "values" or method == "is_some" or method == "is_none" or method == "is_ok" or method == "is_err" or method == "unwrap" or method == "unwrap_or" or method == "ptr" or method == "fill")
         var mcands = ctx["method_dispatch"][method]
 
         if is_builtin_m:
@@ -1622,6 +1797,10 @@ fn compile_expr(buf, expr, env, ctx):
             elif method == "is_ok": builtin_rt = "rt_variant_is_ok"
             elif method == "is_err": builtin_rt = "rt_variant_is_err"
             elif method == "unwrap": builtin_rt = "rt_variant_unwrap"
+            elif method == "ptr": builtin_rt = "rt_buf_ptr"
+            elif method == "fill":
+                builtin_exp_argc = 1
+                builtin_rt = "rt_buf_fill"
             elif method == "unwrap_or":
                 builtin_exp_argc = 1
                 builtin_rt = "rt_variant_unwrap_or"
@@ -1998,6 +2177,27 @@ fn compile_expr(buf, expr, env, ctx):
         if fn_name == "file_write_bytes":
             if check_arity(ctx, "file_write_bytes", argc, 2, ln): emit_rt_call_args(buf, cargs, "rt_file_write_bytes", env, ctx)
             return
+        if fn_name == "file_read_bytes":
+            if check_arity(ctx, "file_read_bytes", argc, 1, ln): emit_rt_call_args(buf, cargs, "rt_file_read_bytes", env, ctx)
+            return
+        if fn_name == "bytes" or fn_name == "u8_buf" or fn_name == "i64_buf" or fn_name == "f64_buf":
+            if check_arity(ctx, fn_name, argc, 1, ln):
+                var btid = -7
+                if fn_name == "i64_buf": btid = -8
+                elif fn_name == "f64_buf": btid = -9
+                compile_expr(buf, cargs[0], env, ctx)
+                var bs_s = is_scalar_expr(cargs[0], ctx)
+                var t_bs = -1
+                if not bs_s:
+                    t_bs = env_alloc_temp(env)
+                    emit_mov_mr(buf, reg_rbp(), -t_bs, reg_rax())
+                emit_mov_rr(buf, reg_rdx(), reg_rax())
+                emit_mov_ri32(buf, reg_rcx(), btid)
+                emit_call_rt(buf, ctx, "rt_buf_new")
+                if t_bs >= 0:
+                    emit_release_temp_keep_rax(buf, t_bs, false, env, ctx)
+                    env_free_temp(env, t_bs)
+            return
         if fn_name == "file_remove":
             if check_arity(ctx, "file_remove", argc, 1, ln): emit_rt_call_args(buf, cargs, "rt_file_remove", env, ctx)
             return
@@ -2270,6 +2470,84 @@ fn compile_stmt(buf, stmt, env, ctx):
         var vtype = infer_static_entity_type(stmt["init"], env, ctx)
         if vtype == null and ctx["entities"][ann_norm] != null:
             vtype = ann_norm
+
+        // Optimisation C/Rust : struct valeur scalaire non-echappant -> allocation directe sur la pile (0 HeapAlloc, 0 ARC !)
+        if (not env["in_top_level"]) and env["stack_structs"] != null and env["escaping_vars"] != null and env["escaping_vars"][name] != true and stmt["init"] != null:
+            var sinit = stmt["init"]
+            var ss_type = null
+            var ss_from_copy = null
+            if sinit["kind"] == "CallExpr" and sinit["callee"]["kind"] == "Identifier":
+                var sc_name = sinit["callee"]["name"]
+                if ctx["entities"][sc_name] != null and ctx["entities"][sc_name]["is_value_struct"] == true:
+                    ss_type = sc_name
+            elif sinit["kind"] == "Identifier" and env["stack_structs"][sinit["name"]] != null:
+                ss_from_copy = env["stack_structs"][sinit["name"]]
+                ss_type = ss_from_copy["type"]
+
+            if ss_type != null:
+                var sed = ctx["entities"][ss_type]
+                var sf_count = sed["field_count"]
+                var cur_fr_s = env["scopes"][env["scopes"].length() - 1]
+                if cur_fr_s["declared"][name] == true:
+                    cg_error(ctx, "Erreur [Ligne " + str(ln) + "] : Redeclaration de la variable '" + name + "' dans la meme portee")
+                    return
+                cur_fr_s["declared"][name] = true
+                if env["stack_structs"][name] != null:
+                    cur_fr_s["saved_sstructs"][name] = env["stack_structs"][name]
+                cur_fr_s["sstruct_names"].add(name)
+                var ss_slots = []
+                var ssi = 0
+                while ssi < sf_count:
+                    var sl = env["next_slot"]
+                    env["next_slot"] = sl + 8
+                    if env["next_slot"] > env["max_slot"]:
+                        env["max_slot"] = env["next_slot"]
+                    ss_slots.add(sl)
+                    ssi += 1
+                if ss_from_copy != null:
+                    var cpi = 0
+                    while cpi < sf_count:
+                        emit_mov_rm(buf, reg_rax(), reg_rbp(), -ss_from_copy["slots"][cpi])
+                        emit_mov_mr(buf, reg_rbp(), -ss_slots[cpi], reg_rax())
+                        cpi += 1
+                else:
+                    var scargs = sinit["args"]
+                    var sdefs = sed["defaults"]
+                    var assigned_s = []
+                    var fi0 = 0
+                    while fi0 < sf_count:
+                        assigned_s.add(null)
+                        fi0 += 1
+                    var spos = 0
+                    var sai = 0
+                    while sai < scargs.length():
+                        var sa = scargs[sai]
+                        if sa["kind"] == "NamedArg":
+                            var sfi = sed["field_index"][sa["name"]]
+                            if sfi == null:
+                                cg_error(ctx, "Erreur [Ligne " + str(ln) + "] : Champ nomme inconnu '" + sa["name"] + "' pour '" + ss_type + "'")
+                            else:
+                                assigned_s[sfi] = sa["val"]
+                        else:
+                            if spos >= sf_count:
+                                cg_error(ctx, "Erreur [Ligne " + str(ln) + "] : Trop d'arguments pour '" + ss_type + "'")
+                            else:
+                                assigned_s[spos] = sa
+                                spos += 1
+                        sai += 1
+                    var sci = 0
+                    while sci < sf_count:
+                        var fex = assigned_s[sci]
+                        if fex == null: fex = sdefs[sci]
+                        if fex != null:
+                            compile_expr(buf, fex, env, ctx)
+                        else:
+                            emit_xor_rr(buf, reg_rax(), reg_rax())
+                        emit_mov_mr(buf, reg_rbp(), -ss_slots[sci], reg_rax())
+                        sci += 1
+                env["stack_structs"][name] = { "type": ss_type, "slots": ss_slots, "is_const": is_c }
+                return
+
         if stmt["init"] != null:
             compile_expr(buf, stmt["init"], env, ctx)
         else:
@@ -2296,6 +2574,51 @@ fn compile_stmt(buf, stmt, env, ctx):
 
     if k == "AssignStmt":
         var name = stmt["target"]["name"]
+        if env["stack_structs"] != null and env["stack_structs"][name] != null:
+            var dst_ss = env["stack_structs"][name]
+            if dst_ss["is_const"] == true:
+                cg_error(ctx, "Erreur [Ligne " + str(ln) + "] : Impossible de modifier la constante '" + name + "'")
+                return
+            var av = stmt["val"]
+            var dst_ed = ctx["entities"][dst_ss["type"]]
+            var dst_fc = dst_ed["field_count"]
+            if av["kind"] == "Identifier" and env["stack_structs"][av["name"]] != null:
+                var src_ss = env["stack_structs"][av["name"]]
+                var cpi2 = 0
+                while cpi2 < dst_fc:
+                    emit_mov_rm(buf, reg_rax(), reg_rbp(), -src_ss["slots"][cpi2])
+                    emit_mov_mr(buf, reg_rbp(), -dst_ss["slots"][cpi2], reg_rax())
+                    cpi2 += 1
+                return
+            if av["kind"] == "CallExpr" and av["callee"]["kind"] == "Identifier" and av["callee"]["name"] == dst_ss["type"]:
+                var acargs = av["args"]
+                var adefs = dst_ed["defaults"]
+                var assigned_a = []
+                var afi = 0
+                while afi < dst_fc:
+                    assigned_a.add(null)
+                    afi += 1
+                var apos = 0
+                var aai = 0
+                while aai < acargs.length():
+                    var aa = acargs[aai]
+                    if aa["kind"] == "NamedArg":
+                        var afidx = dst_ed["field_index"][aa["name"]]
+                        if afidx != null: assigned_a[afidx] = aa["val"]
+                    else:
+                        if apos < dst_fc:
+                            assigned_a[apos] = aa
+                            apos += 1
+                    aai += 1
+                var aci = 0
+                while aci < dst_fc:
+                    var afex = assigned_a[aci]
+                    if afex == null: afex = adefs[aci]
+                    if afex != null: compile_expr(buf, afex, env, ctx)
+                    else: emit_xor_rr(buf, reg_rax(), reg_rax())
+                    emit_mov_mr(buf, reg_rbp(), -dst_ss["slots"][aci], reg_rax())
+                    aci += 1
+                return
         var slot = env["locals"][name]
         if slot == null and ctx["globals"][name] != null:
             if ctx["global_consts"][name] == true:
@@ -2360,6 +2683,16 @@ fn compile_stmt(buf, stmt, env, ctx):
         return
 
     if k == "MemberAssignStmt":
+        if stmt["target"]["kind"] == "Identifier" and env["stack_structs"] != null and env["stack_structs"][stmt["target"]["name"]] != null:
+            var m_ss = env["stack_structs"][stmt["target"]["name"]]
+            var m_ed = ctx["entities"][m_ss["type"]]
+            var m_fidx = m_ed["field_index"][stmt["name"]]
+            if m_fidx == null:
+                cg_error(ctx, "Erreur [Ligne " + str(ln) + "] : Le type '" + m_ss["type"] + "' ne possede pas le champ '" + stmt["name"] + "'")
+                return
+            compile_expr(buf, stmt["val"], env, ctx)
+            emit_mov_mr(buf, reg_rbp(), -m_ss["slots"][m_fidx], reg_rax())
+            return
         compile_expr(buf, stmt["target"], env, ctx)
         var t_ma_t = env_alloc_temp(env)
         var s_ma_t = is_scalar_expr(stmt["target"], ctx)
@@ -2607,6 +2940,20 @@ fn compile_stmt(buf, stmt, env, ctx):
             return
 
         if tk == "MemberExpr":
+            if target["target"]["kind"] == "Identifier" and env["stack_structs"] != null and env["stack_structs"][target["target"]["name"]] != null:
+                var c_ss = env["stack_structs"][target["target"]["name"]]
+                var c_ed = ctx["entities"][c_ss["type"]]
+                var c_fidx = c_ed["field_index"][target["name"]]
+                if c_fidx == null:
+                    cg_error(ctx, "Erreur [Ligne " + str(ln) + "] : Le type '" + c_ss["type"] + "' ne possede pas le champ '" + target["name"] + "'")
+                    return
+                var c_slot = c_ss["slots"][c_fidx]
+                compile_expr(buf, stmt["val"], env, ctx)
+                emit_mov_rr(buf, reg_rdx(), reg_rax())
+                emit_mov_rm(buf, reg_rcx(), reg_rbp(), -c_slot)
+                emit_binop_fast(buf, op, ctx)
+                emit_mov_mr(buf, reg_rbp(), -c_slot, reg_rax())
+                return
             // old_val est OWNED (+1) -> ZERO UAF b.s += nuke_box(b) !
             compile_expr(buf, target["target"], env, ctx)
             var t_cm_t = env_alloc_temp(env)
@@ -3209,6 +3556,9 @@ fn compile_fn_decl(buf, stmt, ctx):
             hot_vars[best_n] = true
             pk += 1
 
+    var escaping_fn = {}
+    cg_collect_escaping_vars(body, escaping_fn)
+
     var base_slot = (reg_count * 8) + 8
     var env = {
         "locals": {},
@@ -3222,6 +3572,8 @@ fn compile_fn_decl(buf, stmt, ctx):
         "free_temps": [],
         "var_types": {},
         "static_types": {},
+        "stack_structs": {},
+        "escaping_vars": escaping_fn,
         "consts": {},
         "in_defer": false,
         "is_main": false,

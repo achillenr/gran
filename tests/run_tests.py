@@ -30,6 +30,7 @@ NATIVE_TESTS = [
     "tests/test_bitwise_and_ffi.gran",
     "tests/test_shell_cli.gran",
     "tests/test_rust_features.gran",
+    "tests/test_lowlevel_memory.gran",
 ]
 
 CLI_EXAMPLES = [

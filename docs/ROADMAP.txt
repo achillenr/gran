@@ -1,77 +1,85 @@
 ===================================================================
-GRAN - FEUILLE DE ROUTE DES FUTURES AMELIORATIONS
+GRAN - FEUILLE DE ROUTE DES AMELIORATIONS (COMPLET v2.2!)
 ===================================================================
 
 -------------------------------------------------------------------
 1. APPORTS INSPIRES DE RUST (SECURITE, TYPAGE & ERGONOMIE)
 -------------------------------------------------------------------
 
-[ ] Typage statique optionnel (graduel)
-    - Syntaxe cible : `fn fib(n: int) -> int:` ou `struct Vec2 { x: float, y: float }`
-    - Conserver la souplesse dynamique pour prototyper rapidement.
-    - Des qu'un type est annote, verifier les erreurs a la compilation et
-      generer du code machine sans verifications dynamiques.
+[x] Typage statique optionnel (graduel)
+    - Syntaxe : `fn fib(n: int) -> int:`, `struct Vec2 { x: float, y: float }`
+      et `struct Vec2:` (indente) tous deux supportes.
+    - Passe de verification statique `compiler/typecheck.gran` : code non annote
+      reste dynamique (`any`), erreurs de types detectees a la compilation des
+      qu'une annotation est presente.
+    - Codegen specialise sans verifications de tags ni ARC sur les scalaires
+      statiquement types (`int`, `float`, `bool`).
 
-[ ] Option / Result + match exhaustif + operateur ?
-    - Alternative plus propre et plus rapide que `null` silencieux ou `try/catch`.
-    - Prolonge l'idiome deja amorce avec `struct Resultat` dans `examples/math_utils.gran`.
+[x] Option / Result + match exhaustif + operateur ?
+    - Types natifs `Option` (`Some(v)`, `None`) et `Result` (`Ok(v)`, `Err(e)`)
+      geres par ARC (type_id `-4`), egalite structurelle, `.is_some()`,
+      `.is_none()`, `.is_ok()`, `.is_err()`, `.unwrap()`, `.unwrap_or(def)`.
+    - Bloc `match` (instruction et expression) avec destructuration, litteraux,
+      `Enum.MEMBRE`, joker `_`, et verification d'exhaustivite a la compilation.
+    - Operateur postfixe `?` propageant `None`/`Err(e)` avec execution des `defer`.
 
-[ ] Immutabilite par defaut + defer
-    - Variables immuables par defaut (`let` / `let mut`, ou `const` encourage).
-    - Bloc `defer` (a la Zig / Go) pour garantir la fermeture des fichiers,
-      fenetres et processus en fin de portee.
+[x] Immutabilite par defaut + defer
+    - `let x = ...` (immuable par defaut), `let mut x = ...` (mutable), `var`
+      conserve comme alias de `let mut`.
+    - Bloc `defer` (portee bloc LIFO a la Zig/Go) execute sur sortie normale,
+      `return`, `break`, `continue`, TCO et propagation `?`.
 
-[ ] Traits / Interfaces legeres
-    - Definir des contrats (`trait Printable`, `trait Comparable`) pour un
-      polymorphisme verifie a la compilation.
+[x] Traits / Interfaces legeres
+    - Contrats `trait Printable:` et implementations `impl Printable for Vec2:`
+      (et `impl Vec2:` inherent) verifies a la compilation (methodes, arites,
+      types de retour, bornes de trait `fn render(item: Printable)`).
 
 -------------------------------------------------------------------
 2. APPORTS INSPIRES DE C (CONTROLE MEMOIRE, BAS NIVEAU & FFI)
 -------------------------------------------------------------------
 
-[ ] Types valeur sur la pile (unboxed structs) & buffers types
-    - Supprimer les `HeapAlloc` Win32 systematiques pour les `struct` et `float`.
-    - Permettre des `struct` contigus en memoire sur la pile.
-    - Ajouter des buffers types contigus (`bytes` / `u8[]`, `i64[]`, `f64[]`)
-      indispensables pour le jeu video, l'audio, les fichiers binaires et le reseau.
+[x] Types valeur sur la pile (unboxed structs) & buffers types
+    - Analyse d'echappement + allocation directe sur la pile `rbp` pour les
+      `struct` valeur scalaires non-echappants (0 `HeapAlloc`, 0 ARC, copie
+      par valeur, 200k iterations en < 1 ms).
+    - Buffers contigus types : `bytes` / `u8[]` (`bytes(n)`, `u8_buf(n)`),
+      `i64[]` (`i64_buf(n)`), `f64[]` (`f64_buf(n)`), indexation O(1) bornee,
+      `.length()`, `.fill(v)`, `.ptr()` (pointeur brut zero-copy FFI),
+      `file_read_bytes(p)` / `file_write_bytes(p, b)` zero-copy binaire.
 
-[ ] Operateurs bit-a-bit (`&`, `|`, `^`, `~`, `<<`, `>>`)
-    - Essentiels pour la programmation systeme, la cryptographie, les parsers
-      binaires et le compilateur Gran lui-meme.
+[x] Operateurs bit-a-bit (`&`, `|`, `^`, `~`, `<<`, `>>`)
+    - Operateurs binaires/unaires + affectations composees (`&=`, `|=`, `^=`,
+      `<<=`, `>>=`), litteraux `0x...` / `0b...` et separateurs `_`.
+    - Gardes de decalage strictes `0..47` (zero UB x86) et precedence sure.
 
-[ ] FFI natif (`extern "dll" fn ...`)
-    - Aujourd'hui les fonctions Windows importees sont fixees dans `compiler/pe_builder.gran`.
-    - Une syntaxe `extern "kernel32.dll" fn ...` permettrait d'appeler n'importe
-      quelle API Windows ou bibliotheque C/Rust (`.dll`) directement sans modifier
-      le compilateur.
+[x] FFI natif (`extern "dll" fn ...`)
+    - Syntaxe `extern "kernel32.dll" fn GetCurrentProcessId() -> u32` et alias
+      de symbole `extern "msvcrt.dll" fn c_strlen "strlen" (s: cstr) -> int`.
+    - Fusion dynamique et deterministe dans la section `.idata` PE32+ avec
+      marshaling ABI Win64 complet (GP, `XMM0..3`, pile > 4 args, `cstr`, `ptr`).
 
 -------------------------------------------------------------------
 3. CAPACITES SHELL & SCRIPTING SYSTEME (CLI AUTONOME)
 -------------------------------------------------------------------
 
-Objectif : pouvoir remplacer des scripts Bash / PowerShell par des outils CLI
-compiles en `.exe` natif autonome (demarrage ~2 ms, zero VM, un seul fichier).
+Implemente a la demande dans `compiler/rt_shell.gran` avec APIs Win32 Unicode `*W`
+(UTF-8 <-> UTF-16LE via `MultiByteToWideChar` / `WideCharToMultiByte`) :
 
-Deja disponible en v2.1 :
-  - `args[]`, `file_exists`, `file_read`, `file_write`, `file_write_bytes`,
-    `file_remove`, `print`, codes de sortie (`return 0` / `return 1`),
-    `split` / `trim` / `replace` / `contains`, `sleep`, `get_ticks`.
+[x] Execution de commandes externes & capture de sortie
+    - `exec(cmd)` / `shell(cmd)` retournant `{ "code", "stdout", "stderr" }`
+      (accessible via `.code`/`.stdout`/`.stderr` et `["code"]`).
+    - APIs Win32 `*W` : `CreateProcessW`, `CreatePipe`, `PeekNamedPipe`
+      (drainage stdout+stderr anti-deadlock), `WaitForSingleObject`,
+      `GetExitCodeProcess`.
 
-A ajouter dans `gran_direct` (imports `kernel32.dll` dans `compiler/pe_builder.gran`) :
+[x] Lecture de l'entree standard (stdin)
+    - `input([prompt])` / `stdin_read()` via `GetStdHandle(-10)` et `ReadFile`.
 
-[ ] Execution de commandes externes & capture de sortie
-    - `exec(cmd)` / `shell(cmd)` avec capture `stdout` / `stderr` + code de retour
-    - APIs Win32 : `CreateProcessA`, `CreatePipe`, `WaitForSingleObject`, `GetExitCodeProcess`
+[x] Variables d'environnement
+    - `env_get(nom)`, `env_set(nom, valeur_ou_null)` via
+      `GetEnvironmentVariableW` / `SetEnvironmentVariableW`.
 
-[ ] Lecture de l'entree standard (stdin)
-    - `input()` / `stdin_read()`
-    - APIs Win32 : `GetStdHandle(-10)`, `ReadFile`
-
-[ ] Variables d'environnement
-    - `env_get(nom)`, `env_set(nom, valeur)`
-    - APIs Win32 : `GetEnvironmentVariableA`, `SetEnvironmentVariableA`
-
-[ ] Gestion des dossiers & chemins
-    - `cwd()`, `chdir(path)`, `mkdir(path)`, `list_dir(path)`
-    - APIs Win32 : `GetCurrentDirectoryA`, `SetCurrentDirectoryA`,
-      `CreateDirectoryA`, `FindFirstFileA` / `FindNextFileA`
+[x] Gestion des dossiers & chemins
+    - `cwd()`, `chdir(path)`, `mkdir(path)`, `list_dir(path)` via
+      `GetCurrentDirectoryW`, `SetCurrentDirectoryW`, `CreateDirectoryW`,
+      `FindFirstFileW` / `FindNextFileW` / `FindClose`.

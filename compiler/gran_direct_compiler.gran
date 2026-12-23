@@ -331,11 +331,23 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
             entity_id_counter += 1
 
             var fmap = {}
+            var fidx_map = {}
+            var ftypes = st["field_types"]
+            if ftypes == null: ftypes = []
+            var ftypes_norm = []
+            var is_val_struct = (st["is_struct"] == true and efields.length() >= 1 and efields.length() <= 8)
             var fi = 0
             while fi < efields.length():
                 var fname = efields[fi]
                 var off = 24 + (fi * 8) // [0]=rc, [8]=type_id, [16]=field_count, [24+i*8]=fields
                 fmap[fname] = off
+                fidx_map[fname] = fi
+                var ftn = null
+                if fi < ftypes.length() and ftypes[fi] != null:
+                    ftn = tc_norm_type(ftypes[fi])
+                ftypes_norm.add(ftn)
+                if ftn != "int" and ftn != "float" and ftn != "bool":
+                    is_val_struct = false
                 if ctx["field_dispatch"][fname] == null:
                     ctx["field_dispatch"][fname] = []
                 ctx["field_dispatch"][fname].add([tid, off])
@@ -343,8 +355,12 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
 
             ctx["entities"][ename] = {
                 "id": tid,
+                "is_struct": st["is_struct"] == true,
+                "is_value_struct": is_val_struct,
                 "field_count": efields.length(),
                 "field_names": efields,
+                "field_index": fidx_map,
+                "field_types": ftypes_norm,
                 "defaults": edefs,
                 "fields": fmap
             }
@@ -510,6 +526,8 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
         "free_temps": [],
         "var_types": {},
         "static_types": {},
+        "stack_structs": {},
+        "escaping_vars": {},
         "consts": {},
         "in_defer": false,
         "is_main": true,
@@ -529,6 +547,7 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
         if sk == "GranMain":
             main_env["in_top_level"] = false
             var body = st["body"]
+            cg_collect_escaping_vars(body, main_env["escaping_vars"])
             var bi = 0
             while bi < body.length():
                 compile_stmt(code_buf, body[bi], main_env, ctx)

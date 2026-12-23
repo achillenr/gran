@@ -13,6 +13,7 @@ fn tc_norm_type(t):
     if t == "str" or t == "cstr": return "string"
     if t == "i32" or t == "u32" or t == "i64" or t == "u64" or t == "usize" or t == "ptr": return "int"
     if t == "f64": return "float"
+    if t == "u8[]": return "bytes"
     return t
 
 fn tc_error(tc, ln, msg):
@@ -218,6 +219,9 @@ fn tc_infer_expr(expr, scopes, tc, in_fn):
             return "bool"
         if cname == "list_dir": return "list"
         if cname == "exec" or cname == "shell": return "dict"
+        if cname == "bytes" or cname == "u8_buf" or cname == "file_read_bytes": return "bytes"
+        if cname == "i64_buf": return "i64[]"
+        if cname == "f64_buf": return "f64[]"
         return "any"
 
     if k == "MethodCall":
@@ -232,7 +236,8 @@ fn tc_infer_expr(expr, scopes, tc, in_fn):
             mi += 1
         if meth == "is_some" or meth == "is_none" or meth == "is_ok" or meth == "is_err" or meth == "contains":
             return "bool"
-        if meth == "length": return "int"
+        if meth == "length" or meth == "ptr": return "int"
+        if meth == "fill": return "void"
         if tc["entities"][tt] != null:
             var full_m = tt + "_" + meth
             if tc["fn_sigs"][full_m] != null:

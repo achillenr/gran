@@ -435,7 +435,7 @@ fn is_scalar_expr(expr, ctx):
             return true
     if k == "MethodCall":
         var mm = expr["method"]
-        if mm == "length" or mm == "contains" or mm == "is_some" or mm == "is_none" or mm == "is_ok" or mm == "is_err":
+        if mm == "length" or mm == "contains" or mm == "is_some" or mm == "is_none" or mm == "is_ok" or mm == "is_err" or mm == "ptr" or mm == "fill":
             return true
     if k == "CallExpr" and expr["callee"]["kind"] == "Identifier" and ctx != null:
         if ctx["void_fns"] != null and ctx["void_fns"][expr["callee"]["name"]] == true:
