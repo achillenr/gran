@@ -1,0 +1,98 @@
+// ===================================================================
+// TEST PHASE 2 : LICM Buffers/Flits, BCE Statique & Versionne, Unroll x4
+// ===================================================================
+
+var failures = 0
+
+fn assert_eq(label, actual, expected):
+    if actual != expected:
+        print("FAIL:", label, "| got:", actual, "| expected:", expected)
+        failures += 1
+
+// 1. Reassignation d'un buffer en cours de boucle -> LICM doit etre desactive pour ce buffer !
+fn test_reassigned_buf_in_loop() -> int:
+    let mut b: bytes = bytes(4)
+    b.fill(10)
+    let mut sum: int = 0
+    let mut i: int = 0
+    while i < 4:
+        sum += b[i]
+        if i == 1:
+            b = bytes(4)
+            b.fill(20)
+        i += 1
+    // i=0 -> 10, i=1 -> 10 (puis b devient [20,20,20,20]), i=2 -> 20, i=3 -> 20 => 60
+    return sum
+
+// 2. Garde pre-boucle BCE : n > buf.length() doit basculer proprement sur fallback safe !
+fn test_bce_oob_fallback(buf: i64[], n: int) -> int:
+    let mut s: int = 0
+    let mut i: int = 0
+    while i < n:
+        s += buf[i]
+        i += 1
+    return s
+
+// 3. Garde pre-boucle BCE : depart negatif i = -2 doit basculer sur fallback (indexation negative Gran !)
+fn test_bce_neg_start(buf: i64[]) -> int:
+    let mut s: int = 0
+    let mut i: int = -2
+    while i < 2:
+        s += buf[i]
+        i += 1
+    return s
+
+// 4. Deroulement x4 exact sur longueurs 0, 1, 2, 3, 4, 5, 7, 17
+fn sum_unroll(n: int) -> int:
+    let mut s: int = 0
+    let mut i: int = 0
+    while i < n:
+        s += i * 3 + 1
+        i += 1
+    return s
+
+// 5. Affine b[row + k] * c[k * stride + j] + fallback si n depasse
+fn dot_affine(a: f64[], b: f64[], row: int, stride: int, j: int, n: int) -> float:
+    let mut acc: float = 0.0
+    let mut k: int = 0
+    while k < n:
+        acc = acc + a[row + k] * b[k * stride + j]
+        k += 1
+    return acc
+
+gran:
+    assert_eq("licm_reassigned_buf", test_reassigned_buf_in_loop(), 60)
+
+    let ib: i64[] = i64_buf(4)
+    ib[0] = 1
+    ib[1] = 2
+    ib[2] = 3
+    ib[3] = 4
+    assert_eq("bce_in_bounds", test_bce_oob_fallback(ib, 4), 10)
+    assert_eq("bce_oob_safe", test_bce_oob_fallback(ib, 10), 10)
+    // i=-2 -> ib[2]=3, i=-1 -> ib[3]=4, i=0 -> 1, i=1 -> 2 => 10
+    assert_eq("bce_neg_start", test_bce_neg_start(ib), 10)
+
+    assert_eq("unroll_0", sum_unroll(0), 0)
+    assert_eq("unroll_1", sum_unroll(1), 1)
+    assert_eq("unroll_2", sum_unroll(2), 5)
+    assert_eq("unroll_3", sum_unroll(3), 12)
+    assert_eq("unroll_4", sum_unroll(4), 22)
+    assert_eq("unroll_5", sum_unroll(5), 35)
+    assert_eq("unroll_7", sum_unroll(7), 70)
+    assert_eq("unroll_17", sum_unroll(17), 425)
+
+    let ma: f64[] = f64_buf(9)
+    let mb: f64[] = f64_buf(9)
+    let mut idx: int = 0
+    while idx < 9:
+        ma[idx] = float(idx + 1)
+        mb[idx] = float(idx + 1)
+        idx += 1
+    // row=3 (ma=[4,5,6]), col j=1 (mb=[2,5,8]) -> 4*2 + 5*5 + 6*8 = 8 + 25 + 48 = 81.0
+    assert_eq("affine_dot_3x3", dot_affine(ma, mb, 3, 3, 1, 3), 81.0)
+
+    if failures == 0:
+        print("ALL_PHASE2_LOOP_TESTS_PASSED")
+    else:
+        print("PHASE2_LOOP_TESTS_FAILED:", failures)

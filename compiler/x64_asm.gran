@@ -766,12 +766,13 @@ fn emit_ucomisd(buf, x1, x2):
     buf.add(emit_modrm(3, x1, x2))
 
 fn emit_movsd_rr(buf, dst_x, src_x):
+    // Utiliser movapd (128-bit) au lieu de movsd reg-reg pour eviter le stall de dependance partielle XMM !
     if dst_x == src_x:
         return
-    buf.add(242) // 0xF2
+    buf.add(102) // 0x66
     emit_rex_rb(buf, 0, dst_x, src_x)
     buf.add(15)
-    buf.add(16) // 0F 10
+    buf.add(40) // 0F 28 (movapd)
     buf.add(emit_modrm(3, dst_x, src_x))
 
 fn emit_movsd_xm(buf, dst_x, base, disp):

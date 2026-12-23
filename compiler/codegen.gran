@@ -272,6 +272,9 @@ fn env_push_scope(env):
         "saved_xmms": {},
         "saved_raw_ints": {},
         "saved_raw_floats": {},
+        "saved_buf_clens": {},
+        "saved_buf_elens": {},
+        "saved_nonneg": {},
         "alloc_regs": {},
         "alloc_xmms": {},
         "had_local": {},
@@ -349,6 +352,15 @@ fn env_pop_scope(buf, env, ctx):
                         env["raw_float_vars"][vname] = true
                     else:
                         env["raw_float_vars"].remove(vname)
+                if env["buf_const_lens"] != null:
+                    if frame["saved_buf_clens"][vname] != null: env["buf_const_lens"][vname] = frame["saved_buf_clens"][vname]
+                    else: env["buf_const_lens"].remove(vname)
+                if env["buf_expr_lens"] != null:
+                    if frame["saved_buf_elens"][vname] != null: env["buf_expr_lens"][vname] = frame["saved_buf_elens"][vname]
+                    else: env["buf_expr_lens"].remove(vname)
+                if env["known_nonneg"] != null:
+                    if frame["saved_nonneg"][vname] == true: env["known_nonneg"][vname] = true
+                    else: env["known_nonneg"].remove(vname)
             else:
                 env["locals"].remove(vname)
                 env["consts"].remove(vname)
@@ -362,6 +374,9 @@ fn env_pop_scope(buf, env, ctx):
                     env["raw_int_vars"].remove(vname)
                 if env["raw_float_vars"] != null:
                     env["raw_float_vars"].remove(vname)
+                if env["buf_const_lens"] != null: env["buf_const_lens"].remove(vname)
+                if env["buf_expr_lens"] != null: env["buf_expr_lens"].remove(vname)
+                if env["known_nonneg"] != null: env["known_nonneg"].remove(vname)
         i -= 1
     var ssn = frame["sstruct_names"]
     if ssn != null and env["stack_structs"] != null:
@@ -444,6 +459,15 @@ fn env_declare_local_typed(env, name, is_const, vtype, ann_norm, ln, ctx):
             frame["saved_raw_ints"][name] = env["raw_int_vars"][name]
         if env["raw_float_vars"] != null:
             frame["saved_raw_floats"][name] = env["raw_float_vars"][name]
+        if env["buf_const_lens"] != null:
+            frame["saved_buf_clens"][name] = env["buf_const_lens"][name]
+            env["buf_const_lens"].remove(name)
+        if env["buf_expr_lens"] != null:
+            frame["saved_buf_elens"][name] = env["buf_expr_lens"][name]
+            env["buf_expr_lens"].remove(name)
+        if env["known_nonneg"] != null:
+            frame["saved_nonneg"][name] = env["known_nonneg"][name]
+            env["known_nonneg"].remove(name)
 
     var b_reg = null
     var b_xmm = null
@@ -1544,8 +1568,13 @@ fn emit_jump_if_false(buf, cond, env, ctx):
             if clt == "float" and crt == "float":
                 emit_float_tree_to_xmm0(buf, cl, env, ctx)
                 if is_pure_float_leaf(cr, env, ctx):
-                    emit_load_float_leaf_to_xmm(buf, cr, xmm1(), env, ctx)
-                    emit_ucomisd(buf, xmm0(), xmm1())
+                    if cr["kind"] == "Identifier" and env["xmm_vars"] != null and env["xmm_vars"][cr["name"]] != null:
+                        emit_ucomisd(buf, xmm0(), env["xmm_vars"][cr["name"]])
+                    elif cr["kind"] == "LiteralFloat" and env["hoisted_flits"] != null and env["hoisted_flits"][cr["val"]] != null:
+                        emit_ucomisd(buf, xmm0(), env["hoisted_flits"][cr["val"]])
+                    else:
+                        emit_load_float_leaf_to_xmm(buf, cr, xmm1(), env, ctx)
+                        emit_ucomisd(buf, xmm0(), xmm1())
                 else:
                     var t_rfc = env_alloc_temp(env)
                     emit_movsd_mx(buf, reg_rbp(), -t_rfc, xmm0())
@@ -2070,6 +2099,344 @@ fn emit_load_raw_int_leaf(buf, expr, dst_reg, env, ctx):
         var fidx = ed["field_index"][expr["name"]]
         emit_load_sfield_raw_int(buf, ss["slots"][fidx], dst_reg)
 
+// --- Helpers Phase 2 : LICM buffers/constantes + Analyse statique BCE (Bounds-Check Elimination) ---
+
+fn cg_is_nonneg_expr(e, env):
+    if e == null: return false
+    var k = e["kind"]
+    if k == "LiteralNumber" and int_str_fits_int48(e["val"]):
+        return gran_str_to_int(e["val"]) >= 0
+    if k == "Identifier":
+        return env["known_nonneg"] != null and env["known_nonneg"][e["name"]] == true
+    if k == "BinaryOp":
+        var op = e["op"]
+        if op == "+" or op == "*":
+            return cg_is_nonneg_expr(e["left"], env) and cg_is_nonneg_expr(e["right"], env)
+    return false
+
+fn cg_is_bce_safe(bname, idx_expr, env, ctx):
+    if env["hoisted_bufs"] == null or env["hoisted_bufs"][bname] == null:
+        return false
+    if ctx["release_mode"] == true:
+        return true
+    if env["bce_force_bufs"] != null and env["bce_force_bufs"][bname] == true:
+        return true
+    if idx_expr["kind"] == "Identifier" and env["bce_bounds"] != null:
+        var bb = env["bce_bounds"][idx_expr["name"]]
+        if bb != null:
+            var bex = bb["bound_expr"]
+            var inc = bb["inclusive"]
+            // Cas 1 : longueur constante connue (ex: f64_buf(5) avec while i < 5)
+            if env["buf_const_lens"] != null and env["buf_const_lens"][bname] != null:
+                var clen = env["buf_const_lens"][bname]
+                if bex["kind"] == "LiteralNumber" and int_str_fits_int48(bex["val"]):
+                    var bv = gran_str_to_int(bex["val"])
+                    if (not inc) and bv <= clen: return true
+                    if inc and bv < clen: return true
+            // Cas 2 : while i < bname.length()
+            if (not inc) and bex["kind"] == "MethodCall" and bex["method"] == "length" and bex["args"].length() == 0:
+                if bex["target"]["kind"] == "Identifier" and bex["target"]["name"] == bname:
+                    return true
+            // Cas 3 : longueur symbolique connue (ex: bytes(limit + 1) avec while m <= limit)
+            if env["buf_expr_lens"] != null and env["buf_expr_lens"][bname] != null:
+                var el = env["buf_expr_lens"][bname]
+                if bex["kind"] == "Identifier" and bex["name"] == el["var"]:
+                    if (not inc) and el["delta"] >= 0: return true
+                    if inc and el["delta"] >= 1: return true
+    return false
+
+fn cg_emit_load_hoisted_ptr(buf, hb, dst_reg):
+    if hb["ptr_reg"] != null:
+        if dst_reg != hb["ptr_reg"]:
+            emit_mov_rr(buf, dst_reg, hb["ptr_reg"])
+    else:
+        emit_mov_rm(buf, dst_reg, reg_rbp(), -hb["ptr_slot"])
+
+fn cg_collect_indexed_bufs_expr(e, env, mut_map, out_names, out_set):
+    if e == null: return
+    var k = e["kind"]
+    if k == "IndexExpr":
+        if e["target"]["kind"] == "Identifier":
+            var nm = e["target"]["name"]
+            if mut_map[nm] != true and out_set[nm] != true and env["locals"][nm] != null and env["static_types"] != null:
+                var st = env["static_types"][nm]
+                if st == "bytes" or st == "i64[]" or st == "f64[]":
+                    if env["hoisted_bufs"] == null or env["hoisted_bufs"][nm] == null:
+                        out_set[nm] = true
+                        out_names.add(nm)
+        cg_collect_indexed_bufs_expr(e["target"], env, mut_map, out_names, out_set)
+        cg_collect_indexed_bufs_expr(e["index"], env, mut_map, out_names, out_set)
+    elif k == "BinaryOp":
+        cg_collect_indexed_bufs_expr(e["left"], env, mut_map, out_names, out_set)
+        cg_collect_indexed_bufs_expr(e["right"], env, mut_map, out_names, out_set)
+    elif k == "UnaryOp":
+        cg_collect_indexed_bufs_expr(e["operand"], env, mut_map, out_names, out_set)
+    elif k == "CallExpr":
+        var ca = e["args"]
+        var i = 0
+        while i < ca.length():
+            if ca[i]["kind"] == "NamedArg": cg_collect_indexed_bufs_expr(ca[i]["val"], env, mut_map, out_names, out_set)
+            else: cg_collect_indexed_bufs_expr(ca[i], env, mut_map, out_names, out_set)
+            i += 1
+    elif k == "MethodCall":
+        cg_collect_indexed_bufs_expr(e["target"], env, mut_map, out_names, out_set)
+        var ma = e["args"]
+        var i2 = 0
+        while i2 < ma.length():
+            if ma[i2]["kind"] == "NamedArg": cg_collect_indexed_bufs_expr(ma[i2]["val"], env, mut_map, out_names, out_set)
+            else: cg_collect_indexed_bufs_expr(ma[i2], env, mut_map, out_names, out_set)
+            i2 += 1
+    elif k == "MemberExpr":
+        cg_collect_indexed_bufs_expr(e["target"], env, mut_map, out_names, out_set)
+
+fn cg_collect_indexed_bufs_stmts(stmts, env, mut_map, out_names, out_set):
+    if stmts == null: return
+    var i = 0
+    while i < stmts.length():
+        var st = stmts[i]
+        var k = st["kind"]
+        if k == "VarDecl" or k == "ConstDecl":
+            cg_collect_indexed_bufs_expr(st["init"], env, mut_map, out_names, out_set)
+        elif k == "AssignStmt" or k == "MemberAssignStmt":
+            cg_collect_indexed_bufs_expr(st["val"], env, mut_map, out_names, out_set)
+        elif k == "CompoundAssignStmt":
+            cg_collect_indexed_bufs_expr(st["target"], env, mut_map, out_names, out_set)
+            cg_collect_indexed_bufs_expr(st["val"], env, mut_map, out_names, out_set)
+        elif k == "IndexAssignStmt":
+            if st["target"]["kind"] == "Identifier":
+                var nm = st["target"]["name"]
+                if mut_map[nm] != true and out_set[nm] != true and env["locals"][nm] != null and env["static_types"] != null:
+                    var stt = env["static_types"][nm]
+                    if stt == "bytes" or stt == "i64[]" or stt == "f64[]":
+                        if env["hoisted_bufs"] == null or env["hoisted_bufs"][nm] == null:
+                            out_set[nm] = true
+                            out_names.add(nm)
+            cg_collect_indexed_bufs_expr(st["index"], env, mut_map, out_names, out_set)
+            cg_collect_indexed_bufs_expr(st["val"], env, mut_map, out_names, out_set)
+        elif k == "ReturnStmt" or k == "ExprStmt":
+            cg_collect_indexed_bufs_expr(st["expr"], env, mut_map, out_names, out_set)
+        elif k == "IfStmt":
+            cg_collect_indexed_bufs_expr(st["cond"], env, mut_map, out_names, out_set)
+            cg_collect_indexed_bufs_stmts(st["then"], env, mut_map, out_names, out_set)
+            cg_collect_indexed_bufs_stmts(st["else"], env, mut_map, out_names, out_set)
+        elif k == "WhileStmt":
+            cg_collect_indexed_bufs_expr(st["cond"], env, mut_map, out_names, out_set)
+            cg_collect_indexed_bufs_stmts(st["body"], env, mut_map, out_names, out_set)
+        i += 1
+
+fn cg_collect_flits_expr(e, out_list, out_set):
+    if e == null: return
+    var k = e["kind"]
+    if k == "LiteralFloat":
+        var fv = e["val"]
+        if fv != "0.0" and out_set[fv] != true:
+            out_set[fv] = true
+            out_list.add(fv)
+    elif k == "BinaryOp":
+        cg_collect_flits_expr(e["left"], out_list, out_set)
+        cg_collect_flits_expr(e["right"], out_list, out_set)
+    elif k == "UnaryOp":
+        cg_collect_flits_expr(e["operand"], out_list, out_set)
+    elif k == "CallExpr":
+        var ca = e["args"]
+        var i = 0
+        while i < ca.length():
+            if ca[i]["kind"] == "NamedArg": cg_collect_flits_expr(ca[i]["val"], out_list, out_set)
+            else: cg_collect_flits_expr(ca[i], out_list, out_set)
+            i += 1
+    elif k == "MemberExpr":
+        cg_collect_flits_expr(e["target"], out_list, out_set)
+
+fn cg_collect_flits_stmts(stmts, out_list, out_set):
+    if stmts == null: return
+    var i = 0
+    while i < stmts.length():
+        var st = stmts[i]
+        var k = st["kind"]
+        if k == "VarDecl" or k == "ConstDecl": cg_collect_flits_expr(st["init"], out_list, out_set)
+        elif k == "AssignStmt" or k == "MemberAssignStmt" or k == "CompoundAssignStmt": cg_collect_flits_expr(st["val"], out_list, out_set)
+        elif k == "IndexAssignStmt": cg_collect_flits_expr(st["val"], out_list, out_set)
+        elif k == "IfStmt":
+            cg_collect_flits_expr(st["cond"], out_list, out_set)
+            cg_collect_flits_stmts(st["then"], out_list, out_set)
+            cg_collect_flits_stmts(st["else"], out_list, out_set)
+        elif k == "WhileStmt":
+            cg_collect_flits_expr(st["cond"], out_list, out_set)
+            cg_collect_flits_stmts(st["body"], out_list, out_set)
+        i += 1
+
+// Verifie si toutes les mutations de idx_name dans stmts sont strictement croissantes (+= const>0 ou += nonneg)
+fn cg_is_only_pos_inc(stmts, idx_name, env):
+    if stmts == null: return true
+    var i = 0
+    while i < stmts.length():
+        var st = stmts[i]
+        var k = st["kind"]
+        if k == "VarDecl" or k == "ConstDecl":
+            if st["name"] == idx_name: return false
+        elif k == "AssignStmt":
+            if st["target"]["name"] == idx_name:
+                var v = st["val"]
+                if v["kind"] == "BinaryOp" and v["op"] == "+" and v["left"]["kind"] == "Identifier" and v["left"]["name"] == idx_name:
+                    if not cg_is_nonneg_expr(v["right"], env): return false
+                else:
+                    return false
+        elif k == "CompoundAssignStmt":
+            if st["target"]["kind"] == "Identifier" and st["target"]["name"] == idx_name:
+                if st["op"] != "+" or (not cg_is_nonneg_expr(st["val"], env)):
+                    return false
+        elif k == "IfStmt":
+            if not cg_is_only_pos_inc(st["then"], idx_name, env): return false
+            if not cg_is_only_pos_inc(st["else"], idx_name, env): return false
+        elif k == "WhileStmt" or k == "ForInStmt":
+            if not cg_is_only_pos_inc(st["body"], idx_name, env): return false
+        i += 1
+    return true
+
+fn cg_expr_has_call(e):
+    if e == null: return false
+    var k = e["kind"]
+    if k == "CallExpr":
+        if e["callee"]["kind"] == "Identifier":
+            var cn = e["callee"]["name"]
+            if cn == "sqrt" or cn == "float" or cn == "int":
+                var ca0 = e["args"]
+                var i0 = 0
+                while i0 < ca0.length():
+                    if cg_expr_has_call(ca0[i0]): return true
+                    i0 += 1
+                return false
+        return true
+    if k == "MethodCall": return true
+    if k == "BinaryOp": return cg_expr_has_call(e["left"]) or cg_expr_has_call(e["right"])
+    if k == "UnaryOp": return cg_expr_has_call(e["operand"])
+    if k == "IndexExpr": return cg_expr_has_call(e["target"]) or cg_expr_has_call(e["index"])
+    if k == "MemberExpr": return cg_expr_has_call(e["target"])
+    return false
+
+// Verifie si une boucle WhileStmt est une boucle simple comptee `while i < bound: ...; i += 1` (sans appels!)
+fn cg_is_simple_counted_loop(stmt, env, mut_map):
+    var cond = stmt["cond"]
+    if cond["kind"] != "BinaryOp" or cond["op"] != "<": return null
+    var cl = cond["left"]
+    var cr = cond["right"]
+    if cl["kind"] != "Identifier": return null
+    var idx_n = cl["name"]
+    if env["raw_int_vars"] == null or env["raw_int_vars"][idx_n] != true: return null
+    var bnd_ok = false
+    if cr["kind"] == "LiteralNumber" and int_str_fits_int48(cr["val"]):
+        bnd_ok = true
+    elif cr["kind"] == "Identifier" and env["raw_int_vars"][cr["name"]] == true and mut_map[cr["name"]] != true:
+        bnd_ok = true
+    if not bnd_ok: return null
+    var body = stmt["body"]
+    if body.length() < 2 or body.length() > 6: return null
+    var last = body[body.length() - 1]
+    if last["kind"] != "CompoundAssignStmt" or last["op"] != "+": return null
+    if last["target"]["kind"] != "Identifier" or last["target"]["name"] != idx_n: return null
+    if last["val"]["kind"] != "LiteralNumber" or last["val"]["val"] != "1": return null
+    // Verifier absence de controle de flux, d'appels externes ou mutation anticipee de idx_n dans body[0..n-2]
+    var i = 0
+    while i < body.length() - 1:
+        var st = body[i]
+        var k = st["kind"]
+        if k == "IfStmt" or k == "WhileStmt" or k == "ForInStmt" or k == "BreakStmt" or k == "ContinueStmt" or k == "ReturnStmt" or k == "DeferStmt" or k == "MatchStmt" or k == "PrintStmt":
+            return null
+        if k == "ExprStmt": return null
+        if (k == "VarDecl" or k == "ConstDecl"):
+            if st["name"] == idx_n: return null
+            // Autoriser struct pile non-echappant (ex: Vec2), rejeter appels generaux
+            if st["init"] != null and st["init"]["kind"] == "CallExpr":
+                if st["init"]["callee"]["kind"] != "Identifier" or env["escaping_vars"][st["name"]] == true:
+                    return null
+            elif cg_expr_has_call(st["init"]):
+                return null
+        elif k == "AssignStmt":
+            if st["target"]["name"] == idx_n: return null
+            if cg_expr_has_call(st["val"]): return null
+        elif k == "CompoundAssignStmt":
+            if st["target"]["kind"] == "Identifier" and st["target"]["name"] == idx_n: return null
+            if cg_expr_has_call(st["val"]): return null
+        elif k == "IndexAssignStmt":
+            if cg_expr_has_call(st["index"]) or cg_expr_has_call(st["val"]): return null
+        elif k == "MemberAssignStmt":
+            if cg_expr_has_call(st["val"]): return null
+        i += 1
+    return { "idx": idx_n, "bound": cr }
+
+// Reconnaissance d'acces affines b[k], b[inv + k], b[k * stride + inv] pour BCE versionne pre-boucle !
+fn cg_match_affine_idx(idx_expr, idx_n, env, mut_map):
+    if idx_expr == null: return null
+    var k = idx_expr["kind"]
+    if k == "Identifier" and idx_expr["name"] == idx_n:
+        return { "form": "direct" }
+    if k == "BinaryOp" and idx_expr["op"] == "+":
+        var l = idx_expr["left"]
+        var r = idx_expr["right"]
+        // inv + k ou k + inv
+        if r["kind"] == "Identifier" and r["name"] == idx_n and l["kind"] == "Identifier" and l["name"] != idx_n and env["raw_int_vars"][l["name"]] == true and mut_map[l["name"]] != true:
+            return { "form": "add", "inv": l["name"] }
+        if l["kind"] == "Identifier" and l["name"] == idx_n and r["kind"] == "Identifier" and r["name"] != idx_n and env["raw_int_vars"][r["name"]] == true and mut_map[r["name"]] != true:
+            return { "form": "add", "inv": r["name"] }
+        // (k * stride) + inv
+        if l["kind"] == "BinaryOp" and l["op"] == "*" and r["kind"] == "Identifier" and r["name"] != idx_n and env["raw_int_vars"][r["name"]] == true and mut_map[r["name"]] != true:
+            var ml = l["left"]
+            var mr = l["right"]
+            if ml["kind"] == "Identifier" and ml["name"] == idx_n and mr["kind"] == "Identifier" and mr["name"] != idx_n and env["raw_int_vars"][mr["name"]] == true and mut_map[mr["name"]] != true:
+                return { "form": "mul_add", "stride": mr["name"], "inv": r["name"] }
+            if mr["kind"] == "Identifier" and mr["name"] == idx_n and ml["kind"] == "Identifier" and ml["name"] != idx_n and env["raw_int_vars"][ml["name"]] == true and mut_map[ml["name"]] != true:
+                return { "form": "mul_add", "stride": ml["name"], "inv": r["name"] }
+    return null
+
+fn cg_collect_affine_bufs_expr(e, idx_n, env, mut_map, out_list, ok_box):
+    if e == null or ok_box[0] == false: return
+    var k = e["kind"]
+    if k == "IndexExpr":
+        if e["target"]["kind"] == "Identifier":
+            var bn = e["target"]["name"]
+            if env["hoisted_bufs"] != null and env["hoisted_bufs"][bn] != null:
+                var af = cg_match_affine_idx(e["index"], idx_n, env, mut_map)
+                if af == null:
+                    ok_box[0] = false
+                    return
+                af["buf"] = bn
+                out_list.add(af)
+        cg_collect_affine_bufs_expr(e["index"], idx_n, env, mut_map, out_list, ok_box)
+    elif k == "BinaryOp":
+        cg_collect_affine_bufs_expr(e["left"], idx_n, env, mut_map, out_list, ok_box)
+        cg_collect_affine_bufs_expr(e["right"], idx_n, env, mut_map, out_list, ok_box)
+    elif k == "UnaryOp":
+        cg_collect_affine_bufs_expr(e["operand"], idx_n, env, mut_map, out_list, ok_box)
+    elif k == "CallExpr":
+        var ca = e["args"]
+        var i = 0
+        while i < ca.length():
+            if ca[i]["kind"] == "NamedArg": cg_collect_affine_bufs_expr(ca[i]["val"], idx_n, env, mut_map, out_list, ok_box)
+            else: cg_collect_affine_bufs_expr(ca[i], idx_n, env, mut_map, out_list, ok_box)
+            i += 1
+    elif k == "MemberExpr":
+        cg_collect_affine_bufs_expr(e["target"], idx_n, env, mut_map, out_list, ok_box)
+
+fn cg_collect_affine_bufs_stmts(stmts, idx_n, env, mut_map, out_list, ok_box):
+    var i = 0
+    while i < stmts.length() and ok_box[0] == true:
+        var st = stmts[i]
+        var k = st["kind"]
+        if k == "VarDecl" or k == "ConstDecl": cg_collect_affine_bufs_expr(st["init"], idx_n, env, mut_map, out_list, ok_box)
+        elif k == "AssignStmt" or k == "MemberAssignStmt" or k == "CompoundAssignStmt": cg_collect_affine_bufs_expr(st["val"], idx_n, env, mut_map, out_list, ok_box)
+        elif k == "IndexAssignStmt":
+            if st["target"]["kind"] == "Identifier":
+                var bn = st["target"]["name"]
+                if env["hoisted_bufs"] != null and env["hoisted_bufs"][bn] != null:
+                    var af = cg_match_affine_idx(st["index"], idx_n, env, mut_map)
+                    if af == null:
+                        ok_box[0] = false
+                        return
+                    af["buf"] = bn
+                    out_list.add(af)
+            cg_collect_affine_bufs_expr(st["val"], idx_n, env, mut_map, out_list, ok_box)
+        i += 1
+
 // Evaluateur recursif d'arbres d'expressions int 100% unboxed 64-bit signe dans RAX !
 fn emit_int_tree_to_rax(buf, expr, env, ctx):
     if expr == null:
@@ -2095,6 +2462,36 @@ fn emit_int_tree_to_rax(buf, expr, env, ctx):
             var ibt = env["static_types"][itn]
             if ibt == "bytes" or ibt == "i64[]":
                 emit_int_tree_to_rax(buf, expr["index"], env, ctx)
+                var hb_i = null
+                if env["hoisted_bufs"] != null: hb_i = env["hoisted_bufs"][itn]
+                if hb_i != null and cg_is_bce_safe(itn, expr["index"], env, ctx):
+                    // ZERO null-check, ZERO bounds-check : lecture directe [data_ptr + idx*scale] !
+                    var pr_i = hb_i["ptr_reg"]
+                    if pr_i == null:
+                        emit_mov_rm(buf, reg_r9(), reg_rbp(), -hb_i["ptr_slot"])
+                        pr_i = reg_r9()
+                    if ibt == "bytes": emit_movzx_r_mb_idx(buf, reg_rax(), pr_i, reg_rax(), 0, 0)
+                    else: emit_mov_rm_idx(buf, reg_rax(), pr_i, reg_rax(), 3, 0)
+                    return
+                if hb_i != null:
+                    emit_mov_rm(buf, reg_r9(), reg_rbp(), -hb_i["len_slot"])
+                    emit_cmp_rr(buf, reg_rax(), reg_r9())
+                    var jae_ix_h = emit_jcc_ph(buf, cond_jae())
+                    var pr_i2 = hb_i["ptr_reg"]
+                    if pr_i2 == null:
+                        emit_mov_rm(buf, reg_r9(), reg_rbp(), -hb_i["ptr_slot"])
+                        pr_i2 = reg_r9()
+                    if ibt == "bytes": emit_movzx_r_mb_idx(buf, reg_rax(), pr_i2, reg_rax(), 0, 0)
+                    else: emit_mov_rm_idx(buf, reg_rax(), pr_i2, reg_rax(), 3, 0)
+                    var jmp_ix_hok = emit_jmp_ph(buf)
+                    patch_here(buf, jae_ix_h)
+                    emit_load_local(buf, env, itn, reg_rcx())
+                    emit_mov_rr(buf, reg_rdx(), reg_rax())
+                    emit_box_raw_i64(buf, reg_rdx())
+                    emit_call_rt(buf, ctx, "rt_index_get")
+                    emit_unbox_to_raw_i64(buf, reg_rax())
+                    patch_here(buf, jmp_ix_hok)
+                    return
                 emit_load_local(buf, env, itn, reg_rcx())
                 emit_test_rr(buf, reg_rcx(), reg_rcx())
                 var jz_ix_sl0 = emit_jcc_ph(buf, cond_je())
@@ -2246,10 +2643,13 @@ fn is_pure_float_leaf(expr, env, ctx):
                 return true
     return false
 
-// Charge une feuille float pure en double IEEE-754 brut dans xmm_dst (ZERO dbl_bias, ZERO movq pour XMM/raw!)
+// Charge une feuille float pure en double IEEE-754 brut dans xmm_dst (ZERO dbl_bias, ZERO movq pour XMM/raw/hoisted!)
 fn emit_load_float_leaf_to_xmm(buf, expr, xmm_dst, env, ctx):
     var k = expr["kind"]
     if k == "LiteralFloat":
+        if env["hoisted_flits"] != null and env["hoisted_flits"][expr["val"]] != null:
+            emit_movsd_rr(buf, xmm_dst, env["hoisted_flits"][expr["val"]])
+            return
         emit_load_raw_float_lit(buf, ctx, xmm_dst, expr["val"])
         return
     if k == "Identifier":
@@ -2312,11 +2712,38 @@ fn emit_float_tree_to_xmm0(buf, expr, env, ctx):
                 if no_named_f:
                     emit_raw_fn_call(buf, fcnm, fcargs, env, ctx)
                     return
-    // Lecture directe d'un element f64[] en double brut dans xmm0 (meme avec index complexe row_i + k !)
+    // Lecture directe d'un element f64[] en double brut dans xmm0 (hoisted data_ptr + BCE + index complexe!)
     if expr["kind"] == "IndexExpr" and expr["target"]["kind"] == "Identifier":
         var bt_nm = expr["target"]["name"]
         if env["locals"][bt_nm] != null and env["static_types"] != null and env["static_types"][bt_nm] == "f64[]" and cg_static_scalar_type(expr["index"], env, ctx) == "int":
             emit_int_tree_to_rax(buf, expr["index"], env, ctx)
+            var hb_f = null
+            if env["hoisted_bufs"] != null: hb_f = env["hoisted_bufs"][bt_nm]
+            if hb_f != null and cg_is_bce_safe(bt_nm, expr["index"], env, ctx):
+                var pr_f = hb_f["ptr_reg"]
+                if pr_f == null:
+                    emit_mov_rm(buf, reg_r9(), reg_rbp(), -hb_f["ptr_slot"])
+                    pr_f = reg_r9()
+                emit_movsd_xm_idx(buf, xmm0(), pr_f, reg_rax(), 3, 0)
+                return
+            if hb_f != null:
+                emit_mov_rm(buf, reg_r9(), reg_rbp(), -hb_f["len_slot"])
+                emit_cmp_rr(buf, reg_rax(), reg_r9())
+                var jae_fx_h = emit_jcc_ph(buf, cond_jae())
+                var pr_f2 = hb_f["ptr_reg"]
+                if pr_f2 == null:
+                    emit_mov_rm(buf, reg_r9(), reg_rbp(), -hb_f["ptr_slot"])
+                    pr_f2 = reg_r9()
+                emit_movsd_xm_idx(buf, xmm0(), pr_f2, reg_rax(), 3, 0)
+                var jmp_fx_hok = emit_jmp_ph(buf)
+                patch_here(buf, jae_fx_h)
+                emit_load_local(buf, env, bt_nm, reg_rcx())
+                emit_mov_rr(buf, reg_rdx(), reg_rax())
+                emit_box_raw_i64(buf, reg_rdx())
+                emit_call_rt(buf, ctx, "rt_index_get")
+                emit_unbox_to_raw_f64_xmm(buf, xmm0(), reg_rax())
+                patch_here(buf, jmp_fx_hok)
+                return
             emit_load_local(buf, env, bt_nm, reg_rcx())
             emit_test_rr(buf, reg_rcx(), reg_rcx())
             var jz_fx_sl0 = emit_jcc_ph(buf, cond_je())
@@ -2347,6 +2774,10 @@ fn emit_float_tree_to_xmm0(buf, expr, env, ctx):
                     if op == "+": emit_addsd(buf, xmm0(), env["xmm_vars"][lf_e["name"]])
                     else: emit_mulsd(buf, xmm0(), env["xmm_vars"][lf_e["name"]])
                     return
+                if lf_e["kind"] == "LiteralFloat" and env["hoisted_flits"] != null and env["hoisted_flits"][lf_e["val"]] != null:
+                    if op == "+": emit_addsd(buf, xmm0(), env["hoisted_flits"][lf_e["val"]])
+                    else: emit_mulsd(buf, xmm0(), env["hoisted_flits"][lf_e["val"]])
+                    return
                 emit_load_float_leaf_to_xmm(buf, lf_e, xmm1(), env, ctx)
                 if op == "+": emit_addsd(buf, xmm0(), xmm1())
                 else: emit_mulsd(buf, xmm0(), xmm1())
@@ -2361,6 +2792,12 @@ fn emit_float_tree_to_xmm0(buf, expr, env, ctx):
                     else: emit_mulsd(buf, xmm0(), rx_v)
                     return
                 if op != "/" and rf_e["kind"] == "LiteralFloat" and rf_e["val"] != "0.0":
+                    if env["hoisted_flits"] != null and env["hoisted_flits"][rf_e["val"]] != null:
+                        var rh_x = env["hoisted_flits"][rf_e["val"]]
+                        if op == "+": emit_addsd(buf, xmm0(), rh_x)
+                        elif op == "-": emit_subsd(buf, xmm0(), rh_x)
+                        else: emit_mulsd(buf, xmm0(), rh_x)
+                        return
                     var rfg = get_float_const_slot(ctx, rf_e["val"])
                     if op == "+": emit_addsd_xm(buf, xmm0(), reg_r15(), (rfg + 1) * 8)
                     elif op == "-": emit_subsd_xm(buf, xmm0(), reg_r15(), (rfg + 1) * 8)
@@ -2368,17 +2805,29 @@ fn emit_float_tree_to_xmm0(buf, expr, env, ctx):
                     return
                 emit_load_float_leaf_to_xmm(buf, rf_e, xmm1(), env, ctx)
             else:
-                var t_fx = env_alloc_temp(env)
-                emit_movsd_mx(buf, reg_rbp(), -t_fx, xmm0())
-                emit_float_tree_to_xmm0(buf, expr["right"], env, ctx)
-                if op == "+" or op == "*":
-                    if op == "+": emit_addsd_xm(buf, xmm0(), reg_rbp(), -t_fx)
-                    else: emit_mulsd_xm(buf, xmm0(), reg_rbp(), -t_fx)
+                // Fast-path zero-spill en xmm2 quand right est un IndexExpr f64[] BCE-safe (ex: a[row_i+k] * b[k*n+j] ou px[i] - px[j]) !
+                var r_e = expr["right"]
+                if r_e["kind"] == "IndexExpr" and r_e["target"]["kind"] == "Identifier" and cg_is_bce_safe(r_e["target"]["name"], r_e["index"], env, ctx):
+                    emit_movsd_rr(buf, xmm2(), xmm0())
+                    emit_float_tree_to_xmm0(buf, r_e, env, ctx)
+                    if op == "+" or op == "*":
+                        if op == "+": emit_addsd(buf, xmm0(), xmm2())
+                        else: emit_mulsd(buf, xmm0(), xmm2())
+                        return
+                    emit_movsd_rr(buf, xmm1(), xmm0())
+                    emit_movsd_rr(buf, xmm0(), xmm2())
+                else:
+                    var t_fx = env_alloc_temp(env)
+                    emit_movsd_mx(buf, reg_rbp(), -t_fx, xmm0())
+                    emit_float_tree_to_xmm0(buf, r_e, env, ctx)
+                    if op == "+" or op == "*":
+                        if op == "+": emit_addsd_xm(buf, xmm0(), reg_rbp(), -t_fx)
+                        else: emit_mulsd_xm(buf, xmm0(), reg_rbp(), -t_fx)
+                        env_free_temp(env, t_fx)
+                        return
+                    emit_movsd_rr(buf, xmm1(), xmm0())
+                    emit_movsd_xm(buf, xmm0(), reg_rbp(), -t_fx)
                     env_free_temp(env, t_fx)
-                    return
-                emit_movsd_rr(buf, xmm1(), xmm0())
-                emit_movsd_xm(buf, xmm0(), reg_rbp(), -t_fx)
-                env_free_temp(env, t_fx)
             if op == "/":
                 if not ctx["release_mode"]:
                     emit_movq_r_xmm(buf, reg_r10(), xmm1())
@@ -3843,6 +4292,7 @@ fn compile_stmt(buf, stmt, env, ctx):
                     emit_store_binding_raw_float(buf, bnd_f, xmm0())
                 return
             if ann_norm == "int" and env["raw_int_vars"] != null:
+                var init_is_nn = (stmt["init"] == null or cg_is_nonneg_expr(stmt["init"], env))
                 if stmt["init"] != null:
                     emit_int_tree_to_rax(buf, stmt["init"], env, ctx)
                 else:
@@ -3851,6 +4301,8 @@ fn compile_stmt(buf, stmt, env, ctx):
                 if bnd_i != null:
                     if env["static_types"] != null:
                         env["static_types"][name] = "int"
+                    if init_is_nn and env["known_nonneg"] != null:
+                        env["known_nonneg"][name] = true
                     emit_store_binding_raw_int(buf, bnd_i, reg_rax())
                 return
 
@@ -3883,6 +4335,21 @@ fn compile_stmt(buf, stmt, env, ctx):
                     elif bn_init == "f64_buf": buf_t = "f64[]"
                 if buf_t != null:
                     env["static_types"][name] = buf_t
+                    // Enregistrer longueur constante/symbolique connue pour BCE statique !
+                    if stmt["init"] != null and stmt["init"]["kind"] == "CallExpr" and stmt["init"]["callee"]["kind"] == "Identifier" and stmt["init"]["args"].length() == 1:
+                        var b_cal = stmt["init"]["callee"]["name"]
+                        if b_cal == "bytes" or b_cal == "u8_buf" or b_cal == "i64_buf" or b_cal == "f64_buf":
+                            var bsz_e = stmt["init"]["args"][0]
+                            if bsz_e["kind"] == "LiteralNumber" and int_str_fits_int48(bsz_e["val"]):
+                                var bsz_v = gran_str_to_int(bsz_e["val"])
+                                if bsz_v > 0 and env["buf_const_lens"] != null:
+                                    env["buf_const_lens"][name] = bsz_v
+                            elif bsz_e["kind"] == "Identifier" and env["buf_expr_lens"] != null:
+                                env["buf_expr_lens"][name] = { "var": bsz_e["name"], "delta": 0 }
+                            elif bsz_e["kind"] == "BinaryOp" and bsz_e["op"] == "+" and bsz_e["left"]["kind"] == "Identifier" and bsz_e["right"]["kind"] == "LiteralNumber" and int_str_fits_int48(bsz_e["right"]["val"]):
+                                var d_v = gran_str_to_int(bsz_e["right"]["val"])
+                                if d_v >= 0 and env["buf_expr_lens"] != null:
+                                    env["buf_expr_lens"][name] = { "var": bsz_e["left"]["name"], "delta": d_v }
             emit_store_binding(buf, bnd, reg_rax())
         else:
             emit_mov_rr(buf, reg_rcx(), reg_rax())
@@ -3983,9 +4450,15 @@ fn compile_stmt(buf, stmt, env, ctx):
             emit_store_raw_float_local(buf, env, name, xmm0())
             return
         if env["raw_int_vars"] != null and env["raw_int_vars"][name] == true:
+            if env["known_nonneg"] != null:
+                if cg_is_nonneg_expr(stmt["val"], env): env["known_nonneg"][name] = true
+                else: env["known_nonneg"].remove(name)
             emit_int_tree_to_rax(buf, stmt["val"], env, ctx)
             emit_store_raw_int_local(buf, env, name, reg_rax())
             return
+        if env["buf_const_lens"] != null: env["buf_const_lens"].remove(name)
+        if env["buf_expr_lens"] != null: env["buf_expr_lens"].remove(name)
+        if env["known_nonneg"] != null: env["known_nonneg"].remove(name)
         compile_expr(buf, stmt["val"], env, ctx)
         var ast_s = null
         if env["static_types"] != null: ast_s = env["static_types"][name]
@@ -4018,6 +4491,34 @@ fn compile_stmt(buf, stmt, env, ctx):
                         emit_int_tree_to_rax(buf, iai, env, ctx)
                         emit_movsd_xm(buf, xmm0(), reg_rbp(), -t_bfv)
                         env_free_temp(env, t_bfv)
+                    var hb_fs = null
+                    if env["hoisted_bufs"] != null: hb_fs = env["hoisted_bufs"][iat["name"]]
+                    if hb_fs != null and cg_is_bce_safe(iat["name"], iai, env, ctx):
+                        var pr_fs = hb_fs["ptr_reg"]
+                        if pr_fs == null:
+                            emit_mov_rm(buf, reg_r11(), reg_rbp(), -hb_fs["ptr_slot"])
+                            pr_fs = reg_r11()
+                        emit_movsd_mx_idx(buf, pr_fs, reg_rax(), 3, 0, xmm0())
+                        return
+                    if hb_fs != null:
+                        emit_mov_rm(buf, reg_r9(), reg_rbp(), -hb_fs["len_slot"])
+                        emit_cmp_rr(buf, reg_rax(), reg_r9())
+                        var jae_bfsh = emit_jcc_ph(buf, cond_jae())
+                        var pr_fs2 = hb_fs["ptr_reg"]
+                        if pr_fs2 == null:
+                            emit_mov_rm(buf, reg_r11(), reg_rbp(), -hb_fs["ptr_slot"])
+                            pr_fs2 = reg_r11()
+                        emit_movsd_mx_idx(buf, pr_fs2, reg_rax(), 3, 0, xmm0())
+                        var jmp_bfsh = emit_jmp_ph(buf)
+                        patch_here(buf, jae_bfsh)
+                        emit_load_local(buf, env, iat["name"], reg_rcx())
+                        emit_mov_rr(buf, reg_rdx(), reg_rax())
+                        emit_box_raw_i64(buf, reg_rdx())
+                        emit_movq_r_xmm(buf, reg_r8(), xmm0())
+                        emit_box_float(buf, reg_r8(), reg_r10())
+                        emit_call_rt(buf, ctx, "rt_index_set")
+                        patch_here(buf, jmp_bfsh)
+                        return
                     emit_load_local(buf, env, iat["name"], reg_rcx())
                     emit_test_rr(buf, reg_rcx(), reg_rcx())
                     var jz_bfs0 = emit_jcc_ph(buf, cond_je())
@@ -4051,6 +4552,35 @@ fn compile_stmt(buf, stmt, env, ctx):
                         emit_int_tree_to_rax(buf, iai, env, ctx)
                         emit_mov_rm(buf, reg_r8(), reg_rbp(), -t_biv)
                         env_free_temp(env, t_biv)
+                    var hb_is = null
+                    if env["hoisted_bufs"] != null: hb_is = env["hoisted_bufs"][iat["name"]]
+                    if hb_is != null and cg_is_bce_safe(iat["name"], iai, env, ctx):
+                        var pr_is = hb_is["ptr_reg"]
+                        if pr_is == null:
+                            emit_mov_rm(buf, reg_r11(), reg_rbp(), -hb_is["ptr_slot"])
+                            pr_is = reg_r11()
+                        if abt == "bytes": emit_mov_mb_r_idx(buf, pr_is, reg_rax(), 0, 0, reg_r8())
+                        else: emit_mov_mr_idx(buf, pr_is, reg_rax(), 3, 0, reg_r8())
+                        return
+                    if hb_is != null:
+                        emit_mov_rm(buf, reg_r9(), reg_rbp(), -hb_is["len_slot"])
+                        emit_cmp_rr(buf, reg_rax(), reg_r9())
+                        var jae_bish = emit_jcc_ph(buf, cond_jae())
+                        var pr_is2 = hb_is["ptr_reg"]
+                        if pr_is2 == null:
+                            emit_mov_rm(buf, reg_r11(), reg_rbp(), -hb_is["ptr_slot"])
+                            pr_is2 = reg_r11()
+                        if abt == "bytes": emit_mov_mb_r_idx(buf, pr_is2, reg_rax(), 0, 0, reg_r8())
+                        else: emit_mov_mr_idx(buf, pr_is2, reg_rax(), 3, 0, reg_r8())
+                        var jmp_bish = emit_jmp_ph(buf)
+                        patch_here(buf, jae_bish)
+                        emit_load_local(buf, env, iat["name"], reg_rcx())
+                        emit_mov_rr(buf, reg_rdx(), reg_rax())
+                        emit_box_raw_i64(buf, reg_rdx())
+                        emit_box_raw_i64(buf, reg_r8())
+                        emit_call_rt(buf, ctx, "rt_index_set")
+                        patch_here(buf, jmp_bish)
+                        return
                     emit_load_local(buf, env, iat["name"], reg_rcx())
                     emit_test_rr(buf, reg_rcx(), reg_rcx())
                     var jz_bis0 = emit_jcc_ph(buf, cond_je())
@@ -4186,6 +4716,8 @@ fn compile_stmt(buf, stmt, env, ctx):
 
             // Ultra fast-path RAW int64 local (`i += 1`, `j -= 1`, `m += p`, `acc ^= ...`) -> 1 instruction machine !
             if env["raw_int_vars"] != null and env["raw_int_vars"][name] == true and cg_static_scalar_type(vexpr, env, ctx) == "int":
+                if env["known_nonneg"] != null and (op != "+" or (not cg_is_nonneg_expr(vexpr, env))):
+                    env["known_nonneg"].remove(name)
                 if (op == "+" or op == "-") and vexpr["kind"] == "LiteralNumber" and int_str_fits_int48(vexpr["val"]):
                     var cv_r = gran_str_to_int(vexpr["val"])
                     if cv_r >= -2147483648 and cv_r <= 2147483647:
@@ -4232,6 +4764,12 @@ fn compile_stmt(buf, stmt, env, ctx):
                 if env["xmm_vars"] != null: lxreg = env["xmm_vars"][name]
                 if lxreg != null:
                     if vexpr["kind"] == "LiteralFloat" and vexpr["val"] != "0.0":
+                        if env["hoisted_flits"] != null and env["hoisted_flits"][vexpr["val"]] != null:
+                            var hfx = env["hoisted_flits"][vexpr["val"]]
+                            if op == "+": emit_addsd(buf, lxreg, hfx)
+                            elif op == "-": emit_subsd(buf, lxreg, hfx)
+                            else: emit_mulsd(buf, lxreg, hfx)
+                            return
                         var fg_c = get_float_const_slot(ctx, vexpr["val"])
                         if op == "+": emit_addsd_xm(buf, lxreg, reg_r15(), (fg_c + 1) * 8)
                         elif op == "-": emit_subsd_xm(buf, lxreg, reg_r15(), (fg_c + 1) * 8)
@@ -4456,6 +4994,12 @@ fn compile_stmt(buf, stmt, env, ctx):
                     if c_sf["xmm"] != null:
                         var sfx = c_sf["xmm"]
                         if stmt["val"]["kind"] == "LiteralFloat" and stmt["val"]["val"] != "0.0":
+                            if env["hoisted_flits"] != null and env["hoisted_flits"][stmt["val"]["val"]] != null:
+                                var hfsx = env["hoisted_flits"][stmt["val"]["val"]]
+                                if op == "+": emit_addsd(buf, sfx, hfsx)
+                                elif op == "-": emit_subsd(buf, sfx, hfsx)
+                                else: emit_mulsd(buf, sfx, hfsx)
+                                return
                             var fg_sf = get_float_const_slot(ctx, stmt["val"]["val"])
                             if op == "+": emit_addsd_xm(buf, sfx, reg_r15(), (fg_sf + 1) * 8)
                             elif op == "-": emit_subsd_xm(buf, sfx, reg_r15(), (fg_sf + 1) * 8)
@@ -4602,11 +5146,85 @@ fn compile_stmt(buf, stmt, env, ctx):
     if k == "WhileStmt":
         var mut_w = []
         collect_mutated_vars(stmt["body"], mut_w)
+        var mut_w_map = {}
         var mw = 0
         while mw < mut_w.length():
+            mut_w_map[mut_w[mw]] = true
             env["var_types"].remove(mut_w[mw])
             ctx["global_types"].remove(mut_w[mw])
             mw += 1
+
+        // 1. LICM Buffers contigus invariants (data_ptr & len hisses hors boucle !)
+        var hbuf_names = []
+        var hbuf_set = {}
+        if env["hoisted_bufs"] != null:
+            cg_collect_indexed_bufs_stmts(stmt["body"], env, mut_w_map, hbuf_names, hbuf_set)
+        var hbi = 0
+        while hbi < hbuf_names.length():
+            var hbn = hbuf_names[hbi]
+            var h_len_sl = env_alloc_temp(env)
+            var h_ptr_reg = null
+            var h_ptr_sl = -1
+            // Utiliser un registre GP libre si disponible pour data_ptr (0 load par acces!)
+            if env["free_regs"].length() > 0:
+                h_ptr_reg = env["free_regs"][0]
+                env["free_regs"].remove(0)
+            else:
+                h_ptr_sl = env_alloc_temp(env)
+            emit_load_local(buf, env, hbn, reg_rcx())
+            emit_xor_rr(buf, reg_rax(), reg_rax())
+            emit_xor_rr(buf, reg_rdx(), reg_rdx())
+            emit_test_rr(buf, reg_rcx(), reg_rcx())
+            var jz_hb_null = emit_jcc_ph(buf, cond_je())
+            emit_mov_rm(buf, reg_rax(), reg_rcx(), 24) // data_ptr
+            emit_mov_rm(buf, reg_rdx(), reg_rcx(), 16) // len
+            patch_here(buf, jz_hb_null)
+            emit_mov_mr(buf, reg_rbp(), -h_len_sl, reg_rdx())
+            if h_ptr_reg != null: emit_mov_rr(buf, h_ptr_reg, reg_rax())
+            else: emit_mov_mr(buf, reg_rbp(), -h_ptr_sl, reg_rax())
+            env["hoisted_bufs"][hbn] = { "ptr_reg": h_ptr_reg, "ptr_slot": h_ptr_sl, "len_slot": h_len_sl }
+            hbi += 1
+
+        // 2. LICM Constantes flottantes UNIQUEMENT dans les registres XMM excédentaires (ne jamais voler les XMM des locales float du corps !)
+        var hflit_names = []
+        if env["hoisted_flits"] != null and env["free_xmms"] != null and env["free_xmms"].length() > 0:
+            var body_fvars = {}
+            var body_fnames = []
+            var body_fc = [0]
+            cg_scan_float_decls(stmt["body"], ctx, body_fvars, body_fnames, body_fc)
+            var spare_xmms = env["free_xmms"].length() - body_fc[0]
+            if spare_xmms > 0:
+                var fl_cand = []
+                var fl_set = {}
+                cg_collect_flits_expr(stmt["cond"], fl_cand, fl_set)
+                cg_collect_flits_stmts(stmt["body"], fl_cand, fl_set)
+                var fli = 0
+                while fli < fl_cand.length() and spare_xmms > 0:
+                    var fv_s = fl_cand[fli]
+                    if env["hoisted_flits"][fv_s] == null:
+                        var fxr = env["free_xmms"][0]
+                        env["free_xmms"].remove(0)
+                        emit_load_raw_float_lit(buf, ctx, fxr, fv_s)
+                        env["hoisted_flits"][fv_s] = fxr
+                        hflit_names.add(fv_s)
+                        spare_xmms -= 1
+                    fli += 1
+
+        // 3. Analyse BCE statique sur variable d'induction `idx < bound` ou `idx <= bound`
+        var added_bce_idx = null
+        var prev_bce_val = null
+        if env["bce_bounds"] != null and stmt["cond"]["kind"] == "BinaryOp":
+            var cop = stmt["cond"]["op"]
+            if (cop == "<" or cop == "<=") and stmt["cond"]["left"]["kind"] == "Identifier":
+                var cidx = stmt["cond"]["left"]["name"]
+                var cbnd = stmt["cond"]["right"]
+                var cbnd_inv = true
+                if cbnd["kind"] == "Identifier" and mut_w_map[cbnd["name"]] == true: cbnd_inv = false
+                if cbnd_inv and env["raw_int_vars"] != null and env["raw_int_vars"][cidx] == true and env["known_nonneg"] != null and env["known_nonneg"][cidx] == true:
+                    if cg_is_only_pos_inc(stmt["body"], cidx, env):
+                        added_bce_idx = cidx
+                        prev_bce_val = env["bce_bounds"][cidx]
+                        env["bce_bounds"][cidx] = { "bound_expr": cbnd, "inclusive": (cop == "<=") }
 
         var prev_breaks = ctx["loop_breaks"]
         var prev_conts = ctx["loop_continues"]
@@ -4616,29 +5234,239 @@ fn compile_stmt(buf, stmt, env, ctx):
         ctx["loop_depth"] = ctx["loop_depth"] + 1
         ctx["loop_scope_depth"] = env["scopes"].length()
 
-        var loop_start = buf.length()
-        var exit_patches = emit_jump_if_false(buf, stmt["cond"], env, ctx)
+        // 4. Boucle simple comptee `while i < bound: ...; i += 1` -> BCE versionne pre-boucle + deroulement x4 !
+        var scl = cg_is_simple_counted_loop(stmt, env, mut_w_map)
+        var did_fast_loop = false
+        if scl != null:
+            var s_idx = scl["idx"]
+            var s_bnd = scl["bound"]
+            var aff_list = []
+            var aff_ok = [true]
+            cg_collect_affine_bufs_stmts(stmt["body"], s_idx, env, mut_w_map, aff_list, aff_ok)
+            // Identifier les acces affines qui ne sont PAS deja prouves BCE statiquement
+            var need_chk = []
+            if aff_ok[0] == true:
+                var ai_b = 0
+                while ai_b < aff_list.length():
+                    var af = aff_list[ai_b]
+                    var already_s = false
+                    if af["form"] == "direct" and cg_is_bce_safe(af["buf"], { "kind": "Identifier", "name": s_idx }, env, ctx):
+                        already_s = true
+                    if not already_s:
+                        need_chk.add(af)
+                    ai_b += 1
 
-        env_push_scope(env)
-        var body = stmt["body"]
-        var bi = 0
-        while bi < body.length():
-            compile_stmt(buf, body[bi], env, ctx)
-            bi += 1
-        env_pop_scope(buf, env, ctx)
+            var body_u = stmt["body"]
+            // Cas A : boucles avec acces buffers affines -> garde pre-boucle + fast loop BCE-safe x4 unrolled + fallback safe !
+            if aff_ok[0] == true and need_chk.length() > 0:
+                did_fast_loop = true
+                var slow_jmps = []
+                // Guard 0 : s_idx >= 0
+                emit_load_raw_int_local(buf, env, s_idx, reg_rax())
+                emit_test_rr(buf, reg_rax(), reg_rax())
+                slow_jmps.add(emit_jcc_ph(buf, cond_js()))
+                // Guard 1 : si s_idx >= s_bnd, 0 iterations -> saut direct en fin de boucle !
+                if s_bnd["kind"] == "LiteralNumber":
+                    var bv0 = gran_str_to_int(s_bnd["val"])
+                    if bv0 >= -2147483648 and bv0 <= 2147483647: emit_cmp_ri(buf, reg_rax(), bv0)
+                    else:
+                        emit_mov_ri64(buf, reg_rcx(), bv0)
+                        emit_cmp_rr(buf, reg_rax(), reg_rcx())
+                else:
+                    emit_load_raw_int_local(buf, env, s_bnd["name"], reg_rcx())
+                    emit_cmp_rr(buf, reg_rax(), reg_rcx())
+                var jge_skip_all = emit_jcc_ph(buf, cond_jge())
 
-        var cki = 0
-        while cki < ctx["loop_continues"].length():
-            var cp = ctx["loop_continues"][cki]
-            patch_u32(buf, cp, loop_start - (cp + 4))
-            cki += 1
-        emit_jmp_to(buf, loop_start)
+                // Verifier chaque acces affine : min_index >= 0 && max_index < buf.len (pour k in [s_idx, s_bnd - 1])
+                var forced_names = []
+                var ci_a = 0
+                while ci_a < need_chk.length():
+                    var ac = need_chk[ci_a]
+                    var abn = ac["buf"]
+                    var ahb = env["hoisted_bufs"][abn]
+                    if ac["form"] == "direct":
+                        // s_bnd <= len (car s_idx >= 0)
+                        if s_bnd["kind"] == "LiteralNumber": emit_mov_ri64(buf, reg_rax(), gran_str_to_int(s_bnd["val"]))
+                        else: emit_load_raw_int_local(buf, env, s_bnd["name"], reg_rax())
+                        emit_mov_rm(buf, reg_rcx(), reg_rbp(), -ahb["len_slot"])
+                        emit_cmp_rr(buf, reg_rax(), reg_rcx())
+                        slow_jmps.add(emit_jcc_ph(buf, cond_ja()))
+                    elif ac["form"] == "add":
+                        // inv >= 0 && inv + s_bnd <= len
+                        emit_load_raw_int_local(buf, env, ac["inv"], reg_rax())
+                        emit_test_rr(buf, reg_rax(), reg_rax())
+                        slow_jmps.add(emit_jcc_ph(buf, cond_js()))
+                        if s_bnd["kind"] == "LiteralNumber": emit_mov_ri64(buf, reg_rcx(), gran_str_to_int(s_bnd["val"]))
+                        else: emit_load_raw_int_local(buf, env, s_bnd["name"], reg_rcx())
+                        emit_add_rr(buf, reg_rax(), reg_rcx())
+                        emit_mov_rm(buf, reg_rcx(), reg_rbp(), -ahb["len_slot"])
+                        emit_cmp_rr(buf, reg_rax(), reg_rcx())
+                        slow_jmps.add(emit_jcc_ph(buf, cond_ja()))
+                    elif ac["form"] == "mul_add":
+                        // stride >= 0 && inv >= 0 && (s_bnd - 1) * stride + inv < len
+                        emit_load_raw_int_local(buf, env, ac["stride"], reg_rcx())
+                        emit_test_rr(buf, reg_rcx(), reg_rcx())
+                        slow_jmps.add(emit_jcc_ph(buf, cond_js()))
+                        emit_load_raw_int_local(buf, env, ac["inv"], reg_rdx())
+                        emit_test_rr(buf, reg_rdx(), reg_rdx())
+                        slow_jmps.add(emit_jcc_ph(buf, cond_js()))
+                        if s_bnd["kind"] == "LiteralNumber": emit_mov_ri64(buf, reg_rax(), gran_str_to_int(s_bnd["val"]) - 1)
+                        else:
+                            emit_load_raw_int_local(buf, env, s_bnd["name"], reg_rax())
+                            emit_dec_r(buf, reg_rax())
+                        emit_imul_rr(buf, reg_rax(), reg_rcx())
+                        emit_add_rr(buf, reg_rax(), reg_rdx())
+                        emit_mov_rm(buf, reg_rcx(), reg_rbp(), -ahb["len_slot"])
+                        emit_cmp_rr(buf, reg_rax(), reg_rcx())
+                        slow_jmps.add(emit_jcc_ph(buf, cond_jae()))
+                    if env["bce_force_bufs"][abn] != true:
+                        env["bce_force_bufs"][abn] = true
+                        forced_names.add(abn)
+                    ci_a += 1
 
-        patch_all_here(buf, exit_patches)
-        var bki = 0
-        while bki < ctx["loop_breaks"].length():
-            patch_here(buf, ctx["loop_breaks"][bki])
-            bki += 1
+                // Fast loop BCE-safe x4 unrolled !
+                var t_lim4_a = env_alloc_temp(env)
+                if s_bnd["kind"] == "LiteralNumber":
+                    emit_mov_ri64(buf, reg_rax(), gran_str_to_int(s_bnd["val"]) - 3)
+                else:
+                    emit_load_raw_int_local(buf, env, s_bnd["name"], reg_rax())
+                    emit_sub_ri(buf, reg_rax(), 3)
+                emit_mov_mr(buf, reg_rbp(), -t_lim4_a, reg_rax())
+
+                var fl_top = buf.length()
+                emit_load_raw_int_local(buf, env, s_idx, reg_rax())
+                emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_lim4_a)
+                emit_cmp_rr(buf, reg_rax(), reg_rcx())
+                var jge_ftail = emit_jcc_ph(buf, cond_jge())
+                var ui_a = 0
+                while ui_a < 4:
+                    env_push_scope(env)
+                    var bui = 0
+                    while bui < body_u.length():
+                        compile_stmt(buf, body_u[bui], env, ctx)
+                        bui += 1
+                    env_pop_scope(buf, env, ctx)
+                    ui_a += 1
+                emit_jmp_to(buf, fl_top)
+
+                patch_here(buf, jge_ftail)
+                var fl_tail = buf.length()
+                var ft_exits = emit_jump_if_false(buf, stmt["cond"], env, ctx)
+                env_push_scope(env)
+                var bti = 0
+                while bti < body_u.length():
+                    compile_stmt(buf, body_u[bti], env, ctx)
+                    bti += 1
+                env_pop_scope(buf, env, ctx)
+                emit_jmp_to(buf, fl_tail)
+                patch_all_here(buf, ft_exits)
+                env_free_temp(env, t_lim4_a)
+                var jmp_fast_done = emit_jmp_ph(buf)
+
+                // Restaurer bce_force_bufs avant le fallback safe !
+                var fni = 0
+                while fni < forced_names.length():
+                    env["bce_force_bufs"].remove(forced_names[fni])
+                    fni += 1
+
+                // Fallback safe (si s_idx < 0 ou hors bornes)
+                patch_all_here(buf, slow_jmps)
+                var sl_top = buf.length()
+                var sl_exits = emit_jump_if_false(buf, stmt["cond"], env, ctx)
+                env_push_scope(env)
+                var bsi = 0
+                while bsi < body_u.length():
+                    compile_stmt(buf, body_u[bsi], env, ctx)
+                    bsi += 1
+                env_pop_scope(buf, env, ctx)
+                emit_jmp_to(buf, sl_top)
+                patch_all_here(buf, sl_exits)
+                patch_here(buf, jge_skip_all)
+                patch_here(buf, jmp_fast_done)
+            elif aff_ok[0] == true:
+                // Cas B : boucle simple comptee sans acces non-verifie (ex: stack_struct, int_bitwise, nbody k-loop) -> x4 unrolled direct !
+                did_fast_loop = true
+                var t_lim4_b = env_alloc_temp(env)
+                if s_bnd["kind"] == "LiteralNumber":
+                    emit_mov_ri64(buf, reg_rax(), gran_str_to_int(s_bnd["val"]) - 3)
+                else:
+                    emit_load_raw_int_local(buf, env, s_bnd["name"], reg_rax())
+                    emit_sub_ri(buf, reg_rax(), 3)
+                emit_mov_mr(buf, reg_rbp(), -t_lim4_b, reg_rax())
+
+                var ul_top = buf.length()
+                emit_load_raw_int_local(buf, env, s_idx, reg_rax())
+                emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_lim4_b)
+                emit_cmp_rr(buf, reg_rax(), reg_rcx())
+                var jge_utail = emit_jcc_ph(buf, cond_jge())
+                var ui_b = 0
+                while ui_b < 4:
+                    env_push_scope(env)
+                    var bui2 = 0
+                    while bui2 < body_u.length():
+                        compile_stmt(buf, body_u[bui2], env, ctx)
+                        bui2 += 1
+                    env_pop_scope(buf, env, ctx)
+                    ui_b += 1
+                emit_jmp_to(buf, ul_top)
+
+                patch_here(buf, jge_utail)
+                var ul_tail = buf.length()
+                var ut_exits = emit_jump_if_false(buf, stmt["cond"], env, ctx)
+                env_push_scope(env)
+                var bti2 = 0
+                while bti2 < body_u.length():
+                    compile_stmt(buf, body_u[bti2], env, ctx)
+                    bti2 += 1
+                env_pop_scope(buf, env, ctx)
+                emit_jmp_to(buf, ul_tail)
+                patch_all_here(buf, ut_exits)
+                env_free_temp(env, t_lim4_b)
+
+        if not did_fast_loop:
+            var loop_start = buf.length()
+            var exit_patches = emit_jump_if_false(buf, stmt["cond"], env, ctx)
+
+            env_push_scope(env)
+            var body = stmt["body"]
+            var bi = 0
+            while bi < body.length():
+                compile_stmt(buf, body[bi], env, ctx)
+                bi += 1
+            env_pop_scope(buf, env, ctx)
+
+            var cki = 0
+            while cki < ctx["loop_continues"].length():
+                var cp = ctx["loop_continues"][cki]
+                patch_u32(buf, cp, loop_start - (cp + 4))
+                cki += 1
+            emit_jmp_to(buf, loop_start)
+
+            patch_all_here(buf, exit_patches)
+            var bki = 0
+            while bki < ctx["loop_breaks"].length():
+                patch_here(buf, ctx["loop_breaks"][bki])
+                bki += 1
+
+        // Nettoyage LICM & BCE en sortie de boucle
+        if added_bce_idx != null:
+            if prev_bce_val != null: env["bce_bounds"][added_bce_idx] = prev_bce_val
+            else: env["bce_bounds"].remove(added_bce_idx)
+        var flj = hflit_names.length() - 1
+        while flj >= 0:
+            var fvn = hflit_names[flj]
+            env["free_xmms"].add(env["hoisted_flits"][fvn])
+            env["hoisted_flits"].remove(fvn)
+            flj -= 1
+        var hbj = hbuf_names.length() - 1
+        while hbj >= 0:
+            var hbn2 = hbuf_names[hbj]
+            var hbd = env["hoisted_bufs"][hbn2]
+            if hbd["ptr_reg"] != null: env["free_regs"].add(hbd["ptr_reg"])
+            else: env_free_temp(env, hbd["ptr_slot"])
+            env_free_temp(env, hbd["len_slot"])
+            env["hoisted_bufs"].remove(hbn2)
+            hbj -= 1
 
         ctx["loop_breaks"] = prev_breaks
         ctx["loop_continues"] = prev_conts
@@ -5252,11 +6080,15 @@ fn compile_fn_decl(buf, stmt, ctx):
             fnames.add(params[pfi])
         pfi += 1
     cg_scan_float_decls(body, ctx, fvars, fnames, fcount_box)
-
-    var total_xmms = fcount_box[0]
-    var xmm_pool = [xmm6(), xmm7(), xmm8(), xmm9(), xmm10(), xmm11()]
+    // Reserver aussi des XMM callee-saved (jusqu'a 10 : XMM6..XMM15) pour hisser les constantes float de boucle !
+    var loop_fl_tmp = []
+    var loop_fl_set = {}
+    if fcount_box[0] > 0:
+        cg_collect_flits_stmts(body, loop_fl_tmp, loop_fl_set)
+    var total_xmms = fcount_box[0] + loop_fl_tmp.length()
+    var xmm_pool = [xmm6(), xmm7(), xmm8(), xmm9(), xmm10(), xmm11(), xmm12(), xmm13(), xmm14(), xmm15()]
     var xmm_count = total_xmms
-    if xmm_count > 6: xmm_count = 6
+    if xmm_count > 10: xmm_count = 10
     var saved_xmms = []
     var free_xmms = []
     var xci = 0
@@ -5266,11 +6098,11 @@ fn compile_fn_decl(buf, stmt, ctx):
         xci += 1
 
     var hot_xmms = {}
-    if total_xmms > 6 and fnames.length() > 6:
+    if fcount_box[0] > 10 and fnames.length() > 10:
         hot_xmms["__active"] = true
         var xpicked = {}
         var xpk = 0
-        while xpk < 6:
+        while xpk < 10:
             var best_xn = ""
             var best_xw = -1
             var xwi = 0
@@ -5339,6 +6171,13 @@ fn compile_fn_decl(buf, stmt, ctx):
         "raw_int_vars": {},
         "raw_float_vars": {},
         "raw_ret_type": r_ret_t,
+        "hoisted_bufs": {},
+        "hoisted_flits": {},
+        "buf_const_lens": {},
+        "buf_expr_lens": {},
+        "known_nonneg": {},
+        "bce_bounds": {},
+        "bce_force_bufs": {},
         "hot_vars": hot_vars,
         "hot_xmms": hot_xmms,
         "scopes": [],
