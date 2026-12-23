@@ -1,0 +1,29 @@
+// Standalone compute benchmark (for measuring typical standalone .exe size)
+fn mandelbrot(size: int, max_iter: int) -> int:
+    let mut count: int = 0
+    let mut py: int = 0
+    let inv_s: float = 1.0 / float(size)
+    while py < size:
+        let ci: float = -1.5 + 3.0 * float(py) * inv_s
+        let mut px: int = 0
+        while px < size:
+            let cr: float = -2.0 + 3.0 * float(px) * inv_s
+            let mut zr: float = 0.0
+            let mut zi: float = 0.0
+            let mut it: int = 0
+            while it < max_iter:
+                let zr2: float = zr * zr
+                let zi2: float = zi * zi
+                if zr2 + zi2 > 4.0:
+                    break
+                zi = 2.0 * zr * zi + ci
+                zr = zr2 - zi2 + cr
+                it += 1
+            if it == max_iter:
+                count += 1
+            px += 1
+        py += 1
+    return count
+
+gran:
+    print(mandelbrot(400, 50))
