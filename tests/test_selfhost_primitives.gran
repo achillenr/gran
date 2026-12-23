@@ -16,36 +16,36 @@ gran:
     var err = 0
 
     // 1. Arguments CLI
-    err += check("args_len", args.length() >= 1, 1)
+    err += check("args_len", args.length() >= 1, true)
     var exe_name = args[0]
-    err += check("args_0_len", exe_name.length() > 0, 1)
+    err += check("args_0_len", exe_name.length() > 0, true)
 
     // 2. I/O Fichiers texte et binaire
     var txt_path = "tests/_tmp_io.txt"
     var ok_w = file_write(txt_path, "Gran v2.0 SelfHost!")
-    err += check("file_write", ok_w, 1)
-    err += check("file_exists", file_exists(txt_path), 1)
-    err += check("file_missing", file_exists("tests/_inexistant_xyz_.txt"), 0)
+    err += check("file_write", ok_w, true)
+    err += check("file_exists", file_exists(txt_path), true)
+    err += check("file_missing", file_exists("tests/_inexistant_xyz_.txt"), false)
     var content = file_read(txt_path)
-    err += check("file_read", content == "Gran v2.0 SelfHost!", 1)
+    err += check("file_read", content == "Gran v2.0 SelfHost!", true)
 
     var bin_path = "tests/_tmp_bytes.bin"
     var ok_wb = file_write_bytes(bin_path, [65, 66, 67])
-    err += check("file_write_bytes", ok_wb, 1)
+    err += check("file_write_bytes", ok_wb, true)
     var bin_as_str = file_read(bin_path)
-    err += check("file_read_bin", bin_as_str == "ABC", 1)
+    err += check("file_read_bin", bin_as_str == "ABC", true)
 
     // 3. Chaines : indexation, slicing, ord, replace
     var s = "Hello Gran World"
-    err += check("str_idx", s[6] == "G", 1)
-    err += check("str_slice", s[6:10] == "Gran", 1)
-    err += check("str_slice_prefix", s[:5] == "Hello", 1)
-    err += check("str_slice_suffix", s[11:] == "World", 1)
+    err += check("str_idx", s[6] == "G", true)
+    err += check("str_slice", s[6:10] == "Gran", true)
+    err += check("str_slice_prefix", s[:5] == "Hello", true)
+    err += check("str_slice_suffix", s[11:] == "World", true)
     err += check("ord_A", ord("ABC"), 65)
     var rep = s.replace("Gran", "Native")
-    err += check("str_replace", rep == "Hello Native World", 1)
+    err += check("str_replace", rep == "Hello Native World", true)
     var rep2 = "aaa".replace("a", "bb")
-    err += check("str_replace_grow", rep2 == "bbbbbb", 1)
+    err += check("str_replace_grow", rep2 == "bbbbbb", true)
 
     // 4. list.remove(idx)
     var lst = [10, 20, 30, 40]

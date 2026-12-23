@@ -1,0 +1,283 @@
+// ===================================================================
+// TEST_AUDIT_P0_P1_REGRESSIONS.GRAN - Non-regression complete des 14 P0 + P1
+// ===================================================================
+
+fn check(label, actual, expected):
+    if actual == expected:
+        return 0
+    print("[ECHEC]", label, "attendu:", expected, "obtenu:", actual)
+    return 1
+
+fn check_near(label, actual, expected, eps):
+    var d = actual - expected
+    if d < 0.0: d = -d
+    if d <= eps:
+        return 0
+    print("[ECHEC]", label, "attendu:", expected, "obtenu:", actual)
+    return 1
+
+struct Node:
+    var next = null
+    var val = 0
+
+struct Vec2:
+    var x = 0
+    var y = 0
+    fn norm_sq(self):
+        return self.x * self.x + self.y * self.y
+
+struct Dog:
+    var name = "rex"
+    fn bark(self):
+        return self.name + "!"
+
+struct Box:
+    var s = ""
+    fn add(self):
+        return "box_add"
+
+var g_str = "init"
+var g_obj = null
+
+fn nuke_g():
+    g_str = "replaced_" + "00000000"
+    return "_END"
+
+fn nuke_list(xs):
+    xs[0] = "REPLACED_SLOT_0000"
+    return "_END"
+
+fn nuke_box(b):
+    b.s = "REPLACED_FIELD_000"
+    return "_END"
+
+fn shadow_return_test():
+    var s = "OUTER_" + "ALIVE"
+    if true:
+        var s = "INNER_" + "TEMP"
+        if s.length() > 0:
+            return s + "_OK"
+    return s
+
+fn shadow_break_test():
+    var saved = ""
+    var outer = "KEEP_" + "ME"
+    var i = 0
+    while i < 3:
+        var outer = "LOOP_" + str(i)
+        saved = outer
+        if i == 1:
+            break
+        i += 1
+    return outer + ":" + saved
+
+fn add_return_test():
+    var xs = [10, 20]
+    var y = xs.add(30)
+    return y
+
+fn tco_shadow_fn(f):
+    if typeof(f) == "fn":
+        return f(41)
+    return f + 1
+
+fn inc1(x):
+    return x + 1
+
+fn fn5(a, b, c, d, e):
+    return a + b + c + d + e
+
+fn helper_after_ret():
+    return 777
+
+// P0-14 : verifier qu'un helper declare apres d'autres instructions top-level survit
+var g_top_before = 12
+
+gran:
+    var err = 0
+
+    // --- P0-1 : Debordements int48 -> auto-promotion float + saturation int() ---
+    var max48 = 140737488355327
+    var min48 = -140737488355328
+    var ovf_add = max48 + 2
+    err += check("p0_1_add_type", typeof(ovf_add), "float")
+    err += check("p0_1_add_gt", ovf_add > 140737488355327.0, true)
+
+    var ovf_sub = min48 - 1
+    err += check("p0_1_sub_type", typeof(ovf_sub), "float")
+    err += check("p0_1_sub_lt", ovf_sub < -140737488355327.0, true)
+
+    var ovf_neg = -min48
+    err += check("p0_1_neg_type", typeof(ovf_neg), "float")
+    err += check("p0_1_neg_val", ovf_neg > 0.0, true)
+
+    var ovf_abs = abs(min48)
+    err += check("p0_1_abs_type", typeof(ovf_abs), "float")
+
+    var ovf_div = min48 / -1
+    err += check("p0_1_div_type", typeof(ovf_div), "float")
+
+    var ovf_mul = 100000000 * 100000000
+    err += check("p0_1_mul_type", typeof(ovf_mul), "float")
+    err += check_near("p0_1_mul_val", ovf_mul, 10000000000000000.0, 1.0)
+
+    var big_lit = 200000000000000
+    err += check("p0_1_big_lit_type", typeof(big_lit), "float")
+    var fold_ovf = 140737488355328 + 5
+    err += check("p0_1_opt_fold_type", typeof(fold_ovf), "float")
+    err += check("p0_1_opt_fold_gt", fold_ovf > 140737488355328.0, true)
+
+    var parsed_big = int("140737488355329")
+    err += check("p0_1_int_str_type", typeof(parsed_big), "int")
+    err += check("p0_1_int_str_sat", parsed_big, max48)
+    var from_huge_f = int(1e20)
+    err += check("p0_1_int_flt_type", typeof(from_huge_f), "int")
+    err += check("p0_1_int_flt_sat", from_huge_f, max48)
+    err += check("p1_3_int_plus", int("+42"), 42)
+    err += check("p1_3_int_tab", int("\t 99"), 99)
+
+    // --- P0-2 : Shadowing + return / break ---
+    err += check("p0_2_shadow_ret", shadow_return_test(), "INNER_TEMP_OK")
+    err += check("p0_2_shadow_brk", shadow_break_test(), "KEEP_ME:LOOP_1")
+
+    // --- P0-3 : xs.add() retourne une reference possedee ---
+    var y = add_return_test()
+    err += check("p0_3_add_ret_len", y.length(), 3)
+    err += check("p0_3_add_ret_v2", y[2], 30)
+
+    // --- P0-4 : UAF evaluation gauche -> droite ---
+    g_str = "CCCCCCCC_" + "ORIG"
+    var r_g = g_str + nuke_g()
+    err += check("p0_4_binop_g", r_g, "CCCCCCCC_ORIG_END")
+
+    var uxs = ["AAAAAAAA_" + "ORIG"]
+    uxs[0] += nuke_list(uxs)
+    err += check("p0_4_idx_comp", uxs[0], "AAAAAAAA_ORIG_END")
+
+    var ub = Box("BBBBBBBB_" + "ORIG")
+    ub.s += nuke_box(ub)
+    err += check("p0_4_mem_comp", ub.s, "BBBBBBBB_ORIG_END")
+
+    // --- P0-5 : TCO avec shadowing du nom de fonction ---
+    err += check("p0_5_tco_shadow", tco_shadow_fn(inc1), 42)
+
+    // --- P0-8 : Dictionnaire sous insert/remove repetes (tombstones) ---
+    var td = {}
+    var ti = 0
+    while ti < 500:
+        var tk = "k_" + str(ti)
+        td[tk] = ti
+        td.remove(tk)
+        ti += 1
+    err += check("p0_8_dict_len", td.length(), 0)
+    td["final"] = 123
+    err += check("p0_8_dict_get", td["final"], 123)
+
+    // --- P0-9 : var_types flow-sensitive + CompoundAssign invalidation ---
+    var p = Vec2(10, 20)
+    err += check("p0_9_before", p.x, 10)
+    p += 1
+    err += check("p0_9_after_comp", p.x, null)
+    var q = 42
+    if false:
+        q = Vec2(3, 4)
+    else:
+        err += check("p0_9_if_else", q.x, null)
+
+    // --- P0-10 : Gardes runtime (champs, methodes, conteneurs, fichiers, for..in) ---
+    err += check("p0_10_int_bark", (42).bark(), null)
+    err += check("p0_10_int_x", (42).x, null)
+    err += check("p0_10_int_nonex", (42).nonexistent_field_xyz, null)
+    err += check("p0_10_int_first", (123).first(), null)
+    err += check("p0_10_dict_first", ({ "a": 1 }).first(), null)
+    err += check("p0_10_int_add", (123).add(1), null)
+    err += check("p0_10_list_keys", ([1, 2]).keys().length(), 0)
+    err += check("p0_10_str_cont_int", "abc".contains(123), false)
+    err += check("p0_10_file_read_int", file_read(123), "")
+    err += check("p0_10_file_write_int", file_write("x", 123), false)
+    err += check("p0_10_fn_len", inc1.length(), 0)
+    var iter_cnt = 0
+    for z in inc1:
+        iter_cnt += 1
+    err += check("p0_10_for_in_fn", iter_cnt, 0)
+    var pt_cnt = 0
+    for z2 in Vec2(1, 2):
+        pt_cnt += 1
+    err += check("p0_10_for_in_struct", pt_cnt, 0)
+
+    // --- P0-11 : Appel indirect arite & surcharge builtin ---
+    var fptr = fn5
+    err += check("p0_11_ind_bad_arity", fptr(1), null)
+    err += check("p0_11_ind_ok_arity", fptr(1, 2, 3, 4, 5), 15)
+    var b_ov = Box("ok")
+    err += check("p0_11_box_add", b_ov.add(), "box_add")
+    var l_ov = [1, 2]
+    err += check("p0_11_list_bad_add", l_ov.add(), null)
+    err += check("p0_11_list_len_intact", l_ov.length(), 2)
+
+    // --- P0-12 : rt_release iteratif (20k noeuds) & liste cyclique print/str ---
+    var head = null
+    var ni = 0
+    while ni < 20000:
+        head = Node(head, ni)
+        ni += 1
+    head = null // libere 20k noeuds iterativement sans stack overflow !
+    err += check("p0_12_iter_release", head, null)
+
+    var cyc = [1]
+    cyc.add(cyc)
+    var cyc_s = str(cyc)
+    err += check("p0_12_cyc_str_contains", cyc_s.contains("[...]"), true)
+    cyc.remove(1) // casser le cycle proprement
+
+    // --- P0-13 : rt_float_to_str & rt_str_to_float ---
+    err += check("p0_13_str_1e20", str(1e20), "1.0e+20")
+    err += check("p0_13_str_neg_tiny", str(-0.0000001), "-1.0e-7")
+    err += check("p0_13_str_pos_tiny", str(1e-10), "1.0e-10")
+    err += check("p0_13_str_neg_zero", str(-0.0), "0.0")
+    var fnan = float("nan")
+    err += check("p0_13_float_nan", fnan != fnan, true)
+    err += check("p0_13_str_nan", str(fnan), "nan")
+    var finf = float("inf")
+    err += check("p0_13_str_inf", str(finf), "inf")
+    var fninf = float("-inf")
+    err += check("p0_13_str_ninf", str(fninf), "-inf")
+    err += check("p0_13_tiny_parse", float("0.0000000000000000001") > 0.0, true)
+    err += check("p0_13_huge_exp_inf", str(float("1e9999999999999999999")), "inf")
+
+    // --- P1-3 : Semantique maths, egalite, hash, trim ---
+    err += check("p1_3_true_ne_1", true == 1, false)
+    err += check("p1_3_false_ne_0", false == 0, false)
+    err += check("p1_3_true_le_1f", true <= 1.0, false)
+    err += check("p1_3_true_ge_1f", true >= 1.0, false)
+    err += check("p1_3_str_le_0", "abc" <= 0, false)
+    err += check("p1_3_str_ge_0", "abc" >= 0, false)
+    err += check("p1_3_null_plus_1", null + 1, null)
+
+    var hd = {}
+    hd[1] = "one"
+    err += check("p1_3_dict_int_flt", hd[1.0], "one")
+    hd[0] = "zero"
+    err += check("p1_3_dict_neg_zero", hd[-0.0], "zero")
+    hd[fnan] = "nan_v1"
+    hd[fnan] = "nan_v2"
+    err += check("p1_3_dict_nan_no_dup", hd[fnan], "nan_v2")
+    err += check("p1_3_dict_len_exact", hd.length(), 3)
+
+    var sq_nan = sqrt(fnan)
+    err += check("p1_3_sqrt_nan", sq_nan != sq_nan, true)
+    err += check_near("p1_3_pow_frac", pow(2.0, 0.5), 1.41421356, 0.00001)
+    err += check_near("p1_3_pow_cube", pow(8.0, 1.0 / 3.0), 2.0, 0.00001)
+    err += check_near("p1_3_mod_big", 1e25 % 1.0, 0.0, 0.00001)
+    var s_big = sin(1e10)
+    err += check("p1_3_sin_big_range", s_big >= -1.0 and s_big <= 1.0, true)
+    var esc_str = " " + chr(27) + "A "
+    err += check("p1_3_trim_keeps_esc", esc_str.trim().length(), 2)
+    err += check("p0_14_helper", helper_after_ret(), 777)
+
+    if err == 0:
+        print("[OK] TEST AUDIT P0/P1 REGRESSIONS REUSSI")
+        return 0
+    else:
+        print("[ECHEC] Nombre d'erreurs :", err)
+        return 1

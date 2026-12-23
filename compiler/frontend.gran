@@ -9,6 +9,32 @@ fn is_digit(c): return c >= "0" and c <= "9"
 fn is_alpha(c): return (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or c == "_"
 fn is_alnum(c): return is_alpha(c) or is_digit(c)
 
+fn int_str_fits_int48(s):
+    var l = s.length()
+    if l == 0: return false
+    var i = 0
+    var is_neg = false
+    if s[0] == "-":
+        is_neg = true
+        i = 1
+    if i >= l: return false
+    while i < l and s[i] == "0":
+        i += 1
+    if i == l: return true
+    var j = i
+    while j < l:
+        var c = s[j]
+        if c < "0" or c > "9":
+            return false
+        j += 1
+    var dlen = l - i
+    if dlen < 15: return true
+    if dlen > 15: return false
+    var digits = s[i:l]
+    if is_neg:
+        return digits <= "140737488355328"
+    return digits <= "140737488355327"
+
 fn gran_str_to_int(s):
     var res = 0
     var i = 0
@@ -20,9 +46,11 @@ fn gran_str_to_int(s):
     while i < l:
         var digit = ord(s[i]) - 48
         if digit >= 0 and digit <= 9:
-            res = (res * 10) + digit
+            if is_neg:
+                res = (res * 10) - digit
+            else:
+                res = (res * 10) + digit
         i += 1
-    if is_neg: return -res
     return res
 
 // --- [1] LEXER ---
@@ -824,9 +852,11 @@ fn norm_path(p):
                 if i == 0 and n > 0 and s[0] == "/":
                     parts.add("")
             elif seg == "..":
-                if parts.length() > 0 and parts.last() != "..":
+                var is_drive_root = (parts.length() == 1 and parts[0].length() == 2 and parts[0][1] == ":")
+                var is_abs_root = (parts.length() == 1 and parts[0] == "")
+                if parts.length() > 0 and parts.last() != ".." and not is_drive_root and not is_abs_root:
                     parts.remove(parts.length() - 1)
-                else:
+                elif not is_drive_root and not is_abs_root:
                     parts.add("..")
             else:
                 parts.add(seg)

@@ -26,6 +26,7 @@ NATIVE_TESTS = [
     "tests/test_benchmark_opt.gran",
     "tests/test_types_and_floats.gran",
     "tests/test_stress_and_regressions.gran",
+    "tests/test_audit_p0_p1_regressions.gran",
 ]
 
 CLI_EXAMPLES = [
@@ -52,6 +53,9 @@ NEGATIVE_CASES = [
     ("break_outside_loop", "gran:\n    break\n"),
     ("continue_outside_loop", "gran:\n    continue\n"),
     ("unterminated_string", 'gran:\n    var s = "chaine ouverte\n'),
+    ("duplicate_param", "fn dup(x, x):\n    return x\ngran:\n    print(dup(1, 2))\n"),
+    ("same_scope_redecl", "gran:\n    var x = 1\n    var x = 2\n    print(x)\n"),
+    ("named_arg_regular_fn", "fn f(a):\n    return a\ngran:\n    print(f(a: 42))\n"),
 ]
 
 
@@ -191,11 +195,14 @@ def main() -> int:
             tmp_exe = tmp_src.with_suffix(".exe")
             generated.extend([tmp_src, tmp_exe])
             comp = _run([str(compiler), str(tmp_src), "-o", str(tmp_exe)], ROOT)
-            if comp.returncode != 0:
+            if comp.returncode == 1 and ("Erreur" in comp.stdout or "Erreur" in comp.stderr):
                 print(f"[PASS] reject:{name}")
                 total_passed += 1
             else:
-                print(f"[FAIL] reject:{name} aurait du echouer a la compilation !", file=sys.stderr)
+                print(
+                    f"[FAIL] reject:{name} attendu exit=1 + 'Erreur', obtenu exit={comp.returncode}\n{comp.stdout}\n{comp.stderr}",
+                    file=sys.stderr,
+                )
                 total_failed += 1
 
         print("\n=== [3/5] Validation de tous les exemples (v2.1) ===")

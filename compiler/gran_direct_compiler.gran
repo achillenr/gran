@@ -62,7 +62,7 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
         "global_types": {},
         "float_const_map": {},
         "float_consts": [],
-        "next_global_idx": 2, // [0]=args, [1]=rng_state, [2..]=globales & constantes float
+        "next_global_idx": 3, // [0]=args, [1]=rng_state, [2]=to_str_depth, [3..]=globales & constantes float
         "loop_breaks": [],
         "loop_continues": [],
         "loop_depth": 0,
@@ -210,12 +210,15 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
         "free_regs": [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()],
         "scopes": [],
         "next_slot": 8,
+        "max_slot": 8,
+        "free_temps": [],
         "var_types": {},
         "consts": {},
         "is_main": true,
         "in_top_level": false,
         "fn_name": "",
         "param_names": [],
+        "param_bindings": [],
         "fn_body_start": 0
     }
     env_push_scope(main_env)
@@ -240,7 +243,7 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
 
     emit_cleanup_scopes_from(code_buf, 0, main_env, ctx)
 
-    var main_frame_size = align_up(main_env["next_slot"] + 32, 16)
+    var main_frame_size = align_up(main_env["max_slot"] + 32, 16)
     if main_frame_size < 64: main_frame_size = 64
     patch_u32(code_buf, main_frame_patch, main_frame_size)
 
@@ -331,7 +334,10 @@ gran:
     var out_file = ""
     var ai = 1
     while ai < args.length():
-        if args[ai] == "-o" and ai + 1 < args.length():
+        if args[ai] == "-o":
+            if ai + 1 >= args.length():
+                print("Erreur : L'option -o attend un chemin de fichier de sortie.")
+                return 1
             out_file = args[ai + 1]
             ai += 2
         else:

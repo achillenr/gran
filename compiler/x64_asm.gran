@@ -99,6 +99,8 @@ fn xmm2(): return 2
 fn xmm3(): return 3
 
 // Jcc (0F 8x)
+fn cond_jo():  return 128
+fn cond_jno(): return 129
 fn cond_jb():  return 130
 fn cond_jae(): return 131
 fn cond_je():  return 132
@@ -227,6 +229,11 @@ fn emit_mov_ri64(buf, dst, val):
 fn emit_mov_rm(buf, dst, base, disp):
     emit_rex_rb(buf, 1, dst, base)
     buf.add(139) // 0x8B
+    emit_mem_modrm(buf, dst, base, disp)
+
+fn emit_mov_r32m(buf, dst, base, disp):
+    emit_rex_rb(buf, 0, dst, base)
+    buf.add(139) // 0x8B (32-bit zero-extending load)
     emit_mem_modrm(buf, dst, base, disp)
 
 fn emit_mov_mr(buf, base, disp, src):
@@ -358,6 +365,33 @@ fn emit_test_rr(buf, dst, src):
     emit_rex_rb(buf, 1, src, dst)
     buf.add(133) // 0x85
     buf.add(emit_modrm(3, src, dst))
+
+fn emit_cmp_r32r32(buf, dst, src):
+    emit_rex_rb(buf, 0, src, dst)
+    buf.add(57) // 0x39 (32-bit)
+    buf.add(emit_modrm(3, src, dst))
+
+fn emit_test_r32r32(buf, dst, src):
+    emit_rex_rb(buf, 0, src, dst)
+    buf.add(133) // 0x85 (32-bit)
+    buf.add(emit_modrm(3, src, dst))
+
+fn emit_cmp_r32i(buf, dst, imm):
+    emit_rex_rb(buf, 0, 0, dst)
+    if imm >= -128 and imm <= 127:
+        buf.add(131) // 0x83 /7 imm8
+        buf.add(emit_modrm(3, 7, dst))
+        write_u8(buf, imm)
+    else:
+        buf.add(129) // 0x81 /7 imm32
+        buf.add(emit_modrm(3, 7, dst))
+        write_u32(buf, imm)
+
+fn emit_test_r32i(buf, dst, imm32):
+    emit_rex_rb(buf, 0, 0, dst)
+    buf.add(247) // 0xF7 /0 imm32 (32-bit)
+    buf.add(emit_modrm(3, 0, dst))
+    write_u32(buf, imm32)
 
 fn emit_imul_rr(buf, dst, src):
     emit_rex_rb(buf, 1, dst, src)
@@ -681,6 +715,70 @@ fn emit_fcos(buf):
     buf.add(217)
     buf.add(255) // D9 FF
 
+fn emit_fyl2x(buf):
+    buf.add(217)
+    buf.add(241) // D9 F1
+
+fn emit_f2xm1(buf):
+    buf.add(217)
+    buf.add(240) // D9 F0
+
+fn emit_fld1(buf):
+    buf.add(217)
+    buf.add(232) // D9 E8
+
+fn emit_fldpi(buf):
+    buf.add(217)
+    buf.add(235) // D9 EB
+
+fn emit_fld_st0(buf):
+    buf.add(217)
+    buf.add(192) // D9 C0
+
+fn emit_frndint(buf):
+    buf.add(217)
+    buf.add(252) // D9 FC
+
+fn emit_fsub_st1_st0(buf):
+    buf.add(220)
+    buf.add(233) // DC E9 : st(1) = st(1) - st(0)
+
+fn emit_fadd_st0_st0(buf):
+    buf.add(216)
+    buf.add(192) // D8 C0 : st(0) = st(0) + st(0)
+
+fn emit_fxch_st1(buf):
+    buf.add(217)
+    buf.add(201) // D9 C9
+
+fn emit_faddp_st1(buf):
+    buf.add(222)
+    buf.add(193) // DE C1
+
+fn emit_fscale(buf):
+    buf.add(217)
+    buf.add(253) // D9 FD
+
+fn emit_fstp_st0(buf):
+    buf.add(221)
+    buf.add(216) // DD D8
+
+fn emit_fstp_st1(buf):
+    buf.add(221)
+    buf.add(217) // DD D9
+
+fn emit_fprem(buf):
+    buf.add(217)
+    buf.add(248) // D9 F8
+
+fn emit_fprem1(buf):
+    buf.add(217)
+    buf.add(245) // D9 F5
+
+fn emit_fnstsw_ax(buf):
+    buf.add(223)
+    buf.add(224) // DF E0
+
 // --- [8] HELPERS NAN-BOXING (JSC 64-BIT : UNBOXED FLOATS + RAW HEAP PTRS) ---
 // Encodage 64 bits :
 //   null         = 0x0000_0000_0000_0000 (0)
@@ -764,6 +862,13 @@ fn emit_jcc_is_float(buf, reg, scratch):
     emit_dec_r(buf, scratch)
     emit_cmp_ri(buf, scratch, 65534)
     return emit_jcc_ph(buf, cond_jb())
+
+fn emit_jcc_not_int48_raw(buf, reg, scratch):
+    emit_mov_rr(buf, scratch, reg)
+    emit_shl_ri(buf, scratch, 16)
+    emit_sar_ri(buf, scratch, 16)
+    emit_cmp_rr(buf, scratch, reg)
+    return emit_jcc_ph(buf, cond_jne())
 
 fn emit_jcc_not_heap(buf, reg, scratch):
     var jmps = []

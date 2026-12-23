@@ -75,11 +75,11 @@ gran:
     err += check("global_read_bump", bump_global(15), 125)
     err += check("global_mutated", g_count, 25)
     var gg = global_greeting()
-    err += check("global_str", gg == "Gran_v2", 1)
+    err += check("global_str", gg == "Gran_v2", true)
 
     var empty_ptr = null
-    err += check("null_eq", empty_ptr == null, 1)
-    err += check("null_neq", acc != null, 1)
+    err += check("null_eq", empty_ptr == null, true)
+    err += check("null_neq", acc != null, true)
 
     if err == 0:
         print("[OK] TEST FOUNDATIONS REUSSI")
