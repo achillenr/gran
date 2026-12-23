@@ -28,6 +28,7 @@ NATIVE_TESTS = [
     "tests/test_stress_and_regressions.gran",
     "tests/test_audit_p0_p1_regressions.gran",
     "tests/test_bitwise_and_ffi.gran",
+    "tests/test_shell_cli.gran",
 ]
 
 CLI_EXAMPLES = [

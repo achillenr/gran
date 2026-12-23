@@ -1,0 +1,870 @@
+// ===================================================================
+// COMPILER/RT_SHELL.GRAN - Runtime Shell & Scripting CLI Unicode (*W)
+// Charge a la demande uniquement quand ctx["uses_shell"] == true !
+// Fonctions : input, stdin_read, env_get, env_set, cwd, chdir,
+//             mkdir, list_dir, exec, shell
+// Encodage : UTF-8 (GranStr) <-> UTF-16LE (Win32 *W) via CP_UTF8 (65001)
+// ===================================================================
+
+fn emit_rt_shell(buf, ctx):
+    if not ctx["uses_shell"]:
+        return
+
+    // -------------------------------------------------------------
+    // 1. rt_utf8_to_utf16(rcx = GranStr*) -> rax = WCHAR* (HeapAlloc, +8 octets de marge) ou 0
+    // -------------------------------------------------------------
+    var f_u8w = rt_begin(buf, ctx, "rt_utf8_to_utf16", [reg_rbx(), reg_rsi(), reg_rdi()], 64)
+    emit_mov_rr(buf, reg_rbx(), reg_rcx())
+    var u8w_nh = emit_jcc_not_heap(buf, reg_rbx(), reg_r10())
+    emit_cmp_mi(buf, reg_rbx(), 8, -2)
+    var jne_u8w_bad = emit_jcc_ph(buf, cond_jne())
+    // MultiByteToWideChar(65001, 0, rbx+24, -1, NULL, 0)
+    emit_mov_ri32(buf, reg_rcx(), 65001)
+    emit_xor_rr(buf, reg_rdx(), reg_rdx())
+    emit_lea_rm(buf, reg_r8(), reg_rbx(), 24)
+    emit_mov_ri32(buf, reg_r9(), -1)
+    emit_mov_mi32(buf, reg_rsp(), 32, 0)
+    emit_mov_mi32(buf, reg_rsp(), 40, 0)
+    emit_call_iat(buf, ctx, "iat_mb2wc")
+    emit_mov_r32r32(buf, reg_rsi(), reg_rax()) // wchars (inclut NUL)
+    emit_cmp_ri(buf, reg_rsi(), 0)
+    var jle_u8w_bad = emit_jcc_ph(buf, cond_jle())
+    // Allouer (wchars + 4) * 2 octets
+    emit_lea_rm(buf, reg_rcx(), reg_rsi(), 4)
+    emit_shl_ri(buf, reg_rcx(), 1)
+    emit_call_rt(buf, ctx, "rt_alloc")
+    emit_mov_rr(buf, reg_rdi(), reg_rax()) // wbuf
+    emit_mov_ri32(buf, reg_rcx(), 65001)
+    emit_xor_rr(buf, reg_rdx(), reg_rdx())
+    emit_lea_rm(buf, reg_r8(), reg_rbx(), 24)
+    emit_mov_ri32(buf, reg_r9(), -1)
+    emit_mov_mr(buf, reg_rsp(), 32, reg_rdi())
+    emit_mov_mr(buf, reg_rsp(), 40, reg_rsi())
+    emit_call_iat(buf, ctx, "iat_mb2wc")
+    emit_mov_rr(buf, reg_rax(), reg_rdi())
+    var jmp_u8w_d = emit_jmp_ph(buf)
+    patch_jmps(buf, u8w_nh)
+    patch_here(buf, jne_u8w_bad)
+    patch_here(buf, jle_u8w_bad)
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    patch_here(buf, jmp_u8w_d)
+    rt_end(buf, f_u8w)
+
+    // -------------------------------------------------------------
+    // 2. rt_utf16_to_str(rcx = WCHAR* nul-termine) -> rax = GranStr* (OWNED +1)
+    // -------------------------------------------------------------
+    var f_wu8 = rt_begin(buf, ctx, "rt_utf16_to_str", [reg_rbx(), reg_rsi(), reg_rdi()], 80)
+    emit_mov_rr(buf, reg_rbx(), reg_rcx())
+    emit_test_rr(buf, reg_rbx(), reg_rbx())
+    var jz_wu8_empty = emit_jcc_ph(buf, cond_je())
+    // WideCharToMultiByte(65001, 0, wptr, -1, NULL, 0, NULL, NULL)
+    emit_mov_ri32(buf, reg_rcx(), 65001)
+    emit_xor_rr(buf, reg_rdx(), reg_rdx())
+    emit_mov_rr(buf, reg_r8(), reg_rbx())
+    emit_mov_ri32(buf, reg_r9(), -1)
+    emit_mov_mi32(buf, reg_rsp(), 32, 0)
+    emit_mov_mi32(buf, reg_rsp(), 40, 0)
+    emit_mov_mi32(buf, reg_rsp(), 48, 0)
+    emit_mov_mi32(buf, reg_rsp(), 56, 0)
+    emit_call_iat(buf, ctx, "iat_wc2mb")
+    emit_mov_r32r32(buf, reg_rsi(), reg_rax()) // bytes inclut NUL
+    emit_cmp_ri(buf, reg_rsi(), 1)
+    var jle_wu8_empty = emit_jcc_ph(buf, cond_jle())
+    // Allouer GranStr : 24 + rsi (rsi inclut deja le \0 final)
+    emit_lea_rm(buf, reg_rcx(), reg_rsi(), 24)
+    emit_call_rt(buf, ctx, "rt_alloc")
+    emit_mov_rr(buf, reg_rdi(), reg_rax())
+    emit_mov_mi32(buf, reg_rdi(), 0, 1)  // rc = 1
+    emit_mov_mi32(buf, reg_rdi(), 8, -2) // type = GranStr
+    emit_lea_rm(buf, reg_rax(), reg_rsi(), -1)
+    emit_mov_mr(buf, reg_rdi(), 16, reg_rax()) // len = rsi - 1
+    emit_mov_ri32(buf, reg_rcx(), 65001)
+    emit_xor_rr(buf, reg_rdx(), reg_rdx())
+    emit_mov_rr(buf, reg_r8(), reg_rbx())
+    emit_mov_ri32(buf, reg_r9(), -1)
+    emit_lea_rm(buf, reg_rax(), reg_rdi(), 24)
+    emit_mov_mr(buf, reg_rsp(), 32, reg_rax())
+    emit_mov_mr(buf, reg_rsp(), 40, reg_rsi())
+    emit_mov_mi32(buf, reg_rsp(), 48, 0)
+    emit_mov_mi32(buf, reg_rsp(), 56, 0)
+    emit_call_iat(buf, ctx, "iat_wc2mb")
+    emit_lea_rm(buf, reg_rax(), reg_rsi(), -1)
+    emit_xor_rr(buf, reg_rcx(), reg_rcx())
+    emit_mov_mb_r_idx(buf, reg_rdi(), reg_rax(), 0, 24, reg_rcx())
+    emit_mov_rr(buf, reg_rax(), reg_rdi())
+    var jmp_wu8_d = emit_jmp_ph(buf)
+    patch_here(buf, jz_wu8_empty)
+    patch_here(buf, jle_wu8_empty)
+    emit_load_cstr(buf, ctx, reg_rcx(), "")
+    emit_xor_rr(buf, reg_rdx(), reg_rdx())
+    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    patch_here(buf, jmp_wu8_d)
+    rt_end(buf, f_wu8)
+
+    // -------------------------------------------------------------
+    // 3. rt_rawbuf_append(rcx = {ptr, len, cap}*, rdx = src_bytes, r8 = src_len)
+    // Buffer dynamique O(N) amorti pour stdin_read, input, exec stdout/stderr
+    // -------------------------------------------------------------
+    var f_rba = rt_begin(buf, ctx, "rt_rawbuf_append", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 48)
+    emit_test_rr(buf, reg_r8(), reg_r8())
+    var jle_rba_done = emit_jcc_ph(buf, cond_jle())
+    emit_mov_rr(buf, reg_rbx(), reg_rcx()) // desc ptr
+    emit_mov_rr(buf, reg_r14(), reg_rdx()) // src ptr
+    emit_mov_mr(buf, reg_rsp(), 32, reg_r8()) // src_len
+    emit_mov_rm(buf, reg_rax(), reg_rbx(), 8)  // cur_len
+    emit_add_rr(buf, reg_rax(), reg_r8())      // needed = cur_len + src_len
+    emit_mov_rm(buf, reg_rdx(), reg_rbx(), 16) // cap
+    emit_cmp_rr(buf, reg_rax(), reg_rdx())
+    var jle_rba_fit = emit_jcc_ph(buf, cond_jle())
+    // new_cap = max(cap * 2, needed + 256)
+    emit_shl_ri(buf, reg_rdx(), 1)
+    emit_add_ri(buf, reg_rax(), 256)
+    emit_cmp_rr(buf, reg_rdx(), reg_rax())
+    var jge_rba_c = emit_jcc_ph(buf, cond_jge())
+    emit_mov_rr(buf, reg_rdx(), reg_rax())
+    patch_here(buf, jge_rba_c)
+    emit_mov_mr(buf, reg_rsp(), 40, reg_rdx()) // save new_cap
+    emit_mov_rr(buf, reg_rcx(), reg_rdx())
+    emit_call_rt(buf, ctx, "rt_alloc")
+    emit_mov_rr(buf, reg_rdi(), reg_rax()) // new_ptr
+    emit_mov_rm(buf, reg_rsi(), reg_rbx(), 0) // old_ptr
+    emit_test_rr(buf, reg_rsi(), reg_rsi())
+    var jz_rba_nocopy = emit_jcc_ph(buf, cond_je())
+    emit_mov_rm(buf, reg_rcx(), reg_rbx(), 8) // cur_len
+    emit_test_rr(buf, reg_rcx(), reg_rcx())
+    var jle_rba_freeold = emit_jcc_ph(buf, cond_jle())
+    emit_mov_rr(buf, reg_rax(), reg_rdi()) // save new_ptr
+    emit_rep_movsb(buf)
+    emit_mov_rr(buf, reg_rdi(), reg_rax())
+    patch_here(buf, jle_rba_freeold)
+    emit_mov_rm(buf, reg_rcx(), reg_rbx(), 0) // old_ptr
+    emit_call_rt(buf, ctx, "rt_free")
+    patch_here(buf, jz_rba_nocopy)
+    emit_mov_mr(buf, reg_rbx(), 0, reg_rdi())
+    emit_mov_rm(buf, reg_rdx(), reg_rsp(), 40)
+    emit_mov_mr(buf, reg_rbx(), 16, reg_rdx())
+    patch_here(buf, jle_rba_fit)
+    // Copier src_len octets dans ptr + cur_len
+    emit_mov_rm(buf, reg_rdi(), reg_rbx(), 0)
+    emit_mov_rm(buf, reg_rax(), reg_rbx(), 8)
+    emit_add_rr(buf, reg_rdi(), reg_rax())
+    emit_mov_rr(buf, reg_rsi(), reg_r14())
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 32)
+    emit_add_rr(buf, reg_rax(), reg_rcx())
+    emit_mov_mr(buf, reg_rbx(), 8, reg_rax()) // update cur_len
+    emit_rep_movsb(buf)
+    patch_here(buf, jle_rba_done)
+    rt_end(buf, f_rba)
+
+    // -------------------------------------------------------------
+    // 4. rt_input(rcx = prompt_val ou null) -> rax = GranStr* (ligne sans \r\n)
+    // -------------------------------------------------------------
+    var f_inp = rt_begin(buf, ctx, "rt_input", [reg_rbx(), reg_rsi(), reg_rdi()], 96)
+    emit_test_rr(buf, reg_rcx(), reg_rcx())
+    var jz_inp_nop = emit_jcc_ph(buf, cond_je())
+    emit_call_rt(buf, ctx, "rt_to_str")
+    emit_mov_rr(buf, reg_rbx(), reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_r12()) // hStdOut
+    emit_lea_rm(buf, reg_rdx(), reg_rbx(), 24)
+    emit_mov_rm(buf, reg_r8(), reg_rbx(), 16)
+    emit_lea_rm(buf, reg_r9(), reg_rsp(), 40)
+    emit_mov_mi32(buf, reg_rsp(), 32, 0)
+    emit_call_iat(buf, ctx, "iat_write")
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_call_rt(buf, ctx, "rt_release")
+    patch_here(buf, jz_inp_nop)
+    // GetStdHandle(-10) = STD_INPUT_HANDLE
+    emit_mov_ri32(buf, reg_rcx(), -10)
+    emit_call_iat(buf, ctx, "iat_std")
+    emit_mov_rr(buf, reg_rbx(), reg_rax()) // hStdIn
+    // Desc rawbuf dans [rsp+48..71] : ptr=0, len=0, cap=0
+    emit_mov_mi32(buf, reg_rsp(), 48, 0)
+    emit_mov_mi32(buf, reg_rsp(), 56, 0)
+    emit_mov_mi32(buf, reg_rsp(), 64, 0)
+    var inp_loop = buf.length()
+    emit_mov_m32i(buf, reg_rsp(), 40, 0) // bytesRead = 0
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_lea_rm(buf, reg_rdx(), reg_rsp(), 72) // 1-byte buf
+    emit_mov_ri32(buf, reg_r8(), 1)
+    emit_lea_rm(buf, reg_r9(), reg_rsp(), 40)
+    emit_mov_mi32(buf, reg_rsp(), 32, 0)
+    emit_call_iat(buf, ctx, "iat_readfile")
+    emit_test_r32r32(buf, reg_rax(), reg_rax())
+    var jz_inp_eof = emit_jcc_ph(buf, cond_je())
+    emit_mov_r32m(buf, reg_rax(), reg_rsp(), 40)
+    emit_test_rr(buf, reg_rax(), reg_rax())
+    var jz_inp_eof2 = emit_jcc_ph(buf, cond_je())
+    emit_movzx_r_mb(buf, reg_rax(), reg_rsp(), 72)
+    emit_cmp_ri(buf, reg_rax(), 10) // '\n'
+    var je_inp_nl = emit_jcc_ph(buf, cond_je())
+    emit_lea_rm(buf, reg_rcx(), reg_rsp(), 48)
+    emit_lea_rm(buf, reg_rdx(), reg_rsp(), 72)
+    emit_mov_ri32(buf, reg_r8(), 1)
+    emit_call_rt(buf, ctx, "rt_rawbuf_append")
+    emit_jmp_to(buf, inp_loop)
+    patch_here(buf, jz_inp_eof)
+    patch_here(buf, jz_inp_eof2)
+    patch_here(buf, je_inp_nl)
+    // Retirer un eventuel '\r' final
+    emit_mov_rm(buf, reg_rsi(), reg_rsp(), 48) // ptr
+    emit_mov_rm(buf, reg_rdi(), reg_rsp(), 56) // len
+    emit_test_rr(buf, reg_rdi(), reg_rdi())
+    var jle_inp_mk = emit_jcc_ph(buf, cond_jle())
+    emit_movzx_r_mb_idx(buf, reg_rax(), reg_rsi(), reg_rdi(), 0, -1)
+    emit_cmp_ri(buf, reg_rax(), 13) // '\r'
+    var jne_inp_mk = emit_jcc_ph(buf, cond_jne())
+    emit_dec_r(buf, reg_rdi())
+    patch_here(buf, jle_inp_mk)
+    patch_here(buf, jne_inp_mk)
+    emit_test_rr(buf, reg_rsi(), reg_rsi())
+    var jnz_inp_from = emit_jcc_ph(buf, cond_jne())
+    emit_load_cstr(buf, ctx, reg_rcx(), "")
+    emit_xor_rr(buf, reg_rdx(), reg_rdx())
+    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    var jmp_inp_done = emit_jmp_ph(buf)
+    patch_here(buf, jnz_inp_from)
+    emit_mov_rr(buf, reg_rcx(), reg_rsi())
+    emit_mov_rr(buf, reg_rdx(), reg_rdi())
+    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_mov_rr(buf, reg_rbx(), reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_rsi())
+    emit_call_rt(buf, ctx, "rt_free")
+    emit_mov_rr(buf, reg_rax(), reg_rbx())
+    patch_here(buf, jmp_inp_done)
+    rt_end(buf, f_inp)
+
+    // -------------------------------------------------------------
+    // 5. rt_stdin_read() -> rax = GranStr* (tout stdin jusqu'a EOF par blocs 4 Ko)
+    // -------------------------------------------------------------
+    var f_sir = rt_begin(buf, ctx, "rt_stdin_read", [reg_rbx(), reg_rsi(), reg_rdi()], 96)
+    emit_mov_ri32(buf, reg_rcx(), -10)
+    emit_call_iat(buf, ctx, "iat_std")
+    emit_mov_rr(buf, reg_rbx(), reg_rax()) // hStdIn
+    emit_mov_ri32(buf, reg_rcx(), 4096)
+    emit_call_rt(buf, ctx, "rt_alloc")
+    emit_mov_rr(buf, reg_rsi(), reg_rax()) // chunk_buf 4096o
+    emit_mov_mi32(buf, reg_rsp(), 48, 0)
+    emit_mov_mi32(buf, reg_rsp(), 56, 0)
+    emit_mov_mi32(buf, reg_rsp(), 64, 0)
+    var sir_loop = buf.length()
+    emit_mov_m32i(buf, reg_rsp(), 40, 0)
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_mov_rr(buf, reg_rdx(), reg_rsi())
+    emit_mov_ri32(buf, reg_r8(), 4096)
+    emit_lea_rm(buf, reg_r9(), reg_rsp(), 40)
+    emit_mov_mi32(buf, reg_rsp(), 32, 0)
+    emit_call_iat(buf, ctx, "iat_readfile")
+    emit_test_r32r32(buf, reg_rax(), reg_rax())
+    var jz_sir_done = emit_jcc_ph(buf, cond_je())
+    emit_mov_r32m(buf, reg_r8(), reg_rsp(), 40)
+    emit_test_rr(buf, reg_r8(), reg_r8())
+    var jz_sir_done2 = emit_jcc_ph(buf, cond_je())
+    emit_lea_rm(buf, reg_rcx(), reg_rsp(), 48)
+    emit_mov_rr(buf, reg_rdx(), reg_rsi())
+    emit_call_rt(buf, ctx, "rt_rawbuf_append")
+    emit_jmp_to(buf, sir_loop)
+    patch_here(buf, jz_sir_done)
+    patch_here(buf, jz_sir_done2)
+    emit_mov_rr(buf, reg_rcx(), reg_rsi())
+    emit_call_rt(buf, ctx, "rt_free")
+    emit_mov_rm(buf, reg_rsi(), reg_rsp(), 48) // ptr
+    emit_mov_rm(buf, reg_rdi(), reg_rsp(), 56) // len
+    emit_test_rr(buf, reg_rsi(), reg_rsi())
+    var jnz_sir_mk = emit_jcc_ph(buf, cond_jne())
+    emit_load_cstr(buf, ctx, reg_rcx(), "")
+    emit_xor_rr(buf, reg_rdx(), reg_rdx())
+    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    var jmp_sir_end = emit_jmp_ph(buf)
+    patch_here(buf, jnz_sir_mk)
+    emit_mov_rr(buf, reg_rcx(), reg_rsi())
+    emit_mov_rr(buf, reg_rdx(), reg_rdi())
+    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_mov_rr(buf, reg_rbx(), reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_rsi())
+    emit_call_rt(buf, ctx, "rt_free")
+    emit_mov_rr(buf, reg_rax(), reg_rbx())
+    patch_here(buf, jmp_sir_end)
+    rt_end(buf, f_sir)
+
+    // -------------------------------------------------------------
+    // 6. rt_env_get(rcx = name_str) -> rax = GranStr* ou null
+    // -------------------------------------------------------------
+    var f_eg = rt_begin(buf, ctx, "rt_env_get", [reg_rbx(), reg_rsi(), reg_rdi()], 32)
+    emit_call_rt(buf, ctx, "rt_utf8_to_utf16")
+    emit_mov_rr(buf, reg_rbx(), reg_rax()) // wname
+    emit_test_rr(buf, reg_rbx(), reg_rbx())
+    var jz_eg_null = emit_jcc_ph(buf, cond_je())
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_xor_rr(buf, reg_rdx(), reg_rdx())
+    emit_xor_rr(buf, reg_r8(), reg_r8())
+    emit_call_iat(buf, ctx, "iat_getenvw")
+    emit_mov_r32r32(buf, reg_rsi(), reg_rax()) // needed wchars (inclut NUL)
+    emit_test_rr(buf, reg_rsi(), reg_rsi())
+    var jz_eg_notfound = emit_jcc_ph(buf, cond_je())
+    emit_lea_rm(buf, reg_rcx(), reg_rsi(), 2)
+    emit_shl_ri(buf, reg_rcx(), 1)
+    emit_call_rt(buf, ctx, "rt_alloc")
+    emit_mov_rr(buf, reg_rdi(), reg_rax()) // wval
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_mov_rr(buf, reg_rdx(), reg_rdi())
+    emit_mov_rr(buf, reg_r8(), reg_rsi())
+    emit_call_iat(buf, ctx, "iat_getenvw")
+    emit_mov_rr(buf, reg_rcx(), reg_rdi())
+    emit_call_rt(buf, ctx, "rt_utf16_to_str")
+    emit_mov_rr(buf, reg_rsi(), reg_rax()) // save GranStr*
+    emit_mov_rr(buf, reg_rcx(), reg_rdi())
+    emit_call_rt(buf, ctx, "rt_free")
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_call_rt(buf, ctx, "rt_free")
+    emit_mov_rr(buf, reg_rax(), reg_rsi())
+    var jmp_eg_d = emit_jmp_ph(buf)
+    patch_here(buf, jz_eg_notfound)
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_call_rt(buf, ctx, "rt_free")
+    patch_here(buf, jz_eg_null)
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    patch_here(buf, jmp_eg_d)
+    rt_end(buf, f_eg)
+
+    // -------------------------------------------------------------
+    // 7. rt_env_set(rcx = name_str, rdx = val_str ou null) -> rax = bool (6/2)
+    // -------------------------------------------------------------
+    var f_es = rt_begin(buf, ctx, "rt_env_set", [reg_rbx(), reg_rsi(), reg_rdi()], 32)
+    emit_mov_rr(buf, reg_rsi(), reg_rdx()) // val_gran
+    emit_call_rt(buf, ctx, "rt_utf8_to_utf16")
+    emit_mov_rr(buf, reg_rbx(), reg_rax()) // wname
+    emit_test_rr(buf, reg_rbx(), reg_rbx())
+    var jz_es_fail = emit_jcc_ph(buf, cond_je())
+    emit_xor_rr(buf, reg_rdi(), reg_rdi()) // wval = NULL (delete si val == null)
+    emit_test_rr(buf, reg_rsi(), reg_rsi())
+    var jz_es_call = emit_jcc_ph(buf, cond_je())
+    emit_mov_rr(buf, reg_rcx(), reg_rsi())
+    emit_call_rt(buf, ctx, "rt_utf8_to_utf16")
+    emit_mov_rr(buf, reg_rdi(), reg_rax())
+    patch_here(buf, jz_es_call)
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_mov_rr(buf, reg_rdx(), reg_rdi())
+    emit_call_iat(buf, ctx, "iat_setenvw")
+    emit_mov_r32r32(buf, reg_rsi(), reg_rax()) // BOOL res
+    emit_test_rr(buf, reg_rdi(), reg_rdi())
+    var jz_es_nw = emit_jcc_ph(buf, cond_je())
+    emit_mov_rr(buf, reg_rcx(), reg_rdi())
+    emit_call_rt(buf, ctx, "rt_free")
+    patch_here(buf, jz_es_nw)
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_call_rt(buf, ctx, "rt_free")
+    emit_test_rr(buf, reg_rsi(), reg_rsi())
+    emit_setcc_al(buf, set_ne())
+    emit_movzx_rax_al(buf)
+    emit_shl_ri(buf, reg_rax(), 2)
+    emit_or_ri(buf, reg_rax(), 2)
+    var jmp_es_d = emit_jmp_ph(buf)
+    patch_here(buf, jz_es_fail)
+    emit_mov_ri32(buf, reg_rax(), 2)
+    patch_here(buf, jmp_es_d)
+    rt_end(buf, f_es)
+
+    // -------------------------------------------------------------
+    // 8. rt_cwd() -> rax = GranStr*
+    // -------------------------------------------------------------
+    var f_cwd = rt_begin(buf, ctx, "rt_cwd", [reg_rbx(), reg_rsi()], 32)
+    emit_xor_rr(buf, reg_rcx(), reg_rcx())
+    emit_xor_rr(buf, reg_rdx(), reg_rdx())
+    emit_call_iat(buf, ctx, "iat_getcurdirw")
+    emit_mov_r32r32(buf, reg_rbx(), reg_rax())
+    emit_test_rr(buf, reg_rbx(), reg_rbx())
+    var jz_cwd_empty = emit_jcc_ph(buf, cond_je())
+    emit_lea_rm(buf, reg_rcx(), reg_rbx(), 2)
+    emit_shl_ri(buf, reg_rcx(), 1)
+    emit_call_rt(buf, ctx, "rt_alloc")
+    emit_mov_rr(buf, reg_rsi(), reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_mov_rr(buf, reg_rdx(), reg_rsi())
+    emit_call_iat(buf, ctx, "iat_getcurdirw")
+    emit_mov_rr(buf, reg_rcx(), reg_rsi())
+    emit_call_rt(buf, ctx, "rt_utf16_to_str")
+    emit_mov_rr(buf, reg_rbx(), reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_rsi())
+    emit_call_rt(buf, ctx, "rt_free")
+    emit_mov_rr(buf, reg_rax(), reg_rbx())
+    var jmp_cwd_d = emit_jmp_ph(buf)
+    patch_here(buf, jz_cwd_empty)
+    emit_load_cstr(buf, ctx, reg_rcx(), "")
+    emit_xor_rr(buf, reg_rdx(), reg_rdx())
+    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    patch_here(buf, jmp_cwd_d)
+    rt_end(buf, f_cwd)
+
+    // -------------------------------------------------------------
+    // 9. rt_chdir(rcx = path_str) -> rax = bool (6/2)
+    // -------------------------------------------------------------
+    var f_chd = rt_begin(buf, ctx, "rt_chdir", [reg_rbx(), reg_rsi()], 32)
+    emit_call_rt(buf, ctx, "rt_utf8_to_utf16")
+    emit_mov_rr(buf, reg_rbx(), reg_rax())
+    emit_test_rr(buf, reg_rbx(), reg_rbx())
+    var jz_chd_f = emit_jcc_ph(buf, cond_je())
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_call_iat(buf, ctx, "iat_setcurdirw")
+    emit_mov_r32r32(buf, reg_rsi(), reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_call_rt(buf, ctx, "rt_free")
+    emit_test_rr(buf, reg_rsi(), reg_rsi())
+    emit_setcc_al(buf, set_ne())
+    emit_movzx_rax_al(buf)
+    emit_shl_ri(buf, reg_rax(), 2)
+    emit_or_ri(buf, reg_rax(), 2)
+    var jmp_chd_d = emit_jmp_ph(buf)
+    patch_here(buf, jz_chd_f)
+    emit_mov_ri32(buf, reg_rax(), 2)
+    patch_here(buf, jmp_chd_d)
+    rt_end(buf, f_chd)
+
+    // -------------------------------------------------------------
+    // 10. rt_mkdir(rcx = path_str) -> rax = bool (6/2)
+    // -------------------------------------------------------------
+    var f_mkd = rt_begin(buf, ctx, "rt_mkdir", [reg_rbx(), reg_rsi()], 32)
+    emit_call_rt(buf, ctx, "rt_utf8_to_utf16")
+    emit_mov_rr(buf, reg_rbx(), reg_rax())
+    emit_test_rr(buf, reg_rbx(), reg_rbx())
+    var jz_mkd_f = emit_jcc_ph(buf, cond_je())
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_xor_rr(buf, reg_rdx(), reg_rdx())
+    emit_call_iat(buf, ctx, "iat_createdirw")
+    emit_mov_r32r32(buf, reg_rsi(), reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_call_rt(buf, ctx, "rt_free")
+    emit_test_rr(buf, reg_rsi(), reg_rsi())
+    emit_setcc_al(buf, set_ne())
+    emit_movzx_rax_al(buf)
+    emit_shl_ri(buf, reg_rax(), 2)
+    emit_or_ri(buf, reg_rax(), 2)
+    var jmp_mkd_d = emit_jmp_ph(buf)
+    patch_here(buf, jz_mkd_f)
+    emit_mov_ri32(buf, reg_rax(), 2)
+    patch_here(buf, jmp_mkd_d)
+    rt_end(buf, f_mkd)
+
+    // -------------------------------------------------------------
+    // 11. rt_list_dir(rcx = path_str) -> rax = GranList* de GranStr* (hors "." et "..")
+    // -------------------------------------------------------------
+    var f_ldr = rt_begin(buf, ctx, "rt_list_dir", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 48)
+    emit_call_rt(buf, ctx, "rt_utf8_to_utf16")
+    emit_mov_rr(buf, reg_rbx(), reg_rax()) // wpath (a +4 wchars de marge !)
+    emit_mov_ri32(buf, reg_rcx(), 8)
+    emit_call_rt(buf, ctx, "rt_list_new")
+    emit_mov_rr(buf, reg_r14(), reg_rax()) // result list
+    emit_test_rr(buf, reg_rbx(), reg_rbx())
+    var jz_ldr_ret = emit_jcc_ph(buf, cond_je())
+    // Trouver longueur WCHAR L dans rsi
+    emit_xor_rr(buf, reg_rsi(), reg_rsi())
+    var ldr_len = buf.length()
+    emit_movzx_r_mw_idx(buf, reg_rax(), reg_rbx(), reg_rsi(), 1, 0)
+    emit_test_rr(buf, reg_rax(), reg_rax())
+    var jz_ldr_len_d = emit_jcc_ph(buf, cond_je())
+    emit_inc_r(buf, reg_rsi())
+    emit_jmp_to(buf, ldr_len)
+    patch_here(buf, jz_ldr_len_d)
+    // Si L > 0 et dernier wchar ni '\\' (92) ni '/' (47) -> ajouter '\\'
+    emit_test_rr(buf, reg_rsi(), reg_rsi())
+    var jz_ldr_star = emit_jcc_ph(buf, cond_je())
+    emit_movzx_r_mw_idx(buf, reg_rax(), reg_rbx(), reg_rsi(), 1, -2)
+    emit_cmp_ri(buf, reg_rax(), 92)
+    var je_ldr_star = emit_jcc_ph(buf, cond_je())
+    emit_cmp_ri(buf, reg_rax(), 47)
+    var je_ldr_star2 = emit_jcc_ph(buf, cond_je())
+    emit_mov_m16i_idx(buf, reg_rbx(), reg_rsi(), 1, 0, 92) // '\\'
+    emit_inc_r(buf, reg_rsi())
+    patch_here(buf, jz_ldr_star)
+    patch_here(buf, je_ldr_star)
+    patch_here(buf, je_ldr_star2)
+    emit_mov_m16i_idx(buf, reg_rbx(), reg_rsi(), 1, 0, 42) // '*'
+    emit_mov_m16i_idx(buf, reg_rbx(), reg_rsi(), 1, 2, 0)  // '\0'
+
+    // Allouer WIN32_FIND_DATAW (592 octets, cFileName a offset 44)
+    emit_mov_ri32(buf, reg_rcx(), 592)
+    emit_call_rt(buf, ctx, "rt_alloc")
+    emit_mov_rr(buf, reg_rdi(), reg_rax()) // fdata
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_mov_rr(buf, reg_rdx(), reg_rdi())
+    emit_call_iat(buf, ctx, "iat_findfirstw")
+    emit_mov_rr(buf, reg_rsi(), reg_rax()) // hFind
+    emit_cmp_ri(buf, reg_rsi(), -1)
+    var je_ldr_nofind = emit_jcc_ph(buf, cond_je())
+
+    var ldr_loop = buf.length()
+    // Ignorer "." et ".." dans [rdi + 44]
+    emit_movzx_r_mw(buf, reg_rax(), reg_rdi(), 44)
+    emit_cmp_ri(buf, reg_rax(), 46) // '.'
+    var jne_ldr_keep = emit_jcc_ph(buf, cond_jne())
+    emit_movzx_r_mw(buf, reg_rax(), reg_rdi(), 46)
+    emit_test_rr(buf, reg_rax(), reg_rax())
+    var jz_ldr_skip = emit_jcc_ph(buf, cond_je()) // "."
+    emit_cmp_ri(buf, reg_rax(), 46)
+    var jne_ldr_keep2 = emit_jcc_ph(buf, cond_jne())
+    emit_movzx_r_mw(buf, reg_rax(), reg_rdi(), 48)
+    emit_test_rr(buf, reg_rax(), reg_rax())
+    var jz_ldr_skip2 = emit_jcc_ph(buf, cond_je()) // ".."
+
+    patch_here(buf, jne_ldr_keep)
+    patch_here(buf, jne_ldr_keep2)
+    emit_lea_rm(buf, reg_rcx(), reg_rdi(), 44)
+    emit_call_rt(buf, ctx, "rt_utf16_to_str")
+    emit_mov_mr(buf, reg_rsp(), 32, reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_r14())
+    emit_mov_rr(buf, reg_rdx(), reg_rax())
+    emit_call_rt(buf, ctx, "rt_list_push_raw")
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 32)
+    emit_call_rt(buf, ctx, "rt_release")
+
+    patch_here(buf, jz_ldr_skip)
+    patch_here(buf, jz_ldr_skip2)
+    emit_mov_rr(buf, reg_rcx(), reg_rsi())
+    emit_mov_rr(buf, reg_rdx(), reg_rdi())
+    emit_call_iat(buf, ctx, "iat_findnextw")
+    emit_test_r32r32(buf, reg_rax(), reg_rax())
+    emit_jcc_to(buf, cond_jne(), ldr_loop)
+
+    emit_mov_rr(buf, reg_rcx(), reg_rsi())
+    emit_call_iat(buf, ctx, "iat_findclose")
+    patch_here(buf, je_ldr_nofind)
+    emit_mov_rr(buf, reg_rcx(), reg_rdi())
+    emit_call_rt(buf, ctx, "rt_free")
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_call_rt(buf, ctx, "rt_free")
+    patch_here(buf, jz_ldr_ret)
+    emit_mov_rr(buf, reg_rax(), reg_r14())
+    rt_end(buf, f_ldr)
+
+    // -------------------------------------------------------------
+    // 12. rt_exec(rcx = cmd_str) -> rax = GranDict { "code", "stdout", "stderr" }
+    // Capture stdout+stderr sans deadlock (PeekNamedPipe + WaitForSingleObject)
+    // Layout pile [rsp + ...]:
+    //   [0..31]   shadow space
+    //   [32..79]  stack args (CreateProcessW en utilise jusqu'a [rsp+72])
+    //   [88..111] SECURITY_ATTRIBUTES (24o)
+    //   [112]     hOutRead (8o)
+    //   [120]     hOutWrite (8o)
+    //   [128]     hErrRead (8o)
+    //   [136]     hErrWrite (8o)
+    //   [144..167] PROCESS_INFORMATION (24o)
+    //   [168..271] STARTUPINFOW (104o)
+    //   [272..295] out_buf { ptr, len, cap } (24o)
+    //   [296..319] err_buf { ptr, len, cap } (24o)
+    //   [320]     dwAvail / dwRead / dwExitCode (8o)
+    //   [328]     chunk_ptr (4096o) (8o)
+    //   [336]     got_data_flag (8o)
+    //   [344]     final_drain_flag (8o)
+    // -------------------------------------------------------------
+    var f_ex = rt_begin(buf, ctx, "rt_exec", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 368)
+    emit_call_rt(buf, ctx, "rt_utf8_to_utf16")
+    emit_mov_rr(buf, reg_rbx(), reg_rax()) // wcmd
+    // Initialiser out_buf, err_buf, handles, chunk_ptr
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    emit_mov_mr(buf, reg_rsp(), 112, reg_rax())
+    emit_mov_mr(buf, reg_rsp(), 120, reg_rax())
+    emit_mov_mr(buf, reg_rsp(), 128, reg_rax())
+    emit_mov_mr(buf, reg_rsp(), 136, reg_rax())
+    emit_mov_mr(buf, reg_rsp(), 272, reg_rax())
+    emit_mov_mr(buf, reg_rsp(), 280, reg_rax())
+    emit_mov_mr(buf, reg_rsp(), 288, reg_rax())
+    emit_mov_mr(buf, reg_rsp(), 296, reg_rax())
+    emit_mov_mr(buf, reg_rsp(), 304, reg_rax())
+    emit_mov_mr(buf, reg_rsp(), 312, reg_rax())
+    emit_mov_ri32(buf, reg_r14(), -1) // exit_code par defaut = -1
+    emit_test_rr(buf, reg_rbx(), reg_rbx())
+    var jz_ex_build = emit_jcc_ph(buf, cond_je())
+
+    // SECURITY_ATTRIBUTES { 24, NULL, TRUE }
+    emit_mov_m32i(buf, reg_rsp(), 88, 24)
+    emit_mov_mi32(buf, reg_rsp(), 96, 0)
+    emit_mov_m32i(buf, reg_rsp(), 104, 1)
+
+    // CreatePipe(&hOutRead, &hOutWrite, &sa, 0)
+    emit_lea_rm(buf, reg_rcx(), reg_rsp(), 112)
+    emit_lea_rm(buf, reg_rdx(), reg_rsp(), 120)
+    emit_lea_rm(buf, reg_r8(), reg_rsp(), 88)
+    emit_xor_rr(buf, reg_r9(), reg_r9())
+    emit_call_iat(buf, ctx, "iat_createpipe")
+    emit_test_r32r32(buf, reg_rax(), reg_rax())
+    var jz_ex_cleanup = emit_jcc_ph(buf, cond_je())
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 112)
+    emit_mov_ri32(buf, reg_rdx(), 1)
+    emit_xor_rr(buf, reg_r8(), reg_r8())
+    emit_call_iat(buf, ctx, "iat_sethandleinfo")
+
+    // CreatePipe(&hErrRead, &hErrWrite, &sa, 0)
+    emit_lea_rm(buf, reg_rcx(), reg_rsp(), 128)
+    emit_lea_rm(buf, reg_rdx(), reg_rsp(), 136)
+    emit_lea_rm(buf, reg_r8(), reg_rsp(), 88)
+    emit_xor_rr(buf, reg_r9(), reg_r9())
+    emit_call_iat(buf, ctx, "iat_createpipe")
+    emit_test_r32r32(buf, reg_rax(), reg_rax())
+    var jz_ex_cleanup2 = emit_jcc_ph(buf, cond_je())
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 128)
+    emit_mov_ri32(buf, reg_rdx(), 1)
+    emit_xor_rr(buf, reg_r8(), reg_r8())
+    emit_call_iat(buf, ctx, "iat_sethandleinfo")
+
+    // Zero-init PROCESS_INFORMATION (24o) + STARTUPINFOW (104o) = 128 octets a [rsp+144]
+    emit_lea_rm(buf, reg_rdi(), reg_rsp(), 144)
+    emit_mov_ri32(buf, reg_rcx(), 128)
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    emit_rep_stosb(buf)
+    // STARTUPINFOW : cb=104, dwFlags=0x100 (STARTF_USESTDHANDLES), hStdIn/Out/Err
+    emit_mov_m32i(buf, reg_rsp(), 168, 104)
+    emit_mov_m32i(buf, reg_rsp(), 228, 256) // 168 + 60 = 228
+    emit_mov_ri32(buf, reg_rcx(), -10)
+    emit_call_iat(buf, ctx, "iat_std")
+    emit_mov_mr(buf, reg_rsp(), 248, reg_rax()) // 168 + 80 = hStdInput
+    emit_mov_rm(buf, reg_rax(), reg_rsp(), 120)
+    emit_mov_mr(buf, reg_rsp(), 256, reg_rax()) // 168 + 88 = hStdOutput
+    emit_mov_rm(buf, reg_rax(), reg_rsp(), 136)
+    emit_mov_mr(buf, reg_rsp(), 264, reg_rax()) // 168 + 96 = hStdError
+
+    // CreateProcessW(NULL, wcmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)
+    emit_xor_rr(buf, reg_rcx(), reg_rcx())
+    emit_mov_rr(buf, reg_rdx(), reg_rbx())
+    emit_xor_rr(buf, reg_r8(), reg_r8())
+    emit_xor_rr(buf, reg_r9(), reg_r9())
+    emit_mov_mi32(buf, reg_rsp(), 32, 1) // bInheritHandles = TRUE
+    emit_mov_mi32(buf, reg_rsp(), 40, 0) // dwCreationFlags = 0
+    emit_mov_mi32(buf, reg_rsp(), 48, 0) // lpEnvironment = NULL
+    emit_mov_mi32(buf, reg_rsp(), 56, 0) // lpCurrentDirectory = NULL
+    emit_lea_rm(buf, reg_rax(), reg_rsp(), 168)
+    emit_mov_mr(buf, reg_rsp(), 64, reg_rax()) // &si
+    emit_lea_rm(buf, reg_rax(), reg_rsp(), 144)
+    emit_mov_mr(buf, reg_rsp(), 72, reg_rax()) // &pi
+    emit_call_iat(buf, ctx, "iat_createprocw")
+    emit_mov_r32r32(buf, reg_rsi(), reg_rax()) // save ok flag
+
+    // Fermer les extremites ecriture dans le parent (indispensable pour EOF !)
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 120)
+    emit_call_iat(buf, ctx, "iat_closehandle")
+    emit_mov_mi32(buf, reg_rsp(), 120, 0)
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 136)
+    emit_call_iat(buf, ctx, "iat_closehandle")
+    emit_mov_mi32(buf, reg_rsp(), 136, 0)
+
+    emit_test_rr(buf, reg_rsi(), reg_rsi())
+    var jz_ex_cleanup3 = emit_jcc_ph(buf, cond_je())
+
+    // Allouer chunk 4096 octets pour drainer stdout et stderr
+    emit_mov_ri32(buf, reg_rcx(), 4096)
+    emit_call_rt(buf, ctx, "rt_alloc")
+    emit_mov_mr(buf, reg_rsp(), 328, reg_rax())
+    emit_mov_mi32(buf, reg_rsp(), 344, 0) // final_drain = 0
+
+    var ex_drain_loop = buf.length()
+    emit_mov_mi32(buf, reg_rsp(), 336, 0) // got_data = 0
+
+    // 1. Verifier/lire stdout via PeekNamedPipe
+    emit_mov_m32i(buf, reg_rsp(), 320, 0)
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 112) // hOutRead
+    emit_xor_rr(buf, reg_rdx(), reg_rdx())
+    emit_xor_rr(buf, reg_r8(), reg_r8())
+    emit_xor_rr(buf, reg_r9(), reg_r9())
+    emit_lea_rm(buf, reg_rax(), reg_rsp(), 320)
+    emit_mov_mr(buf, reg_rsp(), 32, reg_rax())
+    emit_mov_mi32(buf, reg_rsp(), 40, 0)
+    emit_call_iat(buf, ctx, "iat_peekpipe")
+    emit_test_r32r32(buf, reg_rax(), reg_rax())
+    var jz_ex_no_out = emit_jcc_ph(buf, cond_je())
+    emit_mov_r32m(buf, reg_r8(), reg_rsp(), 320)
+    emit_test_rr(buf, reg_r8(), reg_r8())
+    var jz_ex_no_out2 = emit_jcc_ph(buf, cond_je())
+    emit_cmp_ri(buf, reg_r8(), 4096)
+    var jle_ex_ocap = emit_jcc_ph(buf, cond_jle())
+    emit_mov_ri32(buf, reg_r8(), 4096)
+    patch_here(buf, jle_ex_ocap)
+    emit_mov_m32i(buf, reg_rsp(), 320, 0)
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 112)
+    emit_mov_rm(buf, reg_rdx(), reg_rsp(), 328)
+    emit_lea_rm(buf, reg_r9(), reg_rsp(), 320)
+    emit_mov_mi32(buf, reg_rsp(), 32, 0)
+    emit_call_iat(buf, ctx, "iat_readfile")
+    emit_test_r32r32(buf, reg_rax(), reg_rax())
+    var jz_ex_no_out3 = emit_jcc_ph(buf, cond_je())
+    emit_mov_r32m(buf, reg_r8(), reg_rsp(), 320)
+    emit_test_rr(buf, reg_r8(), reg_r8())
+    var jz_ex_no_out4 = emit_jcc_ph(buf, cond_je())
+    emit_lea_rm(buf, reg_rcx(), reg_rsp(), 272) // out_buf
+    emit_mov_rm(buf, reg_rdx(), reg_rsp(), 328)
+    emit_call_rt(buf, ctx, "rt_rawbuf_append")
+    emit_mov_mi32(buf, reg_rsp(), 336, 1)
+    patch_here(buf, jz_ex_no_out)
+    patch_here(buf, jz_ex_no_out2)
+    patch_here(buf, jz_ex_no_out3)
+    patch_here(buf, jz_ex_no_out4)
+
+    // 2. Verifier/lire stderr via PeekNamedPipe
+    emit_mov_m32i(buf, reg_rsp(), 320, 0)
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 128) // hErrRead
+    emit_xor_rr(buf, reg_rdx(), reg_rdx())
+    emit_xor_rr(buf, reg_r8(), reg_r8())
+    emit_xor_rr(buf, reg_r9(), reg_r9())
+    emit_lea_rm(buf, reg_rax(), reg_rsp(), 320)
+    emit_mov_mr(buf, reg_rsp(), 32, reg_rax())
+    emit_mov_mi32(buf, reg_rsp(), 40, 0)
+    emit_call_iat(buf, ctx, "iat_peekpipe")
+    emit_test_r32r32(buf, reg_rax(), reg_rax())
+    var jz_ex_no_err = emit_jcc_ph(buf, cond_je())
+    emit_mov_r32m(buf, reg_r8(), reg_rsp(), 320)
+    emit_test_rr(buf, reg_r8(), reg_r8())
+    var jz_ex_no_err2 = emit_jcc_ph(buf, cond_je())
+    emit_cmp_ri(buf, reg_r8(), 4096)
+    var jle_ex_ecap = emit_jcc_ph(buf, cond_jle())
+    emit_mov_ri32(buf, reg_r8(), 4096)
+    patch_here(buf, jle_ex_ecap)
+    emit_mov_m32i(buf, reg_rsp(), 320, 0)
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 128)
+    emit_mov_rm(buf, reg_rdx(), reg_rsp(), 328)
+    emit_lea_rm(buf, reg_r9(), reg_rsp(), 320)
+    emit_mov_mi32(buf, reg_rsp(), 32, 0)
+    emit_call_iat(buf, ctx, "iat_readfile")
+    emit_test_r32r32(buf, reg_rax(), reg_rax())
+    var jz_ex_no_err3 = emit_jcc_ph(buf, cond_je())
+    emit_mov_r32m(buf, reg_r8(), reg_rsp(), 320)
+    emit_test_rr(buf, reg_r8(), reg_r8())
+    var jz_ex_no_err4 = emit_jcc_ph(buf, cond_je())
+    emit_lea_rm(buf, reg_rcx(), reg_rsp(), 296) // err_buf
+    emit_mov_rm(buf, reg_rdx(), reg_rsp(), 328)
+    emit_call_rt(buf, ctx, "rt_rawbuf_append")
+    emit_mov_mi32(buf, reg_rsp(), 336, 1)
+    patch_here(buf, jz_ex_no_err)
+    patch_here(buf, jz_ex_no_err2)
+    patch_here(buf, jz_ex_no_err3)
+    patch_here(buf, jz_ex_no_err4)
+
+    // Si donnees lues -> continuer immediatement sans attendre
+    emit_cmp_mi(buf, reg_rsp(), 336, 0)
+    emit_jcc_to(buf, cond_jne(), ex_drain_loop)
+    // Si deja en drain final -> termine !
+    emit_cmp_mi(buf, reg_rsp(), 344, 0)
+    var jnz_ex_drained = emit_jcc_ph(buf, cond_jne())
+    // Attendre 5ms sur hProcess ([rsp+144])
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 144)
+    emit_mov_ri32(buf, reg_rdx(), 5)
+    emit_call_iat(buf, ctx, "iat_waitobj")
+    emit_test_r32r32(buf, reg_rax(), reg_rax()) // WAIT_OBJECT_0 == 0
+    emit_jcc_to(buf, cond_jne(), ex_drain_loop)
+    // Processus termine -> faire un dernier drain complet des pipes
+    emit_mov_mi32(buf, reg_rsp(), 344, 1)
+    emit_jmp_to(buf, ex_drain_loop)
+
+    patch_here(buf, jnz_ex_drained)
+    emit_mov_m32i(buf, reg_rsp(), 320, 0)
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 144)
+    emit_lea_rm(buf, reg_rdx(), reg_rsp(), 320)
+    emit_call_iat(buf, ctx, "iat_getexitcode")
+    emit_mov_r32m(buf, reg_r14(), reg_rsp(), 320) // exit code
+    emit_movsxd_rr(buf, reg_r14(), reg_r14())
+
+    // Liberer chunk et fermer hProcess / hThread
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 328)
+    emit_call_rt(buf, ctx, "rt_free")
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 144)
+    emit_call_iat(buf, ctx, "iat_closehandle")
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 152)
+    emit_call_iat(buf, ctx, "iat_closehandle")
+
+    // Cleanup pipes & wcmd
+    patch_here(buf, jz_ex_cleanup)
+    patch_here(buf, jz_ex_cleanup2)
+    patch_here(buf, jz_ex_cleanup3)
+    var hoffs = [112, 120, 128, 136]
+    var hi = 0
+    while hi < 4:
+        emit_mov_rm(buf, reg_rcx(), reg_rsp(), hoffs[hi])
+        emit_test_rr(buf, reg_rcx(), reg_rcx())
+        var jz_clh = emit_jcc_ph(buf, cond_je())
+        emit_call_iat(buf, ctx, "iat_closehandle")
+        patch_here(buf, jz_clh)
+        hi += 1
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_call_rt(buf, ctx, "rt_free")
+
+    // Construire GranDict { "code": r14, "stdout": out_str, "stderr": err_str }
+    patch_here(buf, jz_ex_build)
+    emit_call_rt(buf, ctx, "rt_dict_new")
+    emit_mov_rr(buf, reg_rbx(), reg_rax()) // dict
+
+    // "code"
+    emit_mov_rr(buf, reg_rcx(), reg_r14())
+    emit_call_rt(buf, ctx, "rt_box_i64_safe")
+    emit_mov_rr(buf, reg_r8(), reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_load_immortal_str(buf, ctx, reg_rdx(), "code")
+    emit_call_rt(buf, ctx, "rt_dict_set")
+
+    // "stdout"
+    emit_mov_rm(buf, reg_rsi(), reg_rsp(), 272)
+    emit_mov_rm(buf, reg_rdi(), reg_rsp(), 280)
+    emit_test_rr(buf, reg_rsi(), reg_rsi())
+    var jnz_ex_os = emit_jcc_ph(buf, cond_jne())
+    emit_load_immortal_str(buf, ctx, reg_r8(), "")
+    var jmp_ex_os_d = emit_jmp_ph(buf)
+    patch_here(buf, jnz_ex_os)
+    emit_mov_rr(buf, reg_rcx(), reg_rsi())
+    emit_mov_rr(buf, reg_rdx(), reg_rdi())
+    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_mov_rr(buf, reg_r14(), reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_rsi())
+    emit_call_rt(buf, ctx, "rt_free")
+    emit_mov_rr(buf, reg_r8(), reg_r14())
+    patch_here(buf, jmp_ex_os_d)
+    emit_mov_mr(buf, reg_rsp(), 32, reg_r8())
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_load_immortal_str(buf, ctx, reg_rdx(), "stdout")
+    emit_call_rt(buf, ctx, "rt_dict_set")
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 32)
+    emit_call_rt(buf, ctx, "rt_release")
+
+    // "stderr"
+    emit_mov_rm(buf, reg_rsi(), reg_rsp(), 296)
+    emit_mov_rm(buf, reg_rdi(), reg_rsp(), 304)
+    emit_test_rr(buf, reg_rsi(), reg_rsi())
+    var jnz_ex_es = emit_jcc_ph(buf, cond_jne())
+    emit_load_immortal_str(buf, ctx, reg_r8(), "")
+    var jmp_ex_es_d = emit_jmp_ph(buf)
+    patch_here(buf, jnz_ex_es)
+    emit_mov_rr(buf, reg_rcx(), reg_rsi())
+    emit_mov_rr(buf, reg_rdx(), reg_rdi())
+    emit_call_rt(buf, ctx, "rt_str_from_literal")
+    emit_mov_rr(buf, reg_r14(), reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_rsi())
+    emit_call_rt(buf, ctx, "rt_free")
+    emit_mov_rr(buf, reg_r8(), reg_r14())
+    patch_here(buf, jmp_ex_es_d)
+    emit_mov_mr(buf, reg_rsp(), 32, reg_r8())
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_load_immortal_str(buf, ctx, reg_rdx(), "stderr")
+    emit_call_rt(buf, ctx, "rt_dict_set")
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 32)
+    emit_call_rt(buf, ctx, "rt_release")
+
+    emit_mov_rr(buf, reg_rax(), reg_rbx())
+    rt_end(buf, f_ex)
+
+    // -------------------------------------------------------------
+    // 13. rt_shell(rcx = cmd_str) -> rt_exec("cmd.exe /s /c \"" + cmd_str + "\"")
+    // /s /c preserve intact tous les guillemets internes (chemins avec espaces + redirections)
+    // -------------------------------------------------------------
+    var f_sh = rt_begin(buf, ctx, "rt_shell", [reg_rbx(), reg_rsi(), reg_rdi()], 32)
+    emit_mov_rr(buf, reg_rsi(), reg_rcx())
+    emit_load_immortal_str(buf, ctx, reg_rcx(), "cmd.exe /s /c \"")
+    emit_mov_rr(buf, reg_rdx(), reg_rsi())
+    emit_call_rt(buf, ctx, "rt_str_concat")
+    emit_mov_rr(buf, reg_rbx(), reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_load_immortal_str(buf, ctx, reg_rdx(), "\"")
+    emit_call_rt(buf, ctx, "rt_str_concat")
+    emit_mov_rr(buf, reg_rdi(), reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_call_rt(buf, ctx, "rt_release")
+    emit_mov_rr(buf, reg_rcx(), reg_rdi())
+    emit_call_rt(buf, ctx, "rt_exec")
+    emit_mov_rr(buf, reg_rsi(), reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_rdi())
+    emit_call_rt(buf, ctx, "rt_release")
+    emit_mov_rr(buf, reg_rax(), reg_rsi())
+    rt_end(buf, f_sh)

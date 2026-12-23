@@ -275,6 +275,32 @@ fn emit_movzx_r_mb(buf, dst, base, disp):
     buf.add(182) // 0F B6
     emit_mem_modrm(buf, dst, base, disp)
 
+fn emit_movzx_r_mw(buf, dst, base, disp):
+    emit_rex_rb(buf, 1, dst, base)
+    buf.add(15)
+    buf.add(183) // 0F B7 (movzx r64, word ptr [base+disp])
+    emit_mem_modrm(buf, dst, base, disp)
+
+fn emit_movzx_r_mw_idx(buf, dst, base, index, scale, disp):
+    emit_rex_rxb(buf, 1, dst, index, base)
+    buf.add(15)
+    buf.add(183) // 0F B7
+    emit_idx_modrm(buf, dst, base, index, scale, disp)
+
+fn emit_mov_m16i(buf, base, disp, imm16):
+    buf.add(102) // 0x66 operand-size prefix (16-bit)
+    emit_rex_rb(buf, 0, 0, base)
+    buf.add(199) // 0xC7 /0
+    emit_mem_modrm(buf, 0, base, disp)
+    write_u16(buf, imm16)
+
+fn emit_mov_m16i_idx(buf, base, index, scale, disp, imm16):
+    buf.add(102) // 0x66 operand-size prefix (16-bit)
+    emit_rex_rxb(buf, 0, 0, index, base)
+    buf.add(199) // 0xC7 /0
+    emit_idx_modrm(buf, 0, base, index, scale, disp)
+    write_u16(buf, imm16)
+
 fn emit_mov_mb_r(buf, base, disp, src):
     var r = 0
     if src >= 8: r = 1

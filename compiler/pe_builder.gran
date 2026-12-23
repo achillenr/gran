@@ -25,7 +25,23 @@ fn pe_get_import_specs():
                 ["iat_getfilesize", "GetFileSize"],
                 ["iat_getfileattr", "GetFileAttributesA"],
                 ["iat_deletefile", "DeleteFileA"],
-                ["iat_setconcp", "SetConsoleOutputCP"]
+                ["iat_setconcp", "SetConsoleOutputCP"],
+                ["iat_mb2wc", "MultiByteToWideChar"],
+                ["iat_wc2mb", "WideCharToMultiByte"],
+                ["iat_getenvw", "GetEnvironmentVariableW"],
+                ["iat_setenvw", "SetEnvironmentVariableW"],
+                ["iat_getcurdirw", "GetCurrentDirectoryW"],
+                ["iat_setcurdirw", "SetCurrentDirectoryW"],
+                ["iat_createdirw", "CreateDirectoryW"],
+                ["iat_findfirstw", "FindFirstFileW"],
+                ["iat_findnextw", "FindNextFileW"],
+                ["iat_findclose", "FindClose"],
+                ["iat_createpipe", "CreatePipe"],
+                ["iat_sethandleinfo", "SetHandleInformation"],
+                ["iat_createprocw", "CreateProcessW"],
+                ["iat_waitobj", "WaitForSingleObject"],
+                ["iat_getexitcode", "GetExitCodeProcess"],
+                ["iat_peekpipe", "PeekNamedPipe"]
             ]
         },
         {

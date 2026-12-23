@@ -15,6 +15,7 @@ import "x64_asm.gran"
 import "pe_builder.gran"
 import "rt_core.gran"
 import "rt_containers_sys.gran"
+import "rt_shell.gran"
 import "frontend.gran"
 import "optimizer.gran"
 import "codegen.gran"
@@ -108,6 +109,95 @@ fn stmts_use_gui(stmts):
         i += 1
     return false
 
+fn expr_uses_shell(e):
+    if e == null: return false
+    var k = e["kind"]
+    if k == "CallExpr":
+        if e["callee"]["kind"] == "Identifier":
+            var nm = e["callee"]["name"]
+            if nm == "input" or nm == "stdin_read" or nm == "env_get" or nm == "env_set" or nm == "cwd" or nm == "chdir" or nm == "mkdir" or nm == "list_dir" or nm == "exec" or nm == "shell":
+                return true
+        if expr_uses_shell(e["callee"]): return true
+        var ca = e["args"]
+        var i = 0
+        while i < ca.length():
+            if ca[i]["kind"] == "NamedArg":
+                if expr_uses_shell(ca[i]["val"]): return true
+            else:
+                if expr_uses_shell(ca[i]): return true
+            i += 1
+    elif k == "MethodCall":
+        if expr_uses_shell(e["target"]): return true
+        var ma = e["args"]
+        var i2 = 0
+        while i2 < ma.length():
+            if ma[i2]["kind"] == "NamedArg":
+                if expr_uses_shell(ma[i2]["val"]): return true
+            else:
+                if expr_uses_shell(ma[i2]): return true
+            i2 += 1
+    elif k == "BinaryOp":
+        return expr_uses_shell(e["left"]) or expr_uses_shell(e["right"])
+    elif k == "UnaryOp":
+        return expr_uses_shell(e["operand"])
+    elif k == "IndexExpr":
+        return expr_uses_shell(e["target"]) or expr_uses_shell(e["index"])
+    elif k == "SliceExpr":
+        return expr_uses_shell(e["target"]) or expr_uses_shell(e["start"]) or expr_uses_shell(e["end"])
+    elif k == "MemberExpr":
+        return expr_uses_shell(e["target"])
+    elif k == "ListLiteral":
+        var its = e["items"]
+        var i3 = 0
+        while i3 < its.length():
+            if expr_uses_shell(its[i3]): return true
+            i3 += 1
+    elif k == "DictLiteral":
+        var ents = e["entries"]
+        var i4 = 0
+        while i4 < ents.length():
+            if expr_uses_shell(ents[i4]["key"]) or expr_uses_shell(ents[i4]["val"]): return true
+            i4 += 1
+    return false
+
+fn stmts_use_shell(stmts):
+    if stmts == null: return false
+    var i = 0
+    while i < stmts.length():
+        var st = stmts[i]
+        var k = st["kind"]
+        if k == "VarDecl" or k == "ConstDecl":
+            if expr_uses_shell(st["init"]): return true
+        elif k == "AssignStmt" or k == "CompoundAssignStmt" or k == "MemberAssignStmt":
+            if expr_uses_shell(st["val"]): return true
+        elif k == "IndexAssignStmt":
+            if expr_uses_shell(st["target"]) or expr_uses_shell(st["index"]) or expr_uses_shell(st["val"]): return true
+        elif k == "ReturnStmt" or k == "ExprStmt":
+            if expr_uses_shell(st["expr"]): return true
+        elif k == "PrintStmt":
+            var pa = st["args"]
+            var pi = 0
+            while pi < pa.length():
+                if expr_uses_shell(pa[pi]): return true
+                pi += 1
+        elif k == "IfStmt":
+            if expr_uses_shell(st["cond"]) or stmts_use_shell(st["then"]) or stmts_use_shell(st["else"]): return true
+        elif k == "WhileStmt":
+            if expr_uses_shell(st["cond"]) or stmts_use_shell(st["body"]): return true
+        elif k == "ForInStmt":
+            if expr_uses_shell(st["iter"]) or stmts_use_shell(st["body"]): return true
+        elif k == "FnDecl" or k == "GranMain":
+            if stmts_use_shell(st["body"]): return true
+        elif k == "EntityDecl":
+            var ms = st["methods"]
+            if ms != null:
+                var mi = 0
+                while mi < ms.length():
+                    if stmts_use_shell(ms[mi]["body"]): return true
+                    mi += 1
+        i += 1
+    return false
+
 fn stmts_has_value_return(stmts):
     if stmts == null: return false
     var i = 0
@@ -177,6 +267,7 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
         "loop_depth": 0,
         "loop_scope_depth": 0,
         "uses_gui": stmts_use_gui(stmts),
+        "uses_shell": stmts_use_shell(stmts),
         "has_error": false
     }
 
@@ -273,6 +364,7 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
     // 3. Emettre tout le runtime embarque (core + conteneurs/systeme + table noms d'entites)
     emit_rt_core(code_buf, ctx)
     emit_rt_containers_sys(code_buf, ctx)
+    emit_rt_shell(code_buf, ctx)
     emit_entity_type_name_helper(code_buf, ctx)
 
     // 4. Compiler toutes les fonctions utilisateur (FnDecl + methodes)

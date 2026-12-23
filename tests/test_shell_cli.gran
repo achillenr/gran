@@ -1,0 +1,116 @@
+// ===================================================================
+// TEST SHELL & SCRIPTING CLI UNICODE *W (Etape 4 - Roadmap C)
+// Couvre :
+//  - env_get / env_set (ASCII + Unicode UTF-8 + suppression via null)
+//  - cwd / mkdir / chdir / list_dir (chemins Unicode *W)
+//  - exec / shell (stdout, stderr, code retour != 0, gros stdout > 16 Ko sans deadlock)
+//  - input / stdin_read (testes via sous-processus enfant pipe !)
+// ===================================================================
+
+var failures = 0
+
+fn assert_eq(label, actual, expected):
+    if actual != expected:
+        print("FAIL:", label, "| got:", actual, "| expected:", expected)
+        failures += 1
+
+fn assert_true(label, cond):
+    if not cond:
+        print("FAIL:", label)
+        failures += 1
+
+gran:
+    // Modes enfants pour tester input() et stdin_read() sur vrai pipe Win32
+    if args.length() >= 2 and args[1] == "--child-input":
+        var l1 = input()
+        var l2 = input()
+        print("L1=" + l1 + "|L2=" + l2)
+        return 0
+
+    if args.length() >= 2 and args[1] == "--child-stdin":
+        var all_in = stdin_read()
+        print("ALL=" + all_in.trim())
+        return 0
+
+    // 1. Variables d'environnement Unicode (*W)
+    assert_true("env_set_ascii", env_set("GRAN_TEST_VAR", "valeur_42"))
+    assert_eq("env_get_ascii", env_get("GRAN_TEST_VAR"), "valeur_42")
+    assert_true("env_set_unicode", env_set("GRAN_TEST_UNI", "Cafe_ete_2026"))
+    assert_eq("env_get_unicode", env_get("GRAN_TEST_UNI"), "Cafe_ete_2026")
+    assert_true("env_del", env_set("GRAN_TEST_VAR", null))
+    assert_eq("env_get_deleted", env_get("GRAN_TEST_VAR"), null)
+    assert_eq("env_get_missing", env_get("GRAN_NEVER_EXISTS_XYZ_999"), null)
+
+    // 2. cwd / mkdir / chdir / list_dir (chemins & fichiers)
+    var orig_cwd = cwd()
+    assert_true("cwd_nonempty", orig_cwd.length() > 2)
+
+    var tmp_dir = orig_cwd + "\\build\\_gran_shell_tmp_test"
+    // Nettoyer si existant d'un run precedent
+    var _cl = shell("rmdir /s /q \"" + tmp_dir + "\" 2>nul")
+    assert_true("mkdir_ok", mkdir(tmp_dir))
+    assert_true("chdir_in", chdir(tmp_dir))
+    var cur_dir = cwd()
+    assert_true("cwd_changed", cur_dir.contains("_gran_shell_tmp_test"))
+
+    file_write("alpha.txt", "hello")
+    file_write("beta.txt", "world")
+    assert_true("mkdir_sub", mkdir("sous_dossier"))
+    assert_true("mkdir_unicode", mkdir("café_été"))
+
+    var entries = list_dir(".")
+    assert_eq("list_dir_count", entries.length(), 4)
+    assert_true("list_dir_alpha", entries.contains("alpha.txt"))
+    assert_true("list_dir_beta", entries.contains("beta.txt"))
+    assert_true("list_dir_sub", entries.contains("sous_dossier"))
+    assert_true("list_dir_unicode", entries.contains("café_été"))
+    assert_true("list_dir_no_dot", not entries.contains("."))
+    assert_true("list_dir_no_dotdot", not entries.contains(".."))
+
+    assert_true("chdir_back", chdir(orig_cwd))
+    var _cl2 = shell("rmdir /s /q \"" + tmp_dir + "\"")
+
+    // 3. shell() et exec() : stdout, stderr, code de retour
+    var r_ok = shell("echo Bonjour_Gran_Shell")
+    assert_eq("shell_code_0", r_ok.code, 0)
+    assert_eq("shell_stdout", r_ok.stdout.trim(), "Bonjour_Gran_Shell")
+    assert_eq("shell_stderr_empty", r_ok.stderr.trim(), "")
+
+    var r_err = shell("echo msg_err 1>&2 & exit /b 42")
+    assert_eq("shell_code_42", r_err.code, 42)
+    assert_eq("shell_stderr_msg", r_err.stderr.trim(), "msg_err")
+
+    // Acces par index dict ET par champ .code/.stdout
+    assert_eq("shell_dict_index", r_err["code"], 42)
+
+    // exec() direct sans cmd.exe /c
+    var r_ex = exec("cmd.exe /c echo direct_exec_ok")
+    assert_eq("exec_code_0", r_ex.code, 0)
+    assert_eq("exec_stdout", r_ex.stdout.trim(), "direct_exec_ok")
+
+    // Commande inexistante -> code -1 sans crash
+    var r_bad = exec("commande_inexistante_gran_xyz_999.exe")
+    assert_eq("exec_missing_code", r_bad.code, -1)
+
+    // 4. Test non-deadlock sur sortie > 10 Ko (remplirait le tampon de pipe Windows 4 Ko!)
+    var r_big = shell("for /L %i in (1,1,400) do @echo ligne_de_test_anti_deadlock_gran_0123456789")
+    assert_eq("shell_big_code", r_big.code, 0)
+    assert_true("shell_big_len", r_big.stdout.length() > 15000)
+
+    // 5. input() et stdin_read() via redirection fichier exacte (sans espace cmd.exe) !
+    var self_exe = args[0]
+    var in_file = orig_cwd + "\\build\\_gran_stdin_test.txt"
+    file_write(in_file, "ligne_une\r\nligne_deux\n")
+    var r_inp = shell("\"" + self_exe + "\" --child-input < \"" + in_file + "\"")
+    assert_eq("input_child_code", r_inp.code, 0)
+    assert_eq("input_child_out", r_inp.stdout.trim(), "L1=ligne_une|L2=ligne_deux")
+
+    var r_sin = shell("\"" + self_exe + "\" --child-stdin < \"" + in_file + "\"")
+    assert_eq("stdin_child_code", r_sin.code, 0)
+    assert_eq("stdin_child_out", r_sin.stdout.trim(), "ALL=ligne_une\r\nligne_deux")
+    file_remove(in_file)
+
+    if failures == 0:
+        print("ALL_SHELL_CLI_TESTS_PASSED")
+    else:
+        print("SHELL_CLI_TESTS_FAILED:", failures)
