@@ -1,0 +1,139 @@
+// ===================================================================
+// TEST V2.2 EDGE CASES & REGRESSIONS (Phase 1 Boost)
+// Reproduit et verifie les 5 bugs subtils corriges :
+//  1. Overflow int48 -> float sur variable typee `: int` suivi de `<`/`>`/`==`
+//  2. Copie d'une stack_struct vers variable echappante (auto-boxing) + shadowing bidirectionnel
+//  3. TCO desactive en presence de `defer` (ordre LIFO strict 0,1,2,3 !)
+//  4. Buffers contigus : taille 0 / negative, fill sur vide, for..in sur bytes/i64[]/f64[]
+//  5. Propagation `?` avec Err(chaine_dynamique) + defer + match imbrique (stress ARC)
+// ===================================================================
+
+var failures = 0
+var defer_trace = []
+
+fn assert_eq(label, actual, expected):
+    if actual != expected:
+        print("FAIL:", label, "| got:", actual, "| expected:", expected)
+        failures += 1
+
+fn assert_true(label, cond):
+    if not cond:
+        print("FAIL:", label)
+        failures += 1
+
+struct Vec2 { x: float, y: float }
+
+// Bug #1 : overflow int48 -> float sur variable typee `: int` puis comparaison `<`/`>`
+fn test_typed_int_overflow_cmp() -> int:
+    let mut big: int = 100_000_000_000_000
+    big = big + big // 2e14 -> auto-promu en float IEEE-754 !
+    let mut ok_count: int = 0
+    if big > 0: ok_count += 1
+    if not (big < 0): ok_count += 1
+    let mut neg_big: int = -100_000_000_000_000
+    neg_big = neg_big + neg_big // -2e14 -> float negatif !
+    if neg_big < 0: ok_count += 1
+    if not (neg_big > 0): ok_count += 1
+    if neg_big < big: ok_count += 1
+    return ok_count
+
+// Bug #2 : stack_struct -> copie dans variable echappante + shadowing bidirectionnel
+fn accept_vec(v: Vec2) -> float:
+    return v.x + v.y
+
+fn test_stack_struct_autobox_and_shadow() -> float:
+    // 2a. stack_struct non-echappant copie dans une variable echappante -> auto-boxing + copie valeur !
+    let mut p: Vec2 = Vec2(3.0, 4.0)
+    let q = p
+    p.x = 100.0
+    let r1 = accept_vec(q) // 7.0 (q est une copie independante !)
+    let r2 = p.x + p.y     // 104.0
+
+    // 2b. Shadowing bidirectionnel (int <-> struct tas & pile) sans UAF/double-free !
+    let mut s_val: float = 0.0
+    let mut x: int = 10
+    if true:
+        let x: Vec2 = Vec2(1.5, 2.5)
+        s_val = x.x + x.y // 4.0
+        if true:
+            let x: string = "ombre_" + str(42)
+            s_val = s_val + float(x.length()) // +8.0 -> 12.0
+    return r1 + r2 + s_val + float(x) // 7 + 104 + 12 + 10 = 133.0
+
+// Bug #3 : TCO + defer -> l'ordre LIFO doit etre 0,1,2,3 (et non 3,2,1,0 !)
+fn countdown_with_defer(n: int) -> int:
+    defer defer_trace.add(str(n))
+    if n <= 0:
+        return 0
+    return countdown_with_defer(n - 1)
+
+// Bug #5 : '?' + Err(chaine dynamique) + defer sur 2000 appels (stress ARC zero fuite/UAF)
+fn make_dyn_err(k: int) -> Result:
+    if (k % 2) == 0:
+        return Err("err_dyn_" + str(k))
+    return Ok(k * 3)
+
+fn propagate_dyn(k: int) -> Result:
+    defer:
+        let _tmp = "cleanup_" + str(k)
+    let v = make_dyn_err(k)?
+    return Ok(v + 1)
+
+gran:
+    // 1. Overflow int48 -> float sur `: int`
+    assert_eq("typed_int_ovf_cmp", test_typed_int_overflow_cmp(), 5)
+
+    // 2. Stack struct autobox + shadowing
+    assert_eq("stack_struct_shadow", test_stack_struct_autobox_and_shadow(), 133.0)
+
+    // 3. TCO + defer LIFO
+    defer_trace = []
+    assert_eq("tco_defer_ret", countdown_with_defer(3), 0)
+    assert_eq("tco_defer_order", defer_trace.join(","), "0,1,2,3")
+
+    // 4. Buffers contigus edge cases + for..in
+    let b0: bytes = bytes(0)
+    let bneg: bytes = bytes(-10)
+    assert_eq("bytes_0_len", b0.length(), 0)
+    assert_eq("bytes_neg_len", bneg.length(), 0)
+    b0.fill(42)
+    assert_eq("bytes_0_get", b0[0], null)
+
+    let bf: f64[] = f64_buf(4)
+    bf[0] = 1.0
+    bf[1] = 2.0
+    bf[2] = 3.0
+    bf[3] = 4.0
+    let mut fsum: float = 0.0
+    for fv in bf:
+        fsum += fv
+    assert_eq("for_in_f64_buf", fsum, 10.0)
+
+    let bb: bytes = bytes(3)
+    bb[0] = 10
+    bb[1] = 20
+    bb[2] = 30
+    let mut bsum: int = 0
+    for bv in bb:
+        bsum += bv
+    assert_eq("for_in_bytes", bsum, 60)
+
+    let missing_b: bytes = file_read_bytes("fichier_binaire_inexistant_xyz.bin")
+    assert_eq("read_missing_bytes_len", missing_b.length(), 0)
+
+    // 5. Stress ARC '?' + Err(chaine dynamique) + match
+    let mut ok_sum: int = 0
+    let mut err_cnt: int = 0
+    let mut i: int = 0
+    while i < 2000:
+        match propagate_dyn(i):
+            Ok(v) => ok_sum += v
+            Err(msg) => err_cnt += msg.length()
+        i += 1
+    assert_eq("try_stress_ok", ok_sum, 3001000)
+    assert_true("try_stress_err", err_cnt > 10000)
+
+    if failures == 0:
+        print("ALL_V22_EDGE_CASES_PASSED")
+    else:
+        print("V22_EDGE_CASES_FAILED:", failures)

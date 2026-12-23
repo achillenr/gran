@@ -376,8 +376,16 @@ fn tc_check_stmts(stmts, scopes, tc, in_fn, expected_ret):
             tc_infer_expr(st["val"], scopes, tc, in_fn)
 
         elif k == "CompoundAssignStmt":
-            tc_infer_expr(st["target"], scopes, tc, in_fn)
-            tc_infer_expr(st["val"], scopes, tc, in_fn)
+            var ctgt = st["target"]
+            var ctt = tc_infer_expr(ctgt, scopes, tc, in_fn)
+            var cvt = tc_infer_expr(st["val"], scopes, tc, in_fn)
+            var cop = st["op"]
+            if ctt == "int" and cvt != "any" and cvt != "int":
+                tc_error(tc, ln, "Assignation composee '" + cop + "=' sur 'int' incompatible avec '" + cvt + "'")
+            elif ctt == "float" and cvt != "any" and cvt != "float" and cvt != "int":
+                tc_error(tc, ln, "Assignation composee '" + cop + "=' sur 'float' incompatible avec '" + cvt + "'")
+            elif ctt == "bool":
+                tc_error(tc, ln, "Assignation composee '" + cop + "=' interdite sur 'bool'")
 
         elif k == "ReturnStmt":
             var rt = "void"

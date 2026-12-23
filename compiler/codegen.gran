@@ -224,6 +224,10 @@ fn env_declare_local(env, name, is_const, vtype, ln, ctx):
         cg_error(ctx, "Erreur [Ligne " + str(ln) + "] : Redeclaration de la variable '" + name + "' dans la meme portee")
         return null
     frame["declared"][name] = true
+    if env["stack_structs"] != null and env["stack_structs"][name] != null:
+        frame["saved_sstructs"][name] = env["stack_structs"][name]
+        frame["sstruct_names"].add(name)
+        env["stack_structs"].remove(name)
     if env["locals"][name] != null:
         frame["had_local"][name] = true
         frame["saved_locals"][name] = env["locals"][name]
@@ -256,6 +260,8 @@ fn env_declare_local(env, name, is_const, vtype, ln, ctx):
         env["var_types"][name] = vtype
     else:
         env["var_types"].remove(name)
+    if env["static_types"] != null:
+        env["static_types"].remove(name)
     var binding = { "name": name, "reg": b_reg, "slot": b_slot, "is_scalar": false }
     frame["vars"].add(binding)
     return binding
@@ -1349,6 +1355,22 @@ fn compile_expr(buf, expr, env, ctx):
             emit_xor_rr(buf, reg_rdx(), reg_rdx())
             emit_call_rt(buf, ctx, "rt_variant_new")
             return
+        // Si une stack_struct est lue comme valeur premiere classe (ex: copie vers var echappante), auto-boxer !
+        if env["stack_structs"] != null and env["stack_structs"][name] != null:
+            var b_ss = env["stack_structs"][name]
+            var b_ed = ctx["entities"][b_ss["type"]]
+            var b_fc = b_ed["field_count"]
+            emit_mov_ri32(buf, reg_rcx(), 24 + (b_fc * 8))
+            emit_call_rt(buf, ctx, "rt_alloc")
+            emit_mov_mi32(buf, reg_rax(), 0, 1)
+            emit_mov_mi32(buf, reg_rax(), 8, b_ed["id"])
+            emit_mov_mi32(buf, reg_rax(), 16, b_fc)
+            var bfi = 0
+            while bfi < b_fc:
+                emit_mov_rm(buf, reg_r10(), reg_rbp(), -b_ss["slots"][bfi])
+                emit_mov_mr(buf, reg_rax(), 24 + (bfi * 8), reg_r10())
+                bfi += 1
+            return
         var slot = env["locals"][name]
         if slot != null:
             emit_load_local(buf, env, name, reg_rax())
@@ -1464,7 +1486,7 @@ fn compile_expr(buf, expr, env, ctx):
         var left = expr["left"]
         var right = expr["right"]
 
-        // Codegen specialise sans verification de tag si les deux operandes sont statiquement types !
+        // Codegen specialise sur scalaires statiques (garde overflow int48->float 100% sound !)
         var sl_t = cg_static_scalar_type(left, env, ctx)
         var sr_t = cg_static_scalar_type(right, env, ctx)
         if sl_t == "int" and sr_t == "int" and (op == "<" or op == "<=" or op == ">" or op == ">=" or op == "==" or op == "!="):
@@ -1474,7 +1496,9 @@ fn compile_expr(buf, expr, env, ctx):
             compile_expr(buf, right, env, ctx)
             emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_si)
             env_free_temp(env, t_si)
-            emit_cmp_rr(buf, reg_rcx(), reg_rax())
+            emit_mov_rr(buf, reg_rdx(), reg_rax())
+            var jne_si_ovf = emit_jcc_not_both_int(buf, reg_rcx(), reg_rdx(), reg_r10())
+            emit_cmp_rr(buf, reg_rcx(), reg_rdx())
             if op == "<": emit_setcc_al(buf, set_l())
             elif op == "<=": emit_setcc_al(buf, set_le())
             elif op == ">": emit_setcc_al(buf, set_g())
@@ -1484,6 +1508,10 @@ fn compile_expr(buf, expr, env, ctx):
             emit_movzx_rax_al(buf)
             emit_shl_ri(buf, reg_rax(), 2)
             emit_or_ri(buf, reg_rax(), 2)
+            var jmp_si_d = emit_jmp_ph(buf)
+            patch_here(buf, jne_si_ovf)
+            emit_binop_call(buf, op, ctx)
+            patch_here(buf, jmp_si_d)
             return
         if sl_t == "float" and sr_t == "float" and (op == "+" or op == "-" or op == "*" or op == "/"):
             compile_expr(buf, left, env, ctx)
@@ -2492,6 +2520,20 @@ fn compile_stmt(buf, stmt, env, ctx):
                     cg_error(ctx, "Erreur [Ligne " + str(ln) + "] : Redeclaration de la variable '" + name + "' dans la meme portee")
                     return
                 cur_fr_s["declared"][name] = true
+                // Si une locale normale existait dans une portee externe, la masquer proprement !
+                if env["locals"][name] != null:
+                    cur_fr_s["had_local"][name] = true
+                    cur_fr_s["saved_locals"][name] = env["locals"][name]
+                    cur_fr_s["saved_consts"][name] = env["consts"][name]
+                    cur_fr_s["saved_types"][name] = env["var_types"][name]
+                    if env["static_types"] != null:
+                        cur_fr_s["saved_stypes"][name] = env["static_types"][name]
+                    cur_fr_s["saved_regs"][name] = env["reg_vars"][name]
+                    cur_fr_s["vars"].add({ "name": name, "reg": null, "slot": -1, "is_scalar": true })
+                    env["locals"].remove(name)
+                    env["reg_vars"].remove(name)
+                    if env["static_types"] != null:
+                        env["static_types"].remove(name)
                 if env["stack_structs"][name] != null:
                     cur_fr_s["saved_sstructs"][name] = env["stack_structs"][name]
                 cur_fr_s["sstruct_names"].add(name)
@@ -3141,7 +3183,7 @@ fn compile_stmt(buf, stmt, env, ctx):
         emit_mov_mi32(buf, reg_rbp(), -slot_iter, 0)
         emit_mov_mi32(buf, reg_rbp(), -slot_idx, 0)
 
-        // Evaluer iterable (deja OWNED +1!) et valider son type (-5 list, -2 str, -3 dict -> keys)
+        // Evaluer iterable (deja OWNED +1!) et valider son type (-5 list, -2 str, -7..-9 typed bufs, -3 dict -> keys)
         compile_expr(buf, stmt["iter"], env, ctx)
         var fi_nh = emit_jcc_not_heap(buf, reg_rax(), reg_r10())
         emit_mov_rm(buf, reg_r10(), reg_rax(), 8) // type_id
@@ -3149,6 +3191,12 @@ fn compile_stmt(buf, stmt, env, ctx):
         var je_fi_ok1 = emit_jcc_ph(buf, cond_je())
         emit_cmp_ri(buf, reg_r10(), -2)
         var je_fi_ok2 = emit_jcc_ph(buf, cond_je())
+        emit_cmp_ri(buf, reg_r10(), -7)
+        var je_fi_ok3 = emit_jcc_ph(buf, cond_je())
+        emit_cmp_ri(buf, reg_r10(), -8)
+        var je_fi_ok4 = emit_jcc_ph(buf, cond_je())
+        emit_cmp_ri(buf, reg_r10(), -9)
+        var je_fi_ok5 = emit_jcc_ph(buf, cond_je())
         emit_cmp_ri(buf, reg_r10(), -3)
         var jne_fi_invalid = emit_jcc_ph(buf, cond_jne())
         // Dict -> rt_dict_keys + liberer l'ancien dict temp
@@ -3168,6 +3216,9 @@ fn compile_stmt(buf, stmt, env, ctx):
 
         patch_here(buf, je_fi_ok1)
         patch_here(buf, je_fi_ok2)
+        patch_here(buf, je_fi_ok3)
+        patch_here(buf, je_fi_ok4)
+        patch_here(buf, je_fi_ok5)
         patch_here(buf, jmp_fi_store)
         emit_mov_mr(buf, reg_rbp(), -slot_iter, reg_rax())
 
@@ -3257,11 +3308,17 @@ fn compile_stmt(buf, stmt, env, ctx):
             return
 
         // Tail-Call Optimization (TCO) securisee :
+        // - Desactivee si un bloc defer est actif (preserve l'ordre LIFO exact de la pile d'appels !)
         // - Desactivee si une locale/param masque le nom de la fonction (fn f(f): return f(42))
-        // - Utilise des slots RBP (zero shadow space violation)
-        // - Ecrit dans param_bindings concrets et remet a zero les locales scope 0 par descripteur
+        var has_active_defer = false
+        var dsi_tco = 0
+        while dsi_tco < env["scopes"].length():
+            var dfr_tco = env["scopes"][dsi_tco]["defers"]
+            if dfr_tco != null and dfr_tco.length() > 0:
+                has_active_defer = true
+            dsi_tco += 1
         var rexpr = stmt["expr"]
-        if rexpr != null and rexpr["kind"] == "CallExpr" and rexpr["callee"]["kind"] == "Identifier" and rexpr["callee"]["name"] == env["fn_name"] and env["locals"][env["fn_name"]] == null:
+        if (not has_active_defer) and rexpr != null and rexpr["kind"] == "CallExpr" and rexpr["callee"]["kind"] == "Identifier" and rexpr["callee"]["name"] == env["fn_name"] and env["locals"][env["fn_name"]] == null:
             var targs = rexpr["args"]
             var pnames = env["param_names"]
             var pbinds = env["param_bindings"]

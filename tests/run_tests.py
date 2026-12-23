@@ -31,6 +31,7 @@ NATIVE_TESTS = [
     "tests/test_shell_cli.gran",
     "tests/test_rust_features.gran",
     "tests/test_lowlevel_memory.gran",
+    "tests/test_v22_edge_cases.gran",
 ]
 
 CLI_EXAMPLES = [
@@ -72,6 +73,7 @@ NEGATIVE_CASES = [
     ("trait_bound_violation", "struct A { x: int }\ntrait T:\n    fn foo(self) -> int\nfn use_t(t: T) -> int:\n    return t.foo()\ngran:\n    print(use_t(A(1)))\n"),
     ("try_outside_fn", "gran:\n    let x = Some(1)?\n    print(x)\n"),
     ("return_in_defer", "fn f():\n    defer:\n        return 1\ngran:\n    f()\n"),
+    ("compound_assign_type_mismatch", 'gran:\n    let mut x: int = 10\n    x += "bad"\n    print(x)\n'),
 ]
 
 

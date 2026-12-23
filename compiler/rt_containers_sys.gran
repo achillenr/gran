@@ -180,7 +180,8 @@ fn emit_rt_containers_sys(buf, ctx):
     // Layout 40o : [0]=rc, [8]=type_id, [16]=len, [24]=data_ptr, [32]=elem_size
     // -------------------------------------------------------------
     // rt_buf_new(rcx = raw_type_id (-7/-8/-9), rdx = tagged_len) -> rax = GranBuf*
-    var f_bn = rt_begin(buf, ctx, "rt_buf_new", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 32)
+    // Win64 ABI strict : utilise [rsp+32]/[rsp+40] (ZERO push16 sur shadow space !) + garde borne max
+    var f_bn = rt_begin(buf, ctx, "rt_buf_new", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 48)
     emit_mov_rr(buf, reg_rbx(), reg_rcx()) // type_id
     emit_mov_rr(buf, reg_rcx(), reg_rdx())
     emit_call_rt(buf, ctx, "rt_to_int")
@@ -189,6 +190,10 @@ fn emit_rt_containers_sys(buf, ctx):
     var jge_bn_nn = emit_jcc_ph(buf, cond_jge())
     emit_xor_rr(buf, reg_rax(), reg_rax())
     patch_here(buf, jge_bn_nn)
+    emit_cmp_ri(buf, reg_rax(), 134217728) // max 128M elements (previent overflow len*8)
+    var jle_bn_cap = emit_jcc_ph(buf, cond_jle())
+    emit_mov_ri32(buf, reg_rax(), 134217728)
+    patch_here(buf, jle_bn_cap)
     emit_mov_rr(buf, reg_rsi(), reg_rax()) // len
     emit_mov_ri32(buf, reg_r14(), 8) // elem_size = 8 par defaut (-8/-9)
     emit_cmp_ri(buf, reg_rbx(), -7)
@@ -206,16 +211,16 @@ fn emit_rt_containers_sys(buf, ctx):
     var jnz_bn_nz = emit_jcc_ph(buf, cond_jne())
     emit_mov_ri32(buf, reg_rcx(), 1)
     patch_here(buf, jnz_bn_nz)
-    emit_push16(buf, reg_rcx())
+    emit_mov_mr(buf, reg_rsp(), 32, reg_rcx()) // save byte_len hors shadow space !
     emit_call_rt(buf, ctx, "rt_alloc")
-    emit_pop16(buf, reg_rcx())
     emit_mov_mr(buf, reg_rdi(), 24, reg_rax()) // data_ptr
     // Zero-initialiser data_ptr
-    emit_push16(buf, reg_rdi())
+    emit_mov_mr(buf, reg_rsp(), 40, reg_rdi()) // save header
     emit_mov_rr(buf, reg_rdi(), reg_rax())
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 32)
     emit_xor_rr(buf, reg_rax(), reg_rax())
     emit_rep_stosb(buf)
-    emit_pop16(buf, reg_rdi())
+    emit_mov_rm(buf, reg_rdi(), reg_rsp(), 40) // restore header
     emit_mov_mi32(buf, reg_rdi(), 0, 1)         // rc = 1
     emit_mov_mr(buf, reg_rdi(), 8, reg_rbx())   // type_id
     emit_mov_mr(buf, reg_rdi(), 16, reg_rsi())  // len
@@ -333,6 +338,8 @@ fn emit_rt_containers_sys(buf, ctx):
     var jl_bf_end = emit_jcc_ph(buf, cond_jl())
     emit_mov_rr(buf, reg_rbx(), reg_rcx()) // buf
     emit_mov_rr(buf, reg_rsi(), reg_rdx()) // val
+    emit_cmp_mi(buf, reg_rbx(), 16, 0)     // len <= 0 -> no-op
+    var jle_bf_empty = emit_jcc_ph(buf, cond_jle())
     emit_cmp_ri(buf, reg_rax(), -9)
     var je_bf_f64 = emit_jcc_ph(buf, cond_je())
     emit_mov_rr(buf, reg_rcx(), reg_rsi())
@@ -356,6 +363,7 @@ fn emit_rt_containers_sys(buf, ctx):
     patch_jmps(buf, bf_nh)
     patch_here(buf, jg_bf_end)
     patch_here(buf, jl_bf_end)
+    patch_here(buf, jle_bf_empty)
     patch_here(buf, jmp_bf_d1)
     patch_here(buf, jmp_bf_d2)
     emit_xor_rr(buf, reg_rax(), reg_rax())
