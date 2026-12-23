@@ -190,6 +190,13 @@ fn env_pop_scope(buf, env, ctx):
         var si2 = ssn.length() - 1
         while si2 >= 0:
             var sn = ssn[si2]
+            var cur_ss = env["stack_structs"][sn]
+            if cur_ss != null and cur_ss["slots"] != null:
+                var sri = cur_ss["slots"].length() - 1
+                while sri >= 0:
+                    if cur_ss["slots"][sri]["reg"] != null:
+                        env["free_regs"].add(cur_ss["slots"][sri]["reg"])
+                    sri -= 1
             if frame["saved_sstructs"][sn] != null:
                 env["stack_structs"][sn] = frame["saved_sstructs"][sn]
             else:
@@ -286,6 +293,12 @@ fn cg_static_scalar_type(expr, env, ctx):
                 var ft = ed["field_types"][fidx]
                 if ft == "int" or ft == "float" or ft == "bool":
                     return ft
+    if k == "IndexExpr" and expr["target"]["kind"] == "Identifier":
+        var itn = expr["target"]["name"]
+        if env["locals"][itn] != null and env["static_types"] != null:
+            var ibt = env["static_types"][itn]
+            if ibt == "f64[]": return "float"
+            if ibt == "bytes": return "int"
     if k == "Identifier":
         var nm = expr["name"]
         if env["locals"][nm] != null and env["static_types"] != null:
@@ -533,6 +546,19 @@ fn emit_load_pure_arg(buf, expr, dst_reg, env, ctx):
 // Fast-path arguments purs (0 spill, 0 retain/release) + chemin general sans shadow space violation !
 fn emit_win64_call(buf, arg_exprs, target_fn_name, callee_expr, env, ctx):
     var argc = arg_exprs.length()
+
+    // Fast-path : appel direct avec 1 argument scalaire non-pur (ex: fib(n-1)) -> ZERO spill pile !
+    if target_fn_name != null and argc == 1 and is_scalar_expr(arg_exprs[0], ctx):
+        compile_expr(buf, arg_exprs[0], env, ctx)
+        emit_mov_rr(buf, reg_rcx(), reg_rax())
+        var f_off1 = ctx["fn_table"][target_fn_name]
+        if f_off1 != null:
+            emit_call_rel32(buf, f_off1 - (buf.length() + 5))
+        else:
+            var cpos1 = buf.length()
+            emit_call_rel32(buf, 0)
+            ctx["fn_patches"].add([cpos1, target_fn_name])
+        return
 
     // Fast-path : appel direct avec arguments 100% purs (litteraux / variables locales)
     if target_fn_name != null and all_pure_args(arg_exprs, env):
@@ -902,6 +928,49 @@ fn emit_binop_fast(buf, op, ctx):
         patch_here(buf, jmp_df2)
         return
 
+    // Fast-path inline bitwise (&, |, ^, <<, >>) en boucle chaude (ZERO call rt_bit* !)
+    if op == "&" or op == "|" or op == "^":
+        var jne_bni = emit_jcc_not_both_int(buf, reg_rcx(), reg_rdx(), reg_r10())
+        emit_load_int_zero(buf, reg_r10())
+        emit_mov_rr(buf, reg_rax(), reg_rcx())
+        emit_sub_rr(buf, reg_rax(), reg_r10())
+        emit_mov_rr(buf, reg_r11(), reg_rdx())
+        emit_sub_rr(buf, reg_r11(), reg_r10())
+        if op == "&": emit_and_rr(buf, reg_rax(), reg_r11())
+        elif op == "|": emit_or_rr(buf, reg_rax(), reg_r11())
+        else: emit_xor_rr(buf, reg_rax(), reg_r11())
+        emit_shl_ri(buf, reg_rax(), 16)
+        emit_sar_ri(buf, reg_rax(), 16)
+        emit_add_rr(buf, reg_rax(), reg_r10())
+        var jmp_bd = emit_jmp_ph(buf)
+        patch_here(buf, jne_bni)
+        emit_binop_call(buf, op, ctx)
+        patch_here(buf, jmp_bd)
+        return
+
+    if op == "<<" or op == ">>":
+        var jne_sni = emit_jcc_not_both_int(buf, reg_rcx(), reg_rdx(), reg_r10())
+        emit_load_int_zero(buf, reg_r10())
+        emit_mov_rr(buf, reg_r11(), reg_rdx())
+        emit_sub_rr(buf, reg_r11(), reg_r10()) // shift count
+        emit_cmp_ri(buf, reg_r11(), 48)
+        var jae_s_slow = emit_jcc_ph(buf, cond_jae()) // < 0 ou >= 48 -> slow path
+        emit_mov_rr(buf, reg_rax(), reg_rcx())
+        emit_sub_rr(buf, reg_rax(), reg_r10())
+        emit_mov_rr(buf, reg_r8(), reg_rcx()) // save orig rcx au cas ou? non on n'en a plus besoin
+        emit_mov_rr(buf, reg_rcx(), reg_r11())
+        if op == "<<": emit_shl_r_cl(buf, reg_rax())
+        else: emit_sar_r_cl(buf, reg_rax())
+        emit_shl_ri(buf, reg_rax(), 16)
+        emit_sar_ri(buf, reg_rax(), 16)
+        emit_add_rr(buf, reg_rax(), reg_r10())
+        var jmp_sd = emit_jmp_ph(buf)
+        patch_here(buf, jne_sni)
+        patch_here(buf, jae_s_slow)
+        emit_binop_call(buf, op, ctx)
+        patch_here(buf, jmp_sd)
+        return
+
     if op == "<" or op == "<=" or op == ">" or op == ">=" or op == "==" or op == "!=":
         var jne_cni = emit_jcc_not_both_int(buf, reg_rcx(), reg_rdx(), reg_r10())
         emit_cmp_rr(buf, reg_rcx(), reg_rdx())
@@ -929,13 +998,30 @@ fn cmp_inv_cond(op):
     if op == "==": return cond_jne()
     return cond_je() // !=
 
-// Branchement conditionnel fusionne (inline dans boucles chaudes, compact hors boucle) -> liste de patchs FAUX
+// Branchement conditionnel fusionne (inline dans boucles chaudes ou comparaisons typees int) -> liste de patchs FAUX
 fn emit_jump_if_false(buf, cond, env, ctx):
     var false_jmps = []
     if ctx["loop_depth"] <= 0:
         if cond["kind"] == "BinaryOp":
             var op0 = cond["op"]
             if op0 == "<" or op0 == "<=" or op0 == ">" or op0 == ">=" or op0 == "==" or op0 == "!=":
+                // Fast-path fusionne pour comparaisons statiquement typees `int` meme hors boucle (ex: `if n <= 1:`) !
+                var l0 = cond["left"]
+                var r0 = cond["right"]
+                if cg_static_scalar_type(l0, env, ctx) == "int" and cg_static_scalar_type(r0, env, ctx) == "int":
+                    if is_pure_arg(l0, env) and is_pure_arg(r0, env):
+                        emit_load_pure_arg(buf, l0, reg_rcx(), env, ctx)
+                        emit_load_pure_arg(buf, r0, reg_rdx(), env, ctx)
+                        var jne_ti_ovf = emit_jcc_not_both_int(buf, reg_rcx(), reg_rdx(), reg_r10())
+                        emit_cmp_rr(buf, reg_rcx(), reg_rdx())
+                        false_jmps.add(emit_jcc_ph(buf, cmp_inv_cond(op0)))
+                        var jmp_ti_ok = emit_jmp_ph(buf)
+                        patch_here(buf, jne_ti_ovf)
+                        emit_binop_call(buf, op0, ctx)
+                        emit_cmp_ri(buf, reg_rax(), 6)
+                        false_jmps.add(emit_jcc_ph(buf, cond_jne()))
+                        patch_here(buf, jmp_ti_ok)
+                        return false_jmps
                 compile_expr(buf, cond, env, ctx)
                 emit_cmp_ri(buf, reg_rax(), 6)
                 false_jmps.add(emit_jcc_ph(buf, cond_jne()))
@@ -1314,6 +1400,135 @@ fn emit_ffi_call(buf, ef, arg_exprs, ln, env, ctx):
         env_free_temp(env, t_vals[fi])
         fi -= 1
 
+// Helpers SROA pour champs de stack_struct (registre calibre ou slot pile rbp)
+fn emit_load_sfield(buf, b, dst_reg):
+    if b["reg"] != null:
+        if dst_reg != b["reg"]:
+            emit_mov_rr(buf, dst_reg, b["reg"])
+    else:
+        emit_mov_rm(buf, dst_reg, reg_rbp(), -b["slot"])
+
+fn emit_store_sfield(buf, b, src_reg):
+    if b["reg"] != null:
+        if src_reg != b["reg"]:
+            emit_mov_rr(buf, b["reg"], src_reg)
+    else:
+        emit_mov_mr(buf, reg_rbp(), -b["slot"], src_reg)
+
+// Determine si une expression float est une feuille pure (ne touche pas xmm0/r11 !)
+fn is_pure_float_leaf(expr, env, ctx):
+    if expr == null: return false
+    var k = expr["kind"]
+    if k == "LiteralFloat": return true
+    if k == "Identifier" and env["locals"][expr["name"]] != null and env["static_types"] != null:
+        return env["static_types"][expr["name"]] == "float"
+    if k == "MemberExpr" and expr["target"]["kind"] == "Identifier":
+        var tn = expr["target"]["name"]
+        if env["stack_structs"] != null and env["stack_structs"][tn] != null:
+            var ss = env["stack_structs"][tn]
+            var ed = ctx["entities"][ss["type"]]
+            var fidx = ed["field_index"][expr["name"]]
+            if fidx != null and fidx < ed["field_types"].length() and ed["field_types"][fidx] == "float":
+                return true
+    return false
+
+// Charge une feuille float pure (NaN-boxee) en double brut dans xmm_dst (en supposant r11 = dbl_bias !)
+fn emit_load_float_leaf_to_xmm(buf, expr, xmm_dst, env, ctx):
+    var k = expr["kind"]
+    if k == "LiteralFloat":
+        emit_load_float_lit(buf, ctx, reg_rax(), expr["val"])
+    elif k == "Identifier":
+        emit_load_local(buf, env, expr["name"], reg_rax())
+    else:
+        var ss = env["stack_structs"][expr["target"]["name"]]
+        var ed = ctx["entities"][ss["type"]]
+        var fidx = ed["field_index"][expr["name"]]
+        emit_load_sfield(buf, ss["slots"][fidx], reg_rax())
+    emit_sub_rr(buf, reg_rax(), reg_r11())
+    emit_movq_xmm_r(buf, xmm_dst, reg_rax())
+
+// Evaluateur recursif d'arbres d'expressions float 100% unboxed dans XMM0 (ZERO re-box intermediaire, ZERO spill !)
+fn emit_float_tree_to_xmm0(buf, expr, env, ctx):
+    if is_pure_float_leaf(expr, env, ctx):
+        emit_load_dbl_bias(buf, reg_r11())
+        emit_load_float_leaf_to_xmm(buf, expr, xmm0(), env, ctx)
+        return
+    // Lecture directe d'un element f64[] en double brut dans xmm0 (ZERO box + ZERO unbox !)
+    if expr["kind"] == "IndexExpr" and expr["target"]["kind"] == "Identifier":
+        var bt_nm = expr["target"]["name"]
+        if env["locals"][bt_nm] != null and env["static_types"] != null and env["static_types"][bt_nm] == "f64[]" and is_pure_arg(expr["index"], env):
+            emit_load_local(buf, env, bt_nm, reg_rcx())
+            emit_load_pure_arg(buf, expr["index"], reg_rdx(), env, ctx)
+            emit_test_rr(buf, reg_rcx(), reg_rcx())
+            var jz_fx_sl0 = emit_jcc_ph(buf, cond_je())
+            var jne_fx_sl1 = emit_jcc_not_int(buf, reg_rdx(), reg_r10())
+            emit_mov_rr(buf, reg_r8(), reg_rdx())
+            emit_unbox_int(buf, reg_r8(), reg_r10())
+            emit_mov_rm(buf, reg_r9(), reg_rcx(), 16)
+            emit_cmp_rr(buf, reg_r8(), reg_r9())
+            var jae_fx_sl2 = emit_jcc_ph(buf, cond_jae())
+            emit_mov_rm(buf, reg_r9(), reg_rcx(), 24)
+            emit_mov_rm_idx(buf, reg_rax(), reg_r9(), reg_r8(), 3, 0)
+            emit_movq_xmm_r(buf, xmm0(), reg_rax())
+            var jmp_fx_ok = emit_jmp_ph(buf)
+            patch_here(buf, jz_fx_sl0)
+            patch_here(buf, jne_fx_sl1)
+            patch_here(buf, jae_fx_sl2)
+            emit_call_rt(buf, ctx, "rt_index_get")
+            emit_load_dbl_bias(buf, reg_r11())
+            emit_sub_rr(buf, reg_rax(), reg_r11())
+            emit_movq_xmm_r(buf, xmm0(), reg_rax())
+            patch_here(buf, jmp_fx_ok)
+            return
+    if expr["kind"] == "BinaryOp":
+        var op = expr["op"]
+        var lt = cg_static_scalar_type(expr["left"], env, ctx)
+        var rt = cg_static_scalar_type(expr["right"], env, ctx)
+        if lt == "float" and rt == "float" and (op == "+" or op == "-" or op == "*" or op == "/"):
+            // Commutativite (+ / *) : si left est feuille pure et right ne l'est pas (ex: sum + (p.x * p.y) ou sum + buf[i]),
+            // evaluer right d'abord dans xmm0 puis charger left dans xmm1 -> ZERO SPILL PILE !
+            if (op == "+" or op == "*") and is_pure_float_leaf(expr["left"], env, ctx) and (not is_pure_float_leaf(expr["right"], env, ctx)):
+                emit_float_tree_to_xmm0(buf, expr["right"], env, ctx)
+                emit_load_dbl_bias(buf, reg_r11())
+                emit_load_float_leaf_to_xmm(buf, expr["left"], xmm1(), env, ctx)
+                if op == "+": emit_addsd(buf, xmm0(), xmm1())
+                else: emit_mulsd(buf, xmm0(), xmm1())
+                return
+            emit_float_tree_to_xmm0(buf, expr["left"], env, ctx)
+            if is_pure_float_leaf(expr["right"], env, ctx):
+                emit_load_dbl_bias(buf, reg_r11())
+                emit_load_float_leaf_to_xmm(buf, expr["right"], xmm1(), env, ctx)
+            else:
+                var t_fx = env_alloc_temp(env)
+                emit_movq_r_xmm(buf, reg_rax(), xmm0())
+                emit_mov_mr(buf, reg_rbp(), -t_fx, reg_rax())
+                emit_float_tree_to_xmm0(buf, expr["right"], env, ctx)
+                emit_movq_r_xmm(buf, reg_rax(), xmm0())
+                emit_movq_xmm_r(buf, xmm1(), reg_rax())
+                emit_mov_rm(buf, reg_rax(), reg_rbp(), -t_fx)
+                emit_movq_xmm_r(buf, xmm0(), reg_rax())
+                env_free_temp(env, t_fx)
+            if op == "/":
+                emit_movq_r_xmm(buf, reg_r10(), xmm1())
+                emit_shl_ri(buf, reg_r10(), 1)
+                emit_test_rr(buf, reg_r10(), reg_r10())
+                var jz_ft_d0 = emit_jcc_ph(buf, cond_je())
+                emit_divsd(buf, xmm0(), xmm1())
+                var jmp_ft_d0 = emit_jmp_ph(buf)
+                patch_here(buf, jz_ft_d0)
+                emit_xor_rr(buf, reg_rax(), reg_rax())
+                emit_movq_xmm_r(buf, xmm0(), reg_rax())
+                patch_here(buf, jmp_ft_d0)
+            elif op == "+": emit_addsd(buf, xmm0(), xmm1())
+            elif op == "-": emit_subsd(buf, xmm0(), xmm1())
+            else: emit_mulsd(buf, xmm0(), xmm1())
+            return
+    // Fallback general : evaluer l'expression float NaN-boxee puis deboxer dans xmm0
+    compile_expr(buf, expr, env, ctx)
+    emit_load_dbl_bias(buf, reg_r11())
+    emit_sub_rr(buf, reg_rax(), reg_r11())
+    emit_movq_xmm_r(buf, xmm0(), reg_rax())
+
 // --- [1] COMPILATION DES EXPRESSIONS (retourne TOUJOURS une valeur OWNED +1 ou scalaire) ---
 
 fn compile_expr(buf, expr, env, ctx):
@@ -1367,7 +1582,7 @@ fn compile_expr(buf, expr, env, ctx):
             emit_mov_mi32(buf, reg_rax(), 16, b_fc)
             var bfi = 0
             while bfi < b_fc:
-                emit_mov_rm(buf, reg_r10(), reg_rbp(), -b_ss["slots"][bfi])
+                emit_load_sfield(buf, b_ss["slots"][bfi], reg_r10())
                 emit_mov_mr(buf, reg_rax(), 24 + (bfi * 8), reg_r10())
                 bfi += 1
             return
@@ -1486,17 +1701,96 @@ fn compile_expr(buf, expr, env, ctx):
         var left = expr["left"]
         var right = expr["right"]
 
-        // Codegen specialise sur scalaires statiques (garde overflow int48->float 100% sound !)
+        // Codegen specialise sur scalaires statiques (ZERO call hors boucle, garde overflow int48->float 100% sound !)
         var sl_t = cg_static_scalar_type(left, env, ctx)
         var sr_t = cg_static_scalar_type(right, env, ctx)
+        if sl_t == "int" and sr_t == "int" and (op == "+" or op == "-" or op == "*"):
+            // Fast-path inline int48 meme hors boucle (crucial pour fib_typed(n-1) + fib_typed(n-2) et s = s + (i & 255) !)
+            if op == "+" and is_pure_arg(left, env) and (not is_pure_arg(right, env)):
+                // Commutativite + : evaluer right d'abord puis charger left -> ZERO spill pile !
+                compile_expr(buf, right, env, ctx)
+                emit_mov_rr(buf, reg_rdx(), reg_rax())
+                emit_load_pure_arg(buf, left, reg_rcx(), env, ctx)
+            elif (op == "+" or op == "-") and right["kind"] == "LiteralNumber" and int_str_fits_int48(right["val"]):
+                var irv = gran_str_to_int(right["val"])
+                if irv >= -2147483647 and irv <= 2147483647:
+                    if is_pure_arg(left, env):
+                        emit_load_pure_arg(buf, left, reg_rcx(), env, ctx)
+                    else:
+                        compile_expr(buf, left, env, ctx)
+                        emit_mov_rr(buf, reg_rcx(), reg_rax())
+                    var jne_tio1 = emit_jcc_not_int(buf, reg_rcx(), reg_r10())
+                    emit_mov_rr(buf, reg_rax(), reg_rcx())
+                    if op == "+": emit_add_ri(buf, reg_rax(), irv)
+                    else: emit_sub_ri(buf, reg_rax(), irv)
+                    var jne_tio2 = emit_jcc_not_int(buf, reg_rax(), reg_r10())
+                    var jmp_tio_d = emit_jmp_ph(buf)
+                    patch_here(buf, jne_tio1)
+                    patch_here(buf, jne_tio2)
+                    emit_mov_int_lit(buf, reg_rdx(), irv)
+                    emit_binop_call(buf, op, ctx)
+                    patch_here(buf, jmp_tio_d)
+                    return
+                if is_pure_arg(left, env):
+                    emit_load_pure_arg(buf, left, reg_rcx(), env, ctx)
+                else:
+                    compile_expr(buf, left, env, ctx)
+                    emit_mov_rr(buf, reg_rcx(), reg_rax())
+                emit_mov_int_lit(buf, reg_rdx(), irv)
+            elif is_pure_arg(left, env) and is_pure_arg(right, env):
+                emit_load_pure_arg(buf, left, reg_rcx(), env, ctx)
+                emit_load_pure_arg(buf, right, reg_rdx(), env, ctx)
+            elif is_pure_arg(right, env):
+                compile_expr(buf, left, env, ctx)
+                emit_mov_rr(buf, reg_rcx(), reg_rax())
+                emit_load_pure_arg(buf, right, reg_rdx(), env, ctx)
+            else:
+                compile_expr(buf, left, env, ctx)
+                var t_ti_l = env_alloc_temp(env)
+                emit_mov_mr(buf, reg_rbp(), -t_ti_l, reg_rax())
+                compile_expr(buf, right, env, ctx)
+                emit_mov_rr(buf, reg_rdx(), reg_rax())
+                emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_ti_l)
+                env_free_temp(env, t_ti_l)
+            var jne_tia1 = emit_jcc_not_both_int(buf, reg_rcx(), reg_rdx(), reg_r10())
+            emit_load_int_zero(buf, reg_r10())
+            emit_mov_rr(buf, reg_rax(), reg_rcx())
+            var tia_ovf = []
+            if op == "+":
+                emit_sub_rr(buf, reg_rax(), reg_r10())
+                emit_add_rr(buf, reg_rax(), reg_rdx())
+                tia_ovf.add(emit_jcc_not_int(buf, reg_rax(), reg_r11()))
+            elif op == "-":
+                emit_sub_rr(buf, reg_rax(), reg_rdx())
+                emit_add_rr(buf, reg_rax(), reg_r10())
+                tia_ovf.add(emit_jcc_not_int(buf, reg_rax(), reg_r11()))
+            else:
+                emit_sub_rr(buf, reg_rax(), reg_r10())
+                emit_mov_rr(buf, reg_r11(), reg_rdx())
+                emit_sub_rr(buf, reg_r11(), reg_r10())
+                emit_imul_rr(buf, reg_rax(), reg_r11())
+                tia_ovf.add(emit_jcc_ph(buf, cond_jo()))
+                tia_ovf.add(emit_jcc_not_int48_raw(buf, reg_rax(), reg_r11()))
+                emit_add_rr(buf, reg_rax(), reg_r10())
+            var jmp_tia_d = emit_jmp_ph(buf)
+            patch_here(buf, jne_tia1)
+            patch_jmps(buf, tia_ovf)
+            emit_binop_call(buf, op, ctx)
+            patch_here(buf, jmp_tia_d)
+            return
+
         if sl_t == "int" and sr_t == "int" and (op == "<" or op == "<=" or op == ">" or op == ">=" or op == "==" or op == "!="):
-            compile_expr(buf, left, env, ctx)
-            var t_si = env_alloc_temp(env)
-            emit_mov_mr(buf, reg_rbp(), -t_si, reg_rax())
-            compile_expr(buf, right, env, ctx)
-            emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_si)
-            env_free_temp(env, t_si)
-            emit_mov_rr(buf, reg_rdx(), reg_rax())
+            if is_pure_arg(left, env) and is_pure_arg(right, env):
+                emit_load_pure_arg(buf, left, reg_rcx(), env, ctx)
+                emit_load_pure_arg(buf, right, reg_rdx(), env, ctx)
+            else:
+                compile_expr(buf, left, env, ctx)
+                var t_si = env_alloc_temp(env)
+                emit_mov_mr(buf, reg_rbp(), -t_si, reg_rax())
+                compile_expr(buf, right, env, ctx)
+                emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_si)
+                env_free_temp(env, t_si)
+                emit_mov_rr(buf, reg_rdx(), reg_rax())
             var jne_si_ovf = emit_jcc_not_both_int(buf, reg_rcx(), reg_rdx(), reg_r10())
             emit_cmp_rr(buf, reg_rcx(), reg_rdx())
             if op == "<": emit_setcc_al(buf, set_l())
@@ -1513,39 +1807,13 @@ fn compile_expr(buf, expr, env, ctx):
             emit_binop_call(buf, op, ctx)
             patch_here(buf, jmp_si_d)
             return
+
         if sl_t == "float" and sr_t == "float" and (op == "+" or op == "-" or op == "*" or op == "/"):
-            compile_expr(buf, left, env, ctx)
-            var t_sf = env_alloc_temp(env)
-            emit_mov_mr(buf, reg_rbp(), -t_sf, reg_rax())
-            compile_expr(buf, right, env, ctx)
-            emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_sf)
-            env_free_temp(env, t_sf)
+            // Evaluateur d'arbre SSE2 100% unboxed (ZERO re-box intermediaire, ZERO spill sur feuilles !)
+            emit_float_tree_to_xmm0(buf, expr, env, ctx)
+            emit_movq_r_xmm(buf, reg_rax(), xmm0())
             emit_load_dbl_bias(buf, reg_r11())
-            emit_sub_rr(buf, reg_rax(), reg_r11())
-            if op == "/":
-                emit_mov_rr(buf, reg_r10(), reg_rax())
-                emit_shl_ri(buf, reg_r10(), 1)
-                emit_test_rr(buf, reg_r10(), reg_r10())
-                var jz_sf_div0 = emit_jcc_ph(buf, cond_je())
-                emit_movq_xmm_r(buf, xmm1(), reg_rax())
-                emit_sub_rr(buf, reg_rcx(), reg_r11())
-                emit_movq_xmm_r(buf, xmm0(), reg_rcx())
-                emit_divsd(buf, xmm0(), xmm1())
-                emit_movq_r_xmm(buf, reg_rax(), xmm0())
-                emit_add_rr(buf, reg_rax(), reg_r11())
-                var jmp_sf_d0 = emit_jmp_ph(buf)
-                patch_here(buf, jz_sf_div0)
-                emit_mov_rr(buf, reg_rax(), reg_r11()) // +0.0 NaN-boxe
-                patch_here(buf, jmp_sf_d0)
-            else:
-                emit_sub_rr(buf, reg_rcx(), reg_r11())
-                emit_movq_xmm_r(buf, xmm0(), reg_rcx())
-                emit_movq_xmm_r(buf, xmm1(), reg_rax())
-                if op == "+": emit_addsd(buf, xmm0(), xmm1())
-                elif op == "-": emit_subsd(buf, xmm0(), xmm1())
-                else: emit_mulsd(buf, xmm0(), xmm1())
-                emit_movq_r_xmm(buf, reg_rax(), xmm0())
-                emit_add_rr(buf, reg_rax(), reg_r11())
+            emit_add_rr(buf, reg_rax(), reg_r11())
             return
 
         // Specialisation zero-spill : expr (+|-) imm_int (inline en boucle chaude, compact hors boucle)
@@ -1728,6 +1996,48 @@ fn compile_expr(buf, expr, env, ctx):
         return
 
     if k == "IndexExpr":
+        // Fast-path inline O(1) pour buffers contigus types (bytes / i64[] / f64[]) sans call rt_index_get !
+        var itgt = expr["target"]
+        var iidx = expr["index"]
+        if itgt["kind"] == "Identifier" and env["locals"][itgt["name"]] != null and env["static_types"] != null:
+            var bt = env["static_types"][itgt["name"]]
+            if (bt == "bytes" or bt == "i64[]" or bt == "f64[]") and is_pure_arg(iidx, env):
+                emit_load_local(buf, env, itgt["name"], reg_rcx())
+                emit_load_pure_arg(buf, iidx, reg_rdx(), env, ctx)
+                emit_test_rr(buf, reg_rcx(), reg_rcx())
+                var jz_bg_sl0 = emit_jcc_ph(buf, cond_je())
+                var jne_bg_sl1 = emit_jcc_not_int(buf, reg_rdx(), reg_r10())
+                emit_mov_rr(buf, reg_r8(), reg_rdx())
+                emit_unbox_int(buf, reg_r8(), reg_r10())
+                emit_mov_rm(buf, reg_r9(), reg_rcx(), 16) // len
+                emit_cmp_rr(buf, reg_r8(), reg_r9())
+                var jae_bg_sl2 = emit_jcc_ph(buf, cond_jae()) // attrape < 0 ET >= len en 1 branche !
+                emit_mov_rm(buf, reg_r9(), reg_rcx(), 24) // data_ptr
+                var j_bg_sl3 = -1
+                if bt == "bytes":
+                    emit_movzx_r_mb_idx(buf, reg_rax(), reg_r9(), reg_r8(), 0, 0)
+                    emit_box_int(buf, reg_rax(), reg_r10())
+                elif bt == "i64[]":
+                    emit_mov_rm_idx(buf, reg_rax(), reg_r9(), reg_r8(), 3, 0)
+                    j_bg_sl3 = emit_jcc_not_int48_raw(buf, reg_rax(), reg_r10())
+                    emit_box_int(buf, reg_rax(), reg_r10())
+                else:
+                    // f64[] : lecture directe 64 bits + garde NaN canonique + box float (0 call !)
+                    emit_mov_rm_idx(buf, reg_rax(), reg_r9(), reg_r8(), 3, 0)
+                    emit_mov_rr(buf, reg_r10(), reg_rax())
+                    emit_shl_ri(buf, reg_r10(), 1)
+                    emit_shr_ri(buf, reg_r10(), 53)
+                    emit_cmp_ri(buf, reg_r10(), 2047)
+                    j_bg_sl3 = emit_jcc_ph(buf, cond_je())
+                    emit_box_float(buf, reg_rax(), reg_r10())
+                var jmp_bg_done = emit_jmp_ph(buf)
+                patch_here(buf, jz_bg_sl0)
+                patch_here(buf, jne_bg_sl1)
+                patch_here(buf, jae_bg_sl2)
+                if j_bg_sl3 >= 0: patch_here(buf, j_bg_sl3)
+                emit_call_rt(buf, ctx, "rt_index_get")
+                patch_here(buf, jmp_bg_done)
+                return
         emit_rt_call_args(buf, [expr["target"], expr["index"]], "rt_index_get", env, ctx)
         return
 
@@ -1750,7 +2060,7 @@ fn compile_expr(buf, expr, env, ctx):
                 cg_error(ctx, "Erreur [Ligne " + str(ln) + "] : Le type '" + ss["type"] + "' ne possede pas le champ '" + fname + "'")
                 emit_xor_rr(buf, reg_rax(), reg_rax())
                 return
-            emit_mov_rm(buf, reg_rax(), reg_rbp(), -ss["slots"][sfidx])
+            emit_load_sfield(buf, ss["slots"][sfidx], reg_rax())
             return
         if target["kind"] == "Identifier" and ctx["enums"][target["name"]] != null:
             var emap = ctx["enums"][target["name"]]
@@ -2537,20 +2847,26 @@ fn compile_stmt(buf, stmt, env, ctx):
                 if env["stack_structs"][name] != null:
                     cur_fr_s["saved_sstructs"][name] = env["stack_structs"][name]
                 cur_fr_s["sstruct_names"].add(name)
+                // SROA : allouer les champs directement dans des registres callee-saved libres (RBX/RSI/RDI/R14), sinon pile rbp !
                 var ss_slots = []
                 var ssi = 0
                 while ssi < sf_count:
-                    var sl = env["next_slot"]
-                    env["next_slot"] = sl + 8
-                    if env["next_slot"] > env["max_slot"]:
-                        env["max_slot"] = env["next_slot"]
-                    ss_slots.add(sl)
+                    if env["free_regs"].length() > 0:
+                        var sreg = env["free_regs"][0]
+                        env["free_regs"].remove(0)
+                        ss_slots.add({ "reg": sreg, "slot": -1 })
+                    else:
+                        var sl = env["next_slot"]
+                        env["next_slot"] = sl + 8
+                        if env["next_slot"] > env["max_slot"]:
+                            env["max_slot"] = env["next_slot"]
+                        ss_slots.add({ "reg": null, "slot": sl })
                     ssi += 1
                 if ss_from_copy != null:
                     var cpi = 0
                     while cpi < sf_count:
-                        emit_mov_rm(buf, reg_rax(), reg_rbp(), -ss_from_copy["slots"][cpi])
-                        emit_mov_mr(buf, reg_rbp(), -ss_slots[cpi], reg_rax())
+                        emit_load_sfield(buf, ss_from_copy["slots"][cpi], reg_rax())
+                        emit_store_sfield(buf, ss_slots[cpi], reg_rax())
                         cpi += 1
                 else:
                     var scargs = sinit["args"]
@@ -2585,7 +2901,7 @@ fn compile_stmt(buf, stmt, env, ctx):
                             compile_expr(buf, fex, env, ctx)
                         else:
                             emit_xor_rr(buf, reg_rax(), reg_rax())
-                        emit_mov_mr(buf, reg_rbp(), -ss_slots[sci], reg_rax())
+                        emit_store_sfield(buf, ss_slots[sci], reg_rax())
                         sci += 1
                 env["stack_structs"][name] = { "type": ss_type, "slots": ss_slots, "is_const": is_c }
                 return
@@ -2608,6 +2924,17 @@ fn compile_stmt(buf, stmt, env, ctx):
                 bnd["is_scalar"] = true
                 if env["static_types"] != null:
                     env["static_types"][name] = ann_norm
+            elif env["static_types"] != null:
+                var buf_t = null
+                if ann_norm == "bytes" or ann_norm == "i64[]" or ann_norm == "f64[]":
+                    buf_t = ann_norm
+                elif stmt["init"] != null and stmt["init"]["kind"] == "CallExpr" and stmt["init"]["callee"]["kind"] == "Identifier":
+                    var bn_init = stmt["init"]["callee"]["name"]
+                    if bn_init == "bytes" or bn_init == "u8_buf" or bn_init == "file_read_bytes": buf_t = "bytes"
+                    elif bn_init == "i64_buf": buf_t = "i64[]"
+                    elif bn_init == "f64_buf": buf_t = "f64[]"
+                if buf_t != null:
+                    env["static_types"][name] = buf_t
             emit_store_binding(buf, bnd, reg_rax())
         else:
             emit_mov_rr(buf, reg_rcx(), reg_rax())
@@ -2628,8 +2955,8 @@ fn compile_stmt(buf, stmt, env, ctx):
                 var src_ss = env["stack_structs"][av["name"]]
                 var cpi2 = 0
                 while cpi2 < dst_fc:
-                    emit_mov_rm(buf, reg_rax(), reg_rbp(), -src_ss["slots"][cpi2])
-                    emit_mov_mr(buf, reg_rbp(), -dst_ss["slots"][cpi2], reg_rax())
+                    emit_load_sfield(buf, src_ss["slots"][cpi2], reg_rax())
+                    emit_store_sfield(buf, dst_ss["slots"][cpi2], reg_rax())
                     cpi2 += 1
                 return
             if av["kind"] == "CallExpr" and av["callee"]["kind"] == "Identifier" and av["callee"]["name"] == dst_ss["type"]:
@@ -2658,7 +2985,7 @@ fn compile_stmt(buf, stmt, env, ctx):
                     if afex == null: afex = adefs[aci]
                     if afex != null: compile_expr(buf, afex, env, ctx)
                     else: emit_xor_rr(buf, reg_rax(), reg_rax())
-                    emit_mov_mr(buf, reg_rbp(), -dst_ss["slots"][aci], reg_rax())
+                    emit_store_sfield(buf, dst_ss["slots"][aci], reg_rax())
                     aci += 1
                 return
         var slot = env["locals"][name]
@@ -2687,6 +3014,8 @@ fn compile_stmt(buf, stmt, env, ctx):
         compile_expr(buf, stmt["val"], env, ctx)
         var ast_s = null
         if env["static_types"] != null: ast_s = env["static_types"][name]
+        if ast_s == "bytes" or ast_s == "i64[]" or ast_s == "f64[]":
+            env["static_types"].remove(name)
         if ast_s != "int" and ast_s != "float" and ast_s != "bool":
             emit_load_local(buf, env, name, reg_rcx())
             emit_inline_release_rcx_keep_rax(buf, env, ctx)
@@ -2694,6 +3023,48 @@ fn compile_stmt(buf, stmt, env, ctx):
         return
 
     if k == "IndexAssignStmt":
+        // Fast-path inline O(1) pour buffers contigus types (bytes / i64[] / f64[]) sans call rt_index_set !
+        var iat = stmt["target"]
+        var iai = stmt["index"]
+        var iav = stmt["val"]
+        if iat["kind"] == "Identifier" and env["locals"][iat["name"]] != null and env["static_types"] != null:
+            var abt = env["static_types"][iat["name"]]
+            if (abt == "bytes" or abt == "i64[]" or abt == "f64[]") and is_pure_arg(iai, env) and is_pure_arg(iav, env):
+                emit_load_local(buf, env, iat["name"], reg_rcx())
+                emit_load_pure_arg(buf, iai, reg_rdx(), env, ctx)
+                emit_load_pure_arg(buf, iav, reg_r8(), env, ctx)
+                emit_test_rr(buf, reg_rcx(), reg_rcx())
+                var jz_bs_sl0 = emit_jcc_ph(buf, cond_je())
+                var jne_bs_sl1 = emit_jcc_not_int(buf, reg_rdx(), reg_r10())
+                emit_mov_rr(buf, reg_r9(), reg_rdx())
+                emit_unbox_int(buf, reg_r9(), reg_r10())
+                emit_mov_rm(buf, reg_rax(), reg_rcx(), 16) // len
+                emit_cmp_rr(buf, reg_r9(), reg_rax())
+                var jae_bs_sl2 = emit_jcc_ph(buf, cond_jae())
+                var j_bs_sl3 = -1
+                if abt == "bytes" or abt == "i64[]":
+                    j_bs_sl3 = emit_jcc_not_int(buf, reg_r8(), reg_r10())
+                    emit_mov_rr(buf, reg_rax(), reg_r8())
+                    emit_unbox_int(buf, reg_rax(), reg_r10())
+                    emit_mov_rm(buf, reg_r11(), reg_rcx(), 24) // data_ptr
+                    if abt == "bytes":
+                        emit_mov_mb_r_idx(buf, reg_r11(), reg_r9(), 0, 0, reg_rax())
+                    else:
+                        emit_mov_mr_idx(buf, reg_r11(), reg_r9(), 3, 0, reg_rax())
+                else:
+                    j_bs_sl3 = emit_jcc_not_float(buf, reg_r8(), reg_r10())
+                    emit_mov_rr(buf, reg_rax(), reg_r8())
+                    emit_unbox_float(buf, reg_rax(), reg_r10())
+                    emit_mov_rm(buf, reg_r11(), reg_rcx(), 24) // data_ptr
+                    emit_mov_mr_idx(buf, reg_r11(), reg_r9(), 3, 0, reg_rax())
+                var jmp_bs_done = emit_jmp_ph(buf)
+                patch_here(buf, jz_bs_sl0)
+                patch_here(buf, jne_bs_sl1)
+                patch_here(buf, jae_bs_sl2)
+                if j_bs_sl3 >= 0: patch_here(buf, j_bs_sl3)
+                emit_call_rt(buf, ctx, "rt_index_set")
+                patch_here(buf, jmp_bs_done)
+                return
         if is_pure_arg(stmt["target"], env) and is_pure_arg(stmt["index"], env) and is_pure_arg(stmt["val"], env):
             emit_load_pure_arg(buf, stmt["target"], reg_rcx(), env, ctx)
             emit_load_pure_arg(buf, stmt["index"], reg_rdx(), env, ctx)
@@ -2733,7 +3104,7 @@ fn compile_stmt(buf, stmt, env, ctx):
                 cg_error(ctx, "Erreur [Ligne " + str(ln) + "] : Le type '" + m_ss["type"] + "' ne possede pas le champ '" + stmt["name"] + "'")
                 return
             compile_expr(buf, stmt["val"], env, ctx)
-            emit_mov_mr(buf, reg_rbp(), -m_ss["slots"][m_fidx], reg_rax())
+            emit_store_sfield(buf, m_ss["slots"][m_fidx], reg_rax())
             return
         compile_expr(buf, stmt["target"], env, ctx)
         var t_ma_t = env_alloc_temp(env)
@@ -2989,12 +3360,37 @@ fn compile_stmt(buf, stmt, env, ctx):
                 if c_fidx == null:
                     cg_error(ctx, "Erreur [Ligne " + str(ln) + "] : Le type '" + c_ss["type"] + "' ne possede pas le champ '" + target["name"] + "'")
                     return
-                var c_slot = c_ss["slots"][c_fidx]
+                var c_sf = c_ss["slots"][c_fidx]
+                var c_ft = null
+                if c_fidx < c_ed["field_types"].length(): c_ft = c_ed["field_types"][c_fidx]
+                if c_ft == "float" and cg_static_scalar_type(stmt["val"], env, ctx) == "float" and (op == "+" or op == "-" or op == "*"):
+                    // SROA SSE2 pur sans tag check ni aller-retour inutile !
+                    if is_pure_float_leaf(stmt["val"], env, ctx):
+                        emit_load_dbl_bias(buf, reg_r11())
+                        emit_load_sfield(buf, c_sf, reg_rax())
+                        emit_sub_rr(buf, reg_rax(), reg_r11())
+                        emit_movq_xmm_r(buf, xmm0(), reg_rax())
+                        emit_load_float_leaf_to_xmm(buf, stmt["val"], xmm1(), env, ctx)
+                    else:
+                        emit_float_tree_to_xmm0(buf, stmt["val"], env, ctx)
+                        emit_movq_r_xmm(buf, reg_rax(), xmm0())
+                        emit_movq_xmm_r(buf, xmm1(), reg_rax())
+                        emit_load_dbl_bias(buf, reg_r11())
+                        emit_load_sfield(buf, c_sf, reg_rax())
+                        emit_sub_rr(buf, reg_rax(), reg_r11())
+                        emit_movq_xmm_r(buf, xmm0(), reg_rax())
+                    if op == "+": emit_addsd(buf, xmm0(), xmm1())
+                    elif op == "-": emit_subsd(buf, xmm0(), xmm1())
+                    else: emit_mulsd(buf, xmm0(), xmm1())
+                    emit_movq_r_xmm(buf, reg_rax(), xmm0())
+                    emit_add_rr(buf, reg_rax(), reg_r11())
+                    emit_store_sfield(buf, c_sf, reg_rax())
+                    return
                 compile_expr(buf, stmt["val"], env, ctx)
                 emit_mov_rr(buf, reg_rdx(), reg_rax())
-                emit_mov_rm(buf, reg_rcx(), reg_rbp(), -c_slot)
+                emit_load_sfield(buf, c_sf, reg_rcx())
                 emit_binop_fast(buf, op, ctx)
-                emit_mov_mr(buf, reg_rbp(), -c_slot, reg_rax())
+                emit_store_sfield(buf, c_sf, reg_rax())
                 return
             // old_val est OWNED (+1) -> ZERO UAF b.s += nuke_box(b) !
             compile_expr(buf, target["target"], env, ctx)
@@ -3505,7 +3901,7 @@ fn cg_scan_stmt_weights(stmts, w, weights, names, decl_count_box):
         var st = stmts[i]
         var k = st["kind"]
         if k == "VarDecl" or k == "ConstDecl":
-            decl_count_box[0] = decl_count_box[0] + 1
+            decl_count_box[0] = decl_count_box[0] + 2
             cg_add_weight(weights, names, st["name"], w)
             cg_scan_expr_weights(st["init"], w, weights, names)
         elif k == "AssignStmt":
@@ -3683,6 +4079,8 @@ fn compile_fn_decl(buf, stmt, ctx):
             var is_p_scal = (p_ann == "int" or p_ann == "float" or p_ann == "bool")
             if is_p_scal:
                 pbnd["is_scalar"] = true
+                env["static_types"][p_name] = p_ann
+            elif p_ann == "bytes" or p_ann == "i64[]" or p_ann == "f64[]":
                 env["static_types"][p_name] = p_ann
             env["param_bindings"].add(pbnd)
             if pi == 0:

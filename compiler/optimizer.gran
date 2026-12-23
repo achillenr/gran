@@ -31,6 +31,62 @@ fn opt_is_pure_const_lit(e):
     var k = e["kind"]
     return k == "LiteralNumber" or k == "LiteralFloat" or k == "LiteralBool" or k == "LiteralNull" or k == "LiteralString"
 
+fn opt_expr_size_and_safe(e, fn_name, count_box):
+    if e == null: return true
+    count_box[0] = count_box[0] + 1
+    if count_box[0] > 9: return false
+    var k = e["kind"]
+    if k == "LiteralNumber" or k == "LiteralFloat" or k == "LiteralBool" or k == "LiteralNull" or k == "LiteralString" or k == "Identifier":
+        return true
+    if k == "UnaryOp":
+        return opt_expr_size_and_safe(e["operand"], fn_name, count_box)
+    if k == "BinaryOp":
+        return opt_expr_size_and_safe(e["left"], fn_name, count_box) and opt_expr_size_and_safe(e["right"], fn_name, count_box)
+    if k == "MemberExpr":
+        return opt_expr_size_and_safe(e["target"], fn_name, count_box)
+    return false
+
+fn opt_expr_only_params(e, pset):
+    if e == null: return true
+    var k = e["kind"]
+    if k == "Identifier": return pset[e["name"]] == true
+    if k == "LiteralNumber" or k == "LiteralFloat" or k == "LiteralBool" or k == "LiteralNull" or k == "LiteralString": return true
+    if k == "UnaryOp": return opt_expr_only_params(e["operand"], pset)
+    if k == "BinaryOp": return opt_expr_only_params(e["left"], pset) and opt_expr_only_params(e["right"], pset)
+    if k == "MemberExpr": return opt_expr_only_params(e["target"], pset)
+    return false
+
+fn opt_clone_lit_or_id(e, ln):
+    var k = e["kind"]
+    if k == "Identifier":
+        return { "kind": "Identifier", "name": e["name"], "line": ln }
+    return opt_clone_lit(e, ln)
+
+fn opt_subst_expr(e, param_map, ln):
+    if e == null: return null
+    var k = e["kind"]
+    if k == "Identifier":
+        var sub = param_map[e["name"]]
+        if sub != null:
+            return opt_clone_lit_or_id(sub, ln)
+        return { "kind": "Identifier", "name": e["name"], "line": ln }
+    if k == "LiteralNull":
+        return { "kind": "LiteralNull", "line": ln }
+    if k == "LiteralNumber" or k == "LiteralFloat" or k == "LiteralBool" or k == "LiteralString":
+        return { "kind": k, "val": e["val"], "line": ln }
+    if k == "UnaryOp":
+        return { "kind": "UnaryOp", "op": e["op"], "operand": opt_subst_expr(e["operand"], param_map, ln), "line": ln }
+    if k == "BinaryOp":
+        return { "kind": "BinaryOp", "op": e["op"], "left": opt_subst_expr(e["left"], param_map, ln), "right": opt_subst_expr(e["right"], param_map, ln), "line": ln }
+    if k == "MemberExpr":
+        return { "kind": "MemberExpr", "target": opt_subst_expr(e["target"], param_map, ln), "name": e["name"], "line": ln }
+    return e
+
+fn opt_is_pure_inline_arg(e):
+    if e == null: return false
+    var k = e["kind"]
+    return k == "LiteralNumber" or k == "LiteralFloat" or k == "LiteralBool" or k == "LiteralNull" or k == "LiteralString" or k == "Identifier"
+
 fn opt_clone_lit(lit, ln):
     var k = lit["kind"]
     if k == "LiteralNull":
@@ -122,13 +178,31 @@ fn opt_expr_ctx(expr, octx):
             else:
                 cargs[ci] = opt_expr_ctx(a, octx)
             ci += 1
-        // Inlining des fonctions feuilles 0-arg retournant un litteral constant !
-        if cargs.length() == 0 and expr["callee"]["kind"] == "Identifier" and octx != null:
+        // Inlining des fonctions feuilles 0-arg et petites fonctions pures 1..3 args (ZERO appel !)
+        if expr["callee"]["kind"] == "Identifier" and octx != null:
             var fname = expr["callee"]["name"]
             if octx["shadowed"][fname] != true:
-                var leaf_val = octx["leaf_fns"][fname]
-                if leaf_val != null:
-                    return opt_clone_lit(leaf_val, ln)
+                if cargs.length() == 0:
+                    var leaf_val = octx["leaf_fns"][fname]
+                    if leaf_val != null:
+                        return opt_clone_lit(leaf_val, ln)
+                if octx["inline_fns"] != null and octx["inline_fns"][fname] != null:
+                    var infn = octx["inline_fns"][fname]
+                    var ips = infn["params"]
+                    if cargs.length() == ips.length():
+                        var all_p = true
+                        var ii = 0
+                        while ii < cargs.length():
+                            if cargs[ii]["kind"] == "NamedArg" or (not opt_is_pure_inline_arg(cargs[ii])):
+                                all_p = false
+                            ii += 1
+                        if all_p:
+                            var pmap = {}
+                            var pi = 0
+                            while pi < ips.length():
+                                pmap[ips[pi]] = cargs[pi]
+                                pi += 1
+                            return opt_expr_ctx(opt_subst_expr(infn["expr"], pmap, ln), octx)
         return expr
 
     if k == "MethodCall":
@@ -348,7 +422,7 @@ fn opt_stmt_list(stmts, is_top_level, octx):
                         shmi[imps[impsi]] = true
                         impsi += 1
                     opt_collect_local_names(imeths[imi]["body"], shmi)
-                    var im_octx = { "leaf_fns": octx["leaf_fns"], "consts": octx["consts"], "shadowed": shmi }
+                    var im_octx = { "leaf_fns": octx["leaf_fns"], "inline_fns": octx["inline_fns"], "consts": octx["consts"], "shadowed": shmi }
                     imeths[imi]["body"] = opt_stmt_list(imeths[imi]["body"], false, im_octx)
                     imi += 1
             out.add(st)
@@ -360,13 +434,13 @@ fn opt_stmt_list(stmts, is_top_level, octx):
                 sh[ps[psi]] = true
                 psi += 1
             opt_collect_local_names(st["body"], sh)
-            var fn_octx = { "leaf_fns": octx["leaf_fns"], "consts": octx["consts"], "shadowed": sh }
+            var fn_octx = { "leaf_fns": octx["leaf_fns"], "inline_fns": octx["inline_fns"], "consts": octx["consts"], "shadowed": sh }
             st["body"] = opt_stmt_list(st["body"], false, fn_octx)
             out.add(st)
         elif k == "GranMain":
             var shm = {}
             opt_collect_local_names(st["body"], shm)
-            var m_octx = { "leaf_fns": octx["leaf_fns"], "consts": octx["consts"], "shadowed": shm }
+            var m_octx = { "leaf_fns": octx["leaf_fns"], "inline_fns": octx["inline_fns"], "consts": octx["consts"], "shadowed": shm }
             st["body"] = opt_stmt_list(st["body"], false, m_octx)
             out.add(st)
         elif k == "EntityDecl":
@@ -387,7 +461,7 @@ fn opt_stmt_list(stmts, is_top_level, octx):
                         shm2[mps[mpsi]] = true
                         mpsi += 1
                     opt_collect_local_names(meths[mi]["body"], shm2)
-                    var meth_octx = { "leaf_fns": octx["leaf_fns"], "consts": octx["consts"], "shadowed": shm2 }
+                    var meth_octx = { "leaf_fns": octx["leaf_fns"], "inline_fns": octx["inline_fns"], "consts": octx["consts"], "shadowed": shm2 }
                     meths[mi]["body"] = opt_stmt_list(meths[mi]["body"], false, meth_octx)
                     mi += 1
             out.add(st)
@@ -397,25 +471,38 @@ fn opt_stmt_list(stmts, is_top_level, octx):
     return out
 
 fn optimize_program(stmts):
-    // Passe 0 : collecter les fonctions feuilles constantes 0-arg et constantes globales scalaires
+    // Passe 0 : collecter fonctions feuilles 0-arg, petites fonctions inlinables 1..3 args, et constantes globales
     var leaf_fns = {}
+    var inline_fns = {}
     var consts = {}
     var i = 0
     while i < stmts.length():
         var st = stmts[i]
         var k = st["kind"]
-        if k == "FnDecl" and st["params"].length() == 0:
+        if k == "FnDecl":
             var b = st["body"]
-            if b.length() == 1 and b[0]["kind"] == "ReturnStmt":
-                var re = opt_expr(b[0]["expr"])
-                if opt_is_pure_const_lit(re):
-                    leaf_fns[st["name"]] = re
+            if b.length() == 1 and b[0]["kind"] == "ReturnStmt" and b[0]["expr"] != null:
+                if st["params"].length() == 0:
+                    var re = opt_expr(b[0]["expr"])
+                    if opt_is_pure_const_lit(re):
+                        leaf_fns[st["name"]] = re
+                elif st["params"].length() <= 3 and st["entity"] == null:
+                    // Seulement inliner si pure (aucune ref hors parametres, pas d'appel recursif, <= 9 noeuds)
+                    var cnt_b = [0]
+                    if opt_expr_size_and_safe(b[0]["expr"], st["name"], cnt_b):
+                        var pset = {}
+                        var pi = 0
+                        while pi < st["params"].length():
+                            pset[st["params"][pi]] = true
+                            pi += 1
+                        if opt_expr_only_params(b[0]["expr"], pset):
+                            inline_fns[st["name"]] = { "params": st["params"], "expr": b[0]["expr"] }
         elif k == "ConstDecl":
             var ci = opt_expr(st["init"])
             if opt_is_pure_const_lit(ci):
                 consts[st["name"]] = ci
         i += 1
-    var octx = { "leaf_fns": leaf_fns, "consts": consts, "shadowed": {} }
+    var octx = { "leaf_fns": leaf_fns, "inline_fns": inline_fns, "consts": consts, "shadowed": {} }
     return opt_stmt_list(stmts, true, octx)
 
 // Indique si une expression ne necessite AUCUN rt_release (scalaire OU LiteralString immortel dans .rdata !)

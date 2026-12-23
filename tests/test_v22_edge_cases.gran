@@ -68,6 +68,12 @@ fn countdown_with_defer(n: int) -> int:
     return countdown_with_defer(n - 1)
 
 // Bug #5 : '?' + Err(chaine dynamique) + defer sur 2000 appels (stress ARC zero fuite/UAF)
+fn sq_inline(x: float) -> float:
+    return x * x
+
+fn add_inline(a: int, b: int) -> int:
+    return a + b
+
 fn make_dyn_err(k: int) -> Result:
     if (k % 2) == 0:
         return Err("err_dyn_" + str(k))
@@ -132,6 +138,15 @@ gran:
         i += 1
     assert_eq("try_stress_ok", ok_sum, 3001000)
     assert_true("try_stress_err", err_cnt > 10000)
+
+    // 6. Inlining AST petites fonctions pures (1..2 args)
+    let mut inl_sum: float = 0.0
+    let mut k_i: int = 1
+    while k_i <= 10:
+        let f_k: float = float(k_i)
+        inl_sum = inl_sum + sq_inline(f_k)
+        k_i = add_inline(k_i, 1)
+    assert_eq("ast_inline_sum_sq", inl_sum, 385.0)
 
     if failures == 0:
         print("ALL_V22_EDGE_CASES_PASSED")

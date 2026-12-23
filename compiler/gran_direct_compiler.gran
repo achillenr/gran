@@ -21,219 +21,146 @@ import "typecheck.gran"
 import "optimizer.gran"
 import "codegen.gran"
 
-fn expr_uses_gui(e):
-    if e == null: return false
+// Scan AST unifie (1 seule passe !) pour le tree-shaking runtime :
+// uses_gui, uses_shell, uses_variants, uses_buffers, uses_bitwise, uses_trig
+fn scan_expr_features(e, feats):
+    if e == null: return
     var k = e["kind"]
-    if k == "CallExpr":
+    if k == "Identifier":
+        if e["name"] == "None": feats["variants"] = true
+    elif k == "UnaryOp":
+        if e["op"] == "~": feats["bitwise"] = true
+        scan_expr_features(e["operand"], feats)
+    elif k == "BinaryOp":
+        var op = e["op"]
+        if op == "&" or op == "|" or op == "^" or op == "<<" or op == ">>":
+            feats["bitwise"] = true
+        scan_expr_features(e["left"], feats)
+        scan_expr_features(e["right"], feats)
+    elif k == "TryExpr":
+        feats["variants"] = true
+        scan_expr_features(e["expr"], feats)
+    elif k == "CallExpr":
         if e["callee"]["kind"] == "Identifier":
             var nm = e["callee"]["name"]
             if nm == "window_create" or nm == "window_poll" or nm == "window_clear" or nm == "draw_rect" or nm == "get_key" or nm == "rgb":
-                return true
-        if expr_uses_gui(e["callee"]): return true
+                feats["gui"] = true
+            elif nm == "input" or nm == "stdin_read" or nm == "env_get" or nm == "env_set" or nm == "cwd" or nm == "chdir" or nm == "mkdir" or nm == "list_dir" or nm == "exec" or nm == "shell":
+                feats["shell"] = true
+            elif nm == "Some" or nm == "None" or nm == "Ok" or nm == "Err":
+                feats["variants"] = true
+            elif nm == "bytes" or nm == "u8_buf" or nm == "i64_buf" or nm == "f64_buf" or nm == "file_read_bytes":
+                feats["buffers"] = true
+            elif nm == "sqrt" or nm == "sin" or nm == "cos" or nm == "pow":
+                feats["trig"] = true
+        scan_expr_features(e["callee"], feats)
         var ca = e["args"]
         var i = 0
         while i < ca.length():
-            if ca[i]["kind"] == "NamedArg":
-                if expr_uses_gui(ca[i]["val"]): return true
-            else:
-                if expr_uses_gui(ca[i]): return true
+            if ca[i]["kind"] == "NamedArg": scan_expr_features(ca[i]["val"], feats)
+            else: scan_expr_features(ca[i], feats)
             i += 1
     elif k == "MethodCall":
-        if expr_uses_gui(e["target"]): return true
+        var mn = e["method"]
+        if mn == "is_some" or mn == "is_none" or mn == "is_ok" or mn == "is_err" or mn == "unwrap" or mn == "unwrap_or":
+            feats["variants"] = true
+        elif mn == "ptr" or mn == "fill":
+            feats["buffers"] = true
+        scan_expr_features(e["target"], feats)
         var ma = e["args"]
         var i2 = 0
         while i2 < ma.length():
-            if ma[i2]["kind"] == "NamedArg":
-                if expr_uses_gui(ma[i2]["val"]): return true
-            else:
-                if expr_uses_gui(ma[i2]): return true
+            if ma[i2]["kind"] == "NamedArg": scan_expr_features(ma[i2]["val"], feats)
+            else: scan_expr_features(ma[i2], feats)
             i2 += 1
-    elif k == "BinaryOp":
-        return expr_uses_gui(e["left"]) or expr_uses_gui(e["right"])
-    elif k == "UnaryOp":
-        return expr_uses_gui(e["operand"])
     elif k == "IndexExpr":
-        return expr_uses_gui(e["target"]) or expr_uses_gui(e["index"])
+        scan_expr_features(e["target"], feats)
+        scan_expr_features(e["index"], feats)
     elif k == "SliceExpr":
-        return expr_uses_gui(e["target"]) or expr_uses_gui(e["start"]) or expr_uses_gui(e["end"])
+        scan_expr_features(e["target"], feats)
+        scan_expr_features(e["start"], feats)
+        scan_expr_features(e["end"], feats)
     elif k == "MemberExpr":
-        return expr_uses_gui(e["target"])
+        scan_expr_features(e["target"], feats)
     elif k == "ListLiteral":
         var its = e["items"]
         var i3 = 0
         while i3 < its.length():
-            if expr_uses_gui(its[i3]): return true
+            scan_expr_features(its[i3], feats)
             i3 += 1
     elif k == "DictLiteral":
         var ents = e["entries"]
         var i4 = 0
         while i4 < ents.length():
-            if expr_uses_gui(ents[i4]["key"]) or expr_uses_gui(ents[i4]["val"]): return true
+            scan_expr_features(ents[i4]["key"], feats)
+            scan_expr_features(ents[i4]["val"], feats)
             i4 += 1
-    elif k == "TryExpr":
-        return expr_uses_gui(e["expr"])
     elif k == "MatchExpr":
-        if expr_uses_gui(e["expr"]): return true
+        scan_expr_features(e["expr"], feats)
         var marms = e["arms"]
         var mai = 0
         while mai < marms.length():
-            if expr_uses_gui(marms[mai]["body_expr"]): return true
+            if marms[mai]["pat_kind"] == "Variant": feats["variants"] = true
+            elif marms[mai]["pat_kind"] == "Literal": scan_expr_features(marms[mai]["val_expr"], feats)
+            scan_expr_features(marms[mai]["body_expr"], feats)
             mai += 1
-    return false
 
-fn stmts_use_gui(stmts):
-    if stmts == null: return false
+fn scan_stmts_features(stmts, feats):
+    if stmts == null: return
     var i = 0
     while i < stmts.length():
         var st = stmts[i]
         var k = st["kind"]
         if k == "VarDecl" or k == "ConstDecl":
-            if expr_uses_gui(st["init"]): return true
-        elif k == "AssignStmt" or k == "CompoundAssignStmt" or k == "MemberAssignStmt":
-            if expr_uses_gui(st["val"]): return true
+            scan_expr_features(st["init"], feats)
+        elif k == "AssignStmt" or k == "MemberAssignStmt":
+            scan_expr_features(st["val"], feats)
+        elif k == "CompoundAssignStmt":
+            var cop = st["op"]
+            if cop == "&" or cop == "|" or cop == "^" or cop == "<<" or cop == ">>":
+                feats["bitwise"] = true
+            scan_expr_features(st["val"], feats)
         elif k == "IndexAssignStmt":
-            if expr_uses_gui(st["target"]) or expr_uses_gui(st["index"]) or expr_uses_gui(st["val"]): return true
+            scan_expr_features(st["target"], feats)
+            scan_expr_features(st["index"], feats)
+            scan_expr_features(st["val"], feats)
         elif k == "ReturnStmt" or k == "ExprStmt":
-            if expr_uses_gui(st["expr"]): return true
+            scan_expr_features(st["expr"], feats)
         elif k == "PrintStmt":
             var pa = st["args"]
             var pi = 0
             while pi < pa.length():
-                if expr_uses_gui(pa[pi]): return true
+                scan_expr_features(pa[pi], feats)
                 pi += 1
         elif k == "IfStmt":
-            if expr_uses_gui(st["cond"]) or stmts_use_gui(st["then"]) or stmts_use_gui(st["else"]): return true
+            scan_expr_features(st["cond"], feats)
+            scan_stmts_features(st["then"], feats)
+            scan_stmts_features(st["else"], feats)
         elif k == "WhileStmt":
-            if expr_uses_gui(st["cond"]) or stmts_use_gui(st["body"]): return true
+            scan_expr_features(st["cond"], feats)
+            scan_stmts_features(st["body"], feats)
         elif k == "ForInStmt":
-            if expr_uses_gui(st["iter"]) or stmts_use_gui(st["body"]): return true
-        elif k == "FnDecl" or k == "GranMain":
-            if stmts_use_gui(st["body"]): return true
+            scan_expr_features(st["iter"], feats)
+            scan_stmts_features(st["body"], feats)
+        elif k == "FnDecl" or k == "GranMain" or k == "DeferStmt":
+            scan_stmts_features(st["body"], feats)
         elif k == "EntityDecl" or k == "ImplDecl":
             var ms = st["methods"]
             if ms != null:
                 var mi = 0
                 while mi < ms.length():
-                    if stmts_use_gui(ms[mi]["body"]): return true
+                    scan_stmts_features(ms[mi]["body"], feats)
                     mi += 1
-        elif k == "DeferStmt":
-            if stmts_use_gui(st["body"]): return true
         elif k == "MatchStmt":
-            if expr_uses_gui(st["expr"]): return true
+            scan_expr_features(st["expr"], feats)
             var msa = st["arms"]
             var msai = 0
             while msai < msa.length():
-                if stmts_use_gui(msa[msai]["body"]): return true
+                if msa[msai]["pat_kind"] == "Variant": feats["variants"] = true
+                elif msa[msai]["pat_kind"] == "Literal": scan_expr_features(msa[msai]["val_expr"], feats)
+                scan_stmts_features(msa[msai]["body"], feats)
                 msai += 1
         i += 1
-    return false
-
-fn expr_uses_shell(e):
-    if e == null: return false
-    var k = e["kind"]
-    if k == "CallExpr":
-        if e["callee"]["kind"] == "Identifier":
-            var nm = e["callee"]["name"]
-            if nm == "input" or nm == "stdin_read" or nm == "env_get" or nm == "env_set" or nm == "cwd" or nm == "chdir" or nm == "mkdir" or nm == "list_dir" or nm == "exec" or nm == "shell":
-                return true
-        if expr_uses_shell(e["callee"]): return true
-        var ca = e["args"]
-        var i = 0
-        while i < ca.length():
-            if ca[i]["kind"] == "NamedArg":
-                if expr_uses_shell(ca[i]["val"]): return true
-            else:
-                if expr_uses_shell(ca[i]): return true
-            i += 1
-    elif k == "MethodCall":
-        if expr_uses_shell(e["target"]): return true
-        var ma = e["args"]
-        var i2 = 0
-        while i2 < ma.length():
-            if ma[i2]["kind"] == "NamedArg":
-                if expr_uses_shell(ma[i2]["val"]): return true
-            else:
-                if expr_uses_shell(ma[i2]): return true
-            i2 += 1
-    elif k == "BinaryOp":
-        return expr_uses_shell(e["left"]) or expr_uses_shell(e["right"])
-    elif k == "UnaryOp":
-        return expr_uses_shell(e["operand"])
-    elif k == "IndexExpr":
-        return expr_uses_shell(e["target"]) or expr_uses_shell(e["index"])
-    elif k == "SliceExpr":
-        return expr_uses_shell(e["target"]) or expr_uses_shell(e["start"]) or expr_uses_shell(e["end"])
-    elif k == "MemberExpr":
-        return expr_uses_shell(e["target"])
-    elif k == "ListLiteral":
-        var its = e["items"]
-        var i3 = 0
-        while i3 < its.length():
-            if expr_uses_shell(its[i3]): return true
-            i3 += 1
-    elif k == "DictLiteral":
-        var ents = e["entries"]
-        var i4 = 0
-        while i4 < ents.length():
-            if expr_uses_shell(ents[i4]["key"]) or expr_uses_shell(ents[i4]["val"]): return true
-            i4 += 1
-    elif k == "TryExpr":
-        return expr_uses_shell(e["expr"])
-    elif k == "MatchExpr":
-        if expr_uses_shell(e["expr"]): return true
-        var marms = e["arms"]
-        var mai = 0
-        while mai < marms.length():
-            if expr_uses_shell(marms[mai]["body_expr"]): return true
-            mai += 1
-    return false
-
-fn stmts_use_shell(stmts):
-    if stmts == null: return false
-    var i = 0
-    while i < stmts.length():
-        var st = stmts[i]
-        var k = st["kind"]
-        if k == "VarDecl" or k == "ConstDecl":
-            if expr_uses_shell(st["init"]): return true
-        elif k == "AssignStmt" or k == "CompoundAssignStmt" or k == "MemberAssignStmt":
-            if expr_uses_shell(st["val"]): return true
-        elif k == "IndexAssignStmt":
-            if expr_uses_shell(st["target"]) or expr_uses_shell(st["index"]) or expr_uses_shell(st["val"]): return true
-        elif k == "ReturnStmt" or k == "ExprStmt":
-            if expr_uses_shell(st["expr"]): return true
-        elif k == "PrintStmt":
-            var pa = st["args"]
-            var pi = 0
-            while pi < pa.length():
-                if expr_uses_shell(pa[pi]): return true
-                pi += 1
-        elif k == "IfStmt":
-            if expr_uses_shell(st["cond"]) or stmts_use_shell(st["then"]) or stmts_use_shell(st["else"]): return true
-        elif k == "WhileStmt":
-            if expr_uses_shell(st["cond"]) or stmts_use_shell(st["body"]): return true
-        elif k == "ForInStmt":
-            if expr_uses_shell(st["iter"]) or stmts_use_shell(st["body"]): return true
-        elif k == "FnDecl" or k == "GranMain":
-            if stmts_use_shell(st["body"]): return true
-        elif k == "EntityDecl" or k == "ImplDecl":
-            var ms = st["methods"]
-            if ms != null:
-                var mi = 0
-                while mi < ms.length():
-                    if stmts_use_shell(ms[mi]["body"]): return true
-                    mi += 1
-        elif k == "DeferStmt":
-            if stmts_use_shell(st["body"]): return true
-        elif k == "MatchStmt":
-            if expr_uses_shell(st["expr"]): return true
-            var msa = st["arms"]
-            var msai = 0
-            while msai < msa.length():
-                if stmts_use_shell(msa[msai]["body"]): return true
-                msai += 1
-        i += 1
-    return false
 
 fn stmts_has_value_return(stmts):
     if stmts == null: return false
@@ -275,8 +202,16 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
             pei += 1
         return false
 
-    // Passe d'optimisation AST (constant folding, dead branch & unreachable code elimination)
+    // Passe 0 : verification statique graduelle AVANT optimisation/inlining !
+    var tc_ctx = { "has_error": false }
+    if not typecheck_program(stmts, tc_ctx):
+        return false
+
+    // Passe d'optimisation AST (constant folding, inlining, dead branch & code mort)
     stmts = optimize_program(stmts)
+
+    var feats = { "gui": false, "shell": false, "variants": false, "buffers": false, "bitwise": false, "trig": false }
+    scan_stmts_features(stmts, feats)
 
     var ctx = {
         "rdata_buf": [],
@@ -310,8 +245,12 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
         "loop_continues": [],
         "loop_depth": 0,
         "loop_scope_depth": 0,
-        "uses_gui": stmts_use_gui(stmts),
-        "uses_shell": stmts_use_shell(stmts),
+        "uses_gui": feats["gui"],
+        "uses_shell": feats["shell"],
+        "uses_variants": feats["variants"],
+        "uses_buffers": feats["buffers"],
+        "uses_bitwise": feats["bitwise"],
+        "uses_trig": feats["trig"],
         "has_error": false
     }
 
@@ -380,10 +319,6 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
                     ctx["method_dispatch"][rname].add([tid, mfn["name"]])
                     mi += 1
         esi += 1
-
-    // 1b. Verification statique graduelle (types, traits/impl, match exhaustif, '?')
-    if not typecheck_program(stmts, ctx):
-        return false
 
     // 1c. Enregistrer les methodes des blocs impl dans entity_methods & method_dispatch
     var ii_impl = 0

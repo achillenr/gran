@@ -75,7 +75,7 @@ fn emit_load_cstr(buf, ctx, dst_reg, text):
 
 fn emit_rt_core(buf, ctx):
     // -------------------------------------------------------------
-    // 1. rt_alloc(rcx = raw_bytes) -> rax = ptr (avec garde OOM)
+    // 1. rt_alloc(rcx = raw_bytes) & rt_alloc_zero(rcx = raw_bytes, HEAP_ZERO_MEMORY=8)
     // -------------------------------------------------------------
     var f_alloc = rt_begin(buf, ctx, "rt_alloc", [], 32)
     emit_mov_rr(buf, reg_r8(), reg_rcx())
@@ -88,6 +88,18 @@ fn emit_rt_core(buf, ctx):
     emit_call_iat(buf, ctx, "iat_exit")
     patch_here(buf, jnz_alloc_ok)
     rt_end(buf, f_alloc)
+
+    var f_allocz = rt_begin(buf, ctx, "rt_alloc_zero", [], 32)
+    emit_mov_rr(buf, reg_r8(), reg_rcx())
+    emit_mov_ri32(buf, reg_rdx(), 8) // HEAP_ZERO_MEMORY (zero-page OS instantane pour gros buffers !)
+    emit_mov_rr(buf, reg_rcx(), reg_r13()) // hHeap
+    emit_call_iat(buf, ctx, "iat_heapalloc")
+    emit_test_rr(buf, reg_rax(), reg_rax())
+    var jnz_allocz_ok = emit_jcc_ph(buf, cond_jne())
+    emit_mov_ri32(buf, reg_rcx(), 1)
+    emit_call_iat(buf, ctx, "iat_exit")
+    patch_here(buf, jnz_allocz_ok)
+    rt_end(buf, f_allocz)
 
     // -------------------------------------------------------------
     // 2. rt_free(rcx = ptr)
@@ -1238,13 +1250,14 @@ fn emit_rt_core(buf, ctx):
     var jmp_ts_done8 = emit_jmp_ph(buf)
 
     patch_here(buf, jne_ts_ndict)
-    emit_cmp_ri(buf, reg_rax(), -4) // Variant Option/Result
-    var jne_ts_nvar = emit_jcc_ph(buf, cond_jne())
-    emit_mov_rr(buf, reg_rcx(), reg_rbx())
-    emit_call_rt(buf, ctx, "rt_variant_to_str")
-    var jmp_ts_done_v = emit_jmp_ph(buf)
-
-    patch_here(buf, jne_ts_nvar)
+    var jmp_ts_done_v = -1
+    if ctx["uses_variants"]:
+        emit_cmp_ri(buf, reg_rax(), -4) // Variant Option/Result
+        var jne_ts_nvar = emit_jcc_ph(buf, cond_jne())
+        emit_mov_rr(buf, reg_rcx(), reg_rbx())
+        emit_call_rt(buf, ctx, "rt_variant_to_str")
+        jmp_ts_done_v = emit_jmp_ph(buf)
+        patch_here(buf, jne_ts_nvar)
     emit_cmp_ri(buf, reg_rax(), -6) // fn
     var jne_ts_nfn = emit_jcc_ph(buf, cond_jne())
     emit_load_immortal_str(buf, ctx, reg_rax(), "<fn>")
@@ -1283,7 +1296,7 @@ fn emit_rt_core(buf, ctx):
     patch_here(buf, jmp_ts_done8)
     patch_here(buf, jmp_ts_done9)
     patch_here(buf, jmp_ts_done10)
-    patch_here(buf, jmp_ts_done_v)
+    if jmp_ts_done_v >= 0: patch_here(buf, jmp_ts_done_v)
     patch_here(buf, jmp_ts_db7)
     patch_here(buf, jmp_ts_db8)
     patch_here(buf, jmp_ts_db9)
@@ -2288,166 +2301,8 @@ fn emit_rt_core(buf, ctx):
     patch_here(buf, jmp_abs_d3)
     rt_end(buf, f_abs)
 
-    var f_sqrt = rt_begin(buf, ctx, "rt_math_sqrt", [], 32)
-    emit_call_rt(buf, ctx, "rt_to_double")
-    // Propager NaN (ne pas ecraser -qNaN en 0.0 !)
-    emit_ucomisd(buf, xmm0(), xmm0())
-    var jp_sq_nan = emit_jcc_ph(buf, cond_jp())
-    emit_test_rr(buf, reg_rax(), reg_rax())
-    var jns_sq_ok = emit_jcc_ph(buf, cond_jns())
-    emit_xor_rr(buf, reg_rax(), reg_rax())
-    emit_movq_xmm_r(buf, xmm0(), reg_rax())
-    patch_here(buf, jns_sq_ok)
-    emit_sqrtsd(buf, xmm0(), xmm0())
-    patch_here(buf, jp_sq_nan)
-    emit_movq_r_xmm(buf, reg_rcx(), xmm0())
-    emit_call_rt(buf, ctx, "rt_float_new")
-    rt_end(buf, f_sqrt)
-
-    // sin(x) avec reduction d'argument fprem1 modulo 2*pi
-    var f_sin = rt_begin(buf, ctx, "rt_math_sin", [], 48)
-    emit_call_rt(buf, ctx, "rt_to_double")
-    emit_mov_mr(buf, reg_rsp(), 32, reg_rax())
-    emit_fldpi(buf)
-    emit_fadd_st0_st0(buf) // st(0) = 2*pi
-    emit_fld_m64(buf, reg_rsp(), 32) // st(0)=x, st(1)=2*pi
-    var sin_red_loop = buf.length()
-    emit_fprem1(buf)
-    emit_fnstsw_ax(buf)
-    emit_test_r32i(buf, reg_rax(), 1024)
-    emit_jcc_to(buf, cond_jne(), sin_red_loop)
-    emit_fstp_st1(buf)
-    emit_fsin(buf)
-    emit_fstp_m64(buf, reg_rsp(), 32)
-    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 32)
-    emit_call_rt(buf, ctx, "rt_float_new")
-    rt_end(buf, f_sin)
-
-    // cos(x) avec reduction d'argument fprem1 modulo 2*pi
-    var f_cos = rt_begin(buf, ctx, "rt_math_cos", [], 48)
-    emit_call_rt(buf, ctx, "rt_to_double")
-    emit_mov_mr(buf, reg_rsp(), 32, reg_rax())
-    emit_fldpi(buf)
-    emit_fadd_st0_st0(buf) // st(0) = 2*pi
-    emit_fld_m64(buf, reg_rsp(), 32) // st(0)=x, st(1)=2*pi
-    var cos_red_loop = buf.length()
-    emit_fprem1(buf)
-    emit_fnstsw_ax(buf)
-    emit_test_r32i(buf, reg_rax(), 1024)
-    emit_jcc_to(buf, cond_jne(), cos_red_loop)
-    emit_fstp_st1(buf)
-    emit_fcos(buf)
-    emit_fstp_m64(buf, reg_rsp(), 32)
-    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 32)
-    emit_call_rt(buf, ctx, "rt_float_new")
-    rt_end(buf, f_cos)
-
-    // rt_math_pow(rcx=base, rdx=exp) -> exact pour exposants entiers + x87 2^(exp*log2(base)) pour fractionnaires !
-    var f_pow = rt_begin(buf, ctx, "rt_math_pow", [reg_rbx(), reg_rsi()], 64)
-    emit_mov_rr(buf, reg_rsi(), reg_rdx()) // exp_val
-    emit_call_rt(buf, ctx, "rt_to_double")
-    emit_mov_rr(buf, reg_rbx(), reg_rax()) // base double bits
-    emit_mov_mr(buf, reg_rsp(), 32, reg_rax()) // [rsp+32] = base_dbl
-    emit_mov_rr(buf, reg_rcx(), reg_rsi())
-    emit_call_rt(buf, ctx, "rt_to_double")
-    emit_mov_mr(buf, reg_rsp(), 40, reg_rax()) // [rsp+40] = exp_dbl (xmm0 = exp_dbl)
-    // Si exp_dbl == 0.0 -> 1.0
-    emit_mov_rr(buf, reg_rcx(), reg_rax())
-    emit_shl_ri(buf, reg_rcx(), 1)
-    emit_test_rr(buf, reg_rcx(), reg_rcx())
-    var jnz_pow_nzexp = emit_jcc_ph(buf, cond_jne())
-    emit_mov_ri32(buf, reg_rax(), 1)
-    emit_cvtsi2sd(buf, xmm0(), reg_rax())
-    emit_movq_r_xmm(buf, reg_rcx(), xmm0())
-    var jmp_pow_box0 = emit_jmp_ph(buf)
-
-    patch_here(buf, jnz_pow_nzexp)
-    // Tester si exp_dbl est un entier exact dans [-2^30, 2^30]
-    emit_ucomisd(buf, xmm0(), xmm0())
-    var jp_pow_frac = emit_jcc_ph(buf, cond_jp())
-    emit_cvttsd2si(buf, reg_rax(), xmm0())
-    emit_cvtsi2sd(buf, xmm2(), reg_rax())
-    emit_ucomisd(buf, xmm2(), xmm0())
-    var jne_pow_frac = emit_jcc_ph(buf, cond_jne())
-    emit_cmp_ri(buf, reg_rax(), 1073741824)
-    var jg_pow_frac = emit_jcc_ph(buf, cond_jg())
-    emit_cmp_ri(buf, reg_rax(), -1073741824)
-    var jl_pow_frac = emit_jcc_ph(buf, cond_jl())
-
-    // Chemin entier rapide (exponentiation binaire, gere bases negatives !)
-    emit_movq_xmm_r(buf, xmm1(), reg_rbx()) // base
-    emit_mov_ri32(buf, reg_rdx(), 1)
-    emit_cvtsi2sd(buf, xmm0(), reg_rdx()) // res = 1.0
-    emit_xor_rr(buf, reg_r8(), reg_r8())  // neg_exp = 0
-    emit_cmp_ri(buf, reg_rax(), 0)
-    var jge_pow_loop = emit_jcc_ph(buf, cond_jge())
-    emit_mov_ri32(buf, reg_r8(), 1)
-    emit_neg_r(buf, reg_rax())
-    patch_here(buf, jge_pow_loop)
-    var pow_loop = buf.length()
-    emit_test_rr(buf, reg_rax(), reg_rax())
-    var jz_pow_done = emit_jcc_ph(buf, cond_je())
-    emit_test_ri(buf, reg_rax(), 1)
-    var jz_pow_even = emit_jcc_ph(buf, cond_je())
-    emit_mulsd(buf, xmm0(), xmm1())
-    patch_here(buf, jz_pow_even)
-    emit_mulsd(buf, xmm1(), xmm1())
-    emit_shr_ri(buf, reg_rax(), 1)
-    emit_jmp_to(buf, pow_loop)
-    patch_here(buf, jz_pow_done)
-    emit_test_rr(buf, reg_r8(), reg_r8())
-    var jz_pow_box = emit_jcc_ph(buf, cond_je())
-    emit_mov_ri32(buf, reg_rdx(), 1)
-    emit_cvtsi2sd(buf, xmm2(), reg_rdx())
-    emit_divsd(buf, xmm2(), xmm0())
-    emit_movq_r_xmm(buf, reg_rcx(), xmm2())
-    var jmp_pow_box = emit_jmp_ph(buf)
-    patch_here(buf, jz_pow_box)
-    emit_movq_r_xmm(buf, reg_rcx(), xmm0())
-    var jmp_pow_box2 = emit_jmp_ph(buf)
-
-    // Chemin fractionnaire general : 2^(exp * log2(base)) via x87
-    patch_here(buf, jp_pow_frac)
-    patch_here(buf, jne_pow_frac)
-    patch_here(buf, jg_pow_frac)
-    patch_here(buf, jl_pow_frac)
-    // Si base == 0.0 -> 0.0 (si exp > 0) ou +Inf (si exp < 0)
-    emit_mov_rr(buf, reg_rax(), reg_rbx())
-    emit_shl_ri(buf, reg_rax(), 1)
-    emit_test_rr(buf, reg_rax(), reg_rax())
-    var jnz_pow_fx87 = emit_jcc_ph(buf, cond_jne())
-    emit_mov_rm(buf, reg_rax(), reg_rsp(), 40)
-    emit_test_rr(buf, reg_rax(), reg_rax())
-    var js_pow_zinf = emit_jcc_ph(buf, cond_js())
-    emit_xor_rr(buf, reg_rcx(), reg_rcx())
-    var jmp_pow_box3 = emit_jmp_ph(buf)
-    patch_here(buf, js_pow_zinf)
-    emit_mov_r_u64_parts(buf, reg_rcx(), 2146435072, 0) // +Inf
-    var jmp_pow_box4 = emit_jmp_ph(buf)
-
-    patch_here(buf, jnz_pow_fx87)
-    emit_fld_m64(buf, reg_rsp(), 40) // st(0) = exp
-    emit_fld_m64(buf, reg_rsp(), 32) // st(0) = base, st(1) = exp
-    emit_fyl2x(buf)                  // st(0) = exp * log2(base)
-    emit_fld_st0(buf)                // st(0) = y, st(1) = y
-    emit_frndint(buf)                // st(0) = int(y), st(1) = y
-    emit_fsub_st1_st0(buf)           // st(1) = frac(y) in [-0.5, 0.5], st(0) = int(y)
-    emit_fxch_st1(buf)               // st(0) = frac(y), st(1) = int(y)
-    emit_f2xm1(buf)                  // st(0) = 2^frac - 1
-    emit_fld1(buf)
-    emit_faddp_st1(buf)              // st(0) = 2^frac, st(1) = int(y)
-    emit_fscale(buf)                 // st(0) = 2^frac * 2^int = base^exp
-    emit_fstp_st1(buf)               // pop int(y), st(0) = result
-    emit_fstp_m64(buf, reg_rsp(), 32)
-    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 32)
-
-    patch_here(buf, jmp_pow_box0)
-    patch_here(buf, jmp_pow_box)
-    patch_here(buf, jmp_pow_box2)
-    patch_here(buf, jmp_pow_box3)
-    patch_here(buf, jmp_pow_box4)
-    emit_call_rt(buf, ctx, "rt_float_new")
-    rt_end(buf, f_pow)
+    if ctx["uses_trig"]:
+        emit_rt_math_trig(buf, ctx)
 
     // min / max / clamp : propagation symetrique de NaN + zero push16 dans shadow space !
     var f_min = rt_begin(buf, ctx, "rt_math_min", [reg_rbx(), reg_rsi()], 48)
@@ -3133,6 +2988,175 @@ fn emit_rt_core(buf, ctx):
     patch_here(buf, jmp_cts_done)
     rt_end(buf, f_cts)
 
+    if ctx["uses_bitwise"]:
+        emit_rt_bitwise(buf, ctx)
+    if ctx["uses_variants"]:
+        emit_rt_variants(buf, ctx)
+
+fn emit_rt_math_trig(buf, ctx):
+    var f_sqrt = rt_begin(buf, ctx, "rt_math_sqrt", [], 32)
+    emit_call_rt(buf, ctx, "rt_to_double")
+    // Propager NaN (ne pas ecraser -qNaN en 0.0 !)
+    emit_ucomisd(buf, xmm0(), xmm0())
+    var jp_sq_nan = emit_jcc_ph(buf, cond_jp())
+    emit_test_rr(buf, reg_rax(), reg_rax())
+    var jns_sq_ok = emit_jcc_ph(buf, cond_jns())
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    emit_movq_xmm_r(buf, xmm0(), reg_rax())
+    patch_here(buf, jns_sq_ok)
+    emit_sqrtsd(buf, xmm0(), xmm0())
+    patch_here(buf, jp_sq_nan)
+    emit_movq_r_xmm(buf, reg_rcx(), xmm0())
+    emit_call_rt(buf, ctx, "rt_float_new")
+    rt_end(buf, f_sqrt)
+
+    // sin(x) avec reduction d'argument fprem1 modulo 2*pi
+    var f_sin = rt_begin(buf, ctx, "rt_math_sin", [], 48)
+    emit_call_rt(buf, ctx, "rt_to_double")
+    emit_mov_mr(buf, reg_rsp(), 32, reg_rax())
+    emit_fldpi(buf)
+    emit_fadd_st0_st0(buf) // st(0) = 2*pi
+    emit_fld_m64(buf, reg_rsp(), 32) // st(0)=x, st(1)=2*pi
+    var sin_red_loop = buf.length()
+    emit_fprem1(buf)
+    emit_fnstsw_ax(buf)
+    emit_test_r32i(buf, reg_rax(), 1024)
+    emit_jcc_to(buf, cond_jne(), sin_red_loop)
+    emit_fstp_st1(buf)
+    emit_fsin(buf)
+    emit_fstp_m64(buf, reg_rsp(), 32)
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 32)
+    emit_call_rt(buf, ctx, "rt_float_new")
+    rt_end(buf, f_sin)
+
+    // cos(x) avec reduction d'argument fprem1 modulo 2*pi
+    var f_cos = rt_begin(buf, ctx, "rt_math_cos", [], 48)
+    emit_call_rt(buf, ctx, "rt_to_double")
+    emit_mov_mr(buf, reg_rsp(), 32, reg_rax())
+    emit_fldpi(buf)
+    emit_fadd_st0_st0(buf) // st(0) = 2*pi
+    emit_fld_m64(buf, reg_rsp(), 32) // st(0)=x, st(1)=2*pi
+    var cos_red_loop = buf.length()
+    emit_fprem1(buf)
+    emit_fnstsw_ax(buf)
+    emit_test_r32i(buf, reg_rax(), 1024)
+    emit_jcc_to(buf, cond_jne(), cos_red_loop)
+    emit_fstp_st1(buf)
+    emit_fcos(buf)
+    emit_fstp_m64(buf, reg_rsp(), 32)
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 32)
+    emit_call_rt(buf, ctx, "rt_float_new")
+    rt_end(buf, f_cos)
+
+    // rt_math_pow(rcx=base, rdx=exp) -> exact pour exposants entiers + x87 2^(exp*log2(base)) pour fractionnaires !
+    var f_pow = rt_begin(buf, ctx, "rt_math_pow", [reg_rbx(), reg_rsi()], 64)
+    emit_mov_rr(buf, reg_rsi(), reg_rdx()) // exp_val
+    emit_call_rt(buf, ctx, "rt_to_double")
+    emit_mov_rr(buf, reg_rbx(), reg_rax()) // base double bits
+    emit_mov_mr(buf, reg_rsp(), 32, reg_rax()) // [rsp+32] = base_dbl
+    emit_mov_rr(buf, reg_rcx(), reg_rsi())
+    emit_call_rt(buf, ctx, "rt_to_double")
+    emit_mov_mr(buf, reg_rsp(), 40, reg_rax()) // [rsp+40] = exp_dbl (xmm0 = exp_dbl)
+    // Si exp_dbl == 0.0 -> 1.0
+    emit_mov_rr(buf, reg_rcx(), reg_rax())
+    emit_shl_ri(buf, reg_rcx(), 1)
+    emit_test_rr(buf, reg_rcx(), reg_rcx())
+    var jnz_pow_nzexp = emit_jcc_ph(buf, cond_jne())
+    emit_mov_ri32(buf, reg_rax(), 1)
+    emit_cvtsi2sd(buf, xmm0(), reg_rax())
+    emit_movq_r_xmm(buf, reg_rcx(), xmm0())
+    var jmp_pow_box0 = emit_jmp_ph(buf)
+
+    patch_here(buf, jnz_pow_nzexp)
+    // Tester si exp_dbl est un entier exact dans [-2^30, 2^30]
+    emit_ucomisd(buf, xmm0(), xmm0())
+    var jp_pow_frac = emit_jcc_ph(buf, cond_jp())
+    emit_cvttsd2si(buf, reg_rax(), xmm0())
+    emit_cvtsi2sd(buf, xmm2(), reg_rax())
+    emit_ucomisd(buf, xmm2(), xmm0())
+    var jne_pow_frac = emit_jcc_ph(buf, cond_jne())
+    emit_cmp_ri(buf, reg_rax(), 1073741824)
+    var jg_pow_frac = emit_jcc_ph(buf, cond_jg())
+    emit_cmp_ri(buf, reg_rax(), -1073741824)
+    var jl_pow_frac = emit_jcc_ph(buf, cond_jl())
+
+    // Chemin entier rapide (exponentiation binaire, gere bases negatives !)
+    emit_movq_xmm_r(buf, xmm1(), reg_rbx()) // base
+    emit_mov_ri32(buf, reg_rdx(), 1)
+    emit_cvtsi2sd(buf, xmm0(), reg_rdx()) // res = 1.0
+    emit_xor_rr(buf, reg_r8(), reg_r8())  // neg_exp = 0
+    emit_cmp_ri(buf, reg_rax(), 0)
+    var jge_pow_loop = emit_jcc_ph(buf, cond_jge())
+    emit_mov_ri32(buf, reg_r8(), 1)
+    emit_neg_r(buf, reg_rax())
+    patch_here(buf, jge_pow_loop)
+    var pow_loop = buf.length()
+    emit_test_rr(buf, reg_rax(), reg_rax())
+    var jz_pow_done = emit_jcc_ph(buf, cond_je())
+    emit_test_ri(buf, reg_rax(), 1)
+    var jz_pow_even = emit_jcc_ph(buf, cond_je())
+    emit_mulsd(buf, xmm0(), xmm1())
+    patch_here(buf, jz_pow_even)
+    emit_mulsd(buf, xmm1(), xmm1())
+    emit_shr_ri(buf, reg_rax(), 1)
+    emit_jmp_to(buf, pow_loop)
+    patch_here(buf, jz_pow_done)
+    emit_test_rr(buf, reg_r8(), reg_r8())
+    var jz_pow_box = emit_jcc_ph(buf, cond_je())
+    emit_mov_ri32(buf, reg_rdx(), 1)
+    emit_cvtsi2sd(buf, xmm2(), reg_rdx())
+    emit_divsd(buf, xmm2(), xmm0())
+    emit_movq_r_xmm(buf, reg_rcx(), xmm2())
+    var jmp_pow_box = emit_jmp_ph(buf)
+    patch_here(buf, jz_pow_box)
+    emit_movq_r_xmm(buf, reg_rcx(), xmm0())
+    var jmp_pow_box2 = emit_jmp_ph(buf)
+
+    // Chemin fractionnaire general : 2^(exp * log2(base)) via x87
+    patch_here(buf, jp_pow_frac)
+    patch_here(buf, jne_pow_frac)
+    patch_here(buf, jg_pow_frac)
+    patch_here(buf, jl_pow_frac)
+    // Si base == 0.0 -> 0.0 (si exp > 0) ou +Inf (si exp < 0)
+    emit_mov_rr(buf, reg_rax(), reg_rbx())
+    emit_shl_ri(buf, reg_rax(), 1)
+    emit_test_rr(buf, reg_rax(), reg_rax())
+    var jnz_pow_fx87 = emit_jcc_ph(buf, cond_jne())
+    emit_mov_rm(buf, reg_rax(), reg_rsp(), 40)
+    emit_test_rr(buf, reg_rax(), reg_rax())
+    var js_pow_zinf = emit_jcc_ph(buf, cond_js())
+    emit_xor_rr(buf, reg_rcx(), reg_rcx())
+    var jmp_pow_box3 = emit_jmp_ph(buf)
+    patch_here(buf, js_pow_zinf)
+    emit_mov_r_u64_parts(buf, reg_rcx(), 2146435072, 0) // +Inf
+    var jmp_pow_box4 = emit_jmp_ph(buf)
+
+    patch_here(buf, jnz_pow_fx87)
+    emit_fld_m64(buf, reg_rsp(), 40) // st(0) = exp
+    emit_fld_m64(buf, reg_rsp(), 32) // st(0) = base, st(1) = exp
+    emit_fyl2x(buf)                  // st(0) = exp * log2(base)
+    emit_fld_st0(buf)                // st(0) = y, st(1) = y
+    emit_frndint(buf)                // st(0) = int(y), st(1) = y
+    emit_fsub_st1_st0(buf)           // st(1) = frac(y) in [-0.5, 0.5], st(0) = int(y)
+    emit_fxch_st1(buf)               // st(0) = frac(y), st(1) = int(y)
+    emit_f2xm1(buf)                  // st(0) = 2^frac - 1
+    emit_fld1(buf)
+    emit_faddp_st1(buf)              // st(0) = 2^frac, st(1) = int(y)
+    emit_fscale(buf)                 // st(0) = 2^frac * 2^int = base^exp
+    emit_fstp_st1(buf)               // pop int(y), st(0) = result
+    emit_fstp_m64(buf, reg_rsp(), 32)
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 32)
+
+    patch_here(buf, jmp_pow_box0)
+    patch_here(buf, jmp_pow_box)
+    patch_here(buf, jmp_pow_box2)
+    patch_here(buf, jmp_pow_box3)
+    patch_here(buf, jmp_pow_box4)
+    emit_call_rt(buf, ctx, "rt_float_new")
+    rt_end(buf, f_pow)
+
+
+fn emit_rt_bitwise(buf, ctx):
     // rt_bitnot(rcx = val) -> rax = NaN-boxed ~int48
     var f_bnot = rt_begin(buf, ctx, "rt_bitnot", [], 32)
     emit_call_rt(buf, ctx, "rt_to_int")
@@ -3241,6 +3265,8 @@ fn emit_rt_core(buf, ctx):
     patch_here(buf, jmp_shr_d)
     rt_end(buf, f_shr)
 
+
+fn emit_rt_variants(buf, ctx):
     // -------------------------------------------------------------
     // 25c. Variants Option / Result (type_id = -4, 32 octets)
     // Layout : [0]=rc, [8]=-4, [16]=tag (1=Some, 2=None, 3=Ok, 4=Err), [24]=payload
