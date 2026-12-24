@@ -51,6 +51,9 @@ fn scan_expr_features(e, feats):
                 feats["variants"] = true
             elif nm == "bytes" or nm == "u8_buf" or nm == "i64_buf" or nm == "f64_buf" or nm == "file_read_bytes":
                 feats["buffers"] = true
+            elif nm == "f64_sum" or nm == "f64_dot" or nm == "f64_axpy" or nm == "bytes_eq" or nm == "bytes_xor":
+                feats["buffers"] = true
+                feats["simd"] = true
             elif nm == "sqrt" or nm == "sin" or nm == "cos" or nm == "pow":
                 feats["trig"] = true
         scan_expr_features(e["callee"], feats)
@@ -210,7 +213,7 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
     // Passe d'optimisation AST (constant folding, inlining, dead branch & code mort)
     stmts = optimize_program(stmts)
 
-    var feats = { "gui": false, "shell": false, "variants": false, "buffers": false, "bitwise": false, "trig": false }
+    var feats = { "gui": false, "shell": false, "variants": false, "buffers": false, "bitwise": false, "trig": false, "simd": false }
     scan_stmts_features(stmts, feats)
 
     var ctx = {
@@ -254,6 +257,7 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
         "uses_shell": feats["shell"],
         "uses_variants": feats["variants"],
         "uses_buffers": feats["buffers"],
+        "uses_simd": feats["simd"],
         "uses_bitwise": feats["bitwise"],
         "uses_trig": feats["trig"],
         "has_error": false

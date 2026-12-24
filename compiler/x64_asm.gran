@@ -885,6 +885,178 @@ fn emit_ucomisd_xm(buf, x1, base, disp):
     buf.add(46) // 0F 2E
     emit_mem_modrm(buf, x1, base, disp)
 
+// --- [7b] INSTRUCTIONS SIMD SSE2 128-BIT & AVX2/FMA3 256-BIT ---
+
+fn emit_movupd_xm_idx(buf, dst_x, base, index, scale, disp):
+    buf.add(102) // 0x66
+    emit_rex_rxb(buf, 0, dst_x, index, base)
+    buf.add(15)
+    buf.add(16) // 0F 10
+    emit_idx_modrm(buf, dst_x, base, index, scale, disp)
+
+fn emit_movupd_mx_idx(buf, base, index, scale, disp, src_x):
+    buf.add(102) // 0x66
+    emit_rex_rxb(buf, 0, src_x, index, base)
+    buf.add(15)
+    buf.add(17) // 0F 11
+    emit_idx_modrm(buf, src_x, base, index, scale, disp)
+
+fn emit_addpd_rr(buf, dst_x, src_x):
+    buf.add(102)
+    emit_rex_rb(buf, 0, dst_x, src_x)
+    buf.add(15)
+    buf.add(88) // 0F 58
+    buf.add(emit_modrm(3, dst_x, src_x))
+
+fn emit_subpd_rr(buf, dst_x, src_x):
+    buf.add(102)
+    emit_rex_rb(buf, 0, dst_x, src_x)
+    buf.add(15)
+    buf.add(92) // 0F 5C
+    buf.add(emit_modrm(3, dst_x, src_x))
+
+fn emit_mulpd_rr(buf, dst_x, src_x):
+    buf.add(102)
+    emit_rex_rb(buf, 0, dst_x, src_x)
+    buf.add(15)
+    buf.add(89) // 0F 59
+    buf.add(emit_modrm(3, dst_x, src_x))
+
+fn emit_divpd_rr(buf, dst_x, src_x):
+    buf.add(102)
+    emit_rex_rb(buf, 0, dst_x, src_x)
+    buf.add(15)
+    buf.add(94) // 0F 5E
+    buf.add(emit_modrm(3, dst_x, src_x))
+
+fn emit_haddpd_rr(buf, dst_x, src_x):
+    buf.add(102)
+    emit_rex_rb(buf, 0, dst_x, src_x)
+    buf.add(15)
+    buf.add(124) // 0F 7C (SSE3)
+    buf.add(emit_modrm(3, dst_x, src_x))
+
+fn emit_unpckhpd_rr(buf, dst_x, src_x):
+    buf.add(102)
+    emit_rex_rb(buf, 0, dst_x, src_x)
+    buf.add(15)
+    buf.add(21) // 0F 15 (SSE2 garanti)
+    buf.add(emit_modrm(3, dst_x, src_x))
+
+fn emit_shufpd_rri(buf, dst_x, src_x, imm8):
+    buf.add(102)
+    emit_rex_rb(buf, 0, dst_x, src_x)
+    buf.add(15)
+    buf.add(198) // 0F C6
+    buf.add(emit_modrm(3, dst_x, src_x))
+    write_u8(buf, imm8)
+
+fn emit_movdqu_xm_idx(buf, dst_x, base, index, scale, disp):
+    buf.add(243) // 0xF3
+    emit_rex_rxb(buf, 0, dst_x, index, base)
+    buf.add(15)
+    buf.add(111) // 0F 6F
+    emit_idx_modrm(buf, dst_x, base, index, scale, disp)
+
+fn emit_movdqu_mx_idx(buf, base, index, scale, disp, src_x):
+    buf.add(243) // 0xF3
+    emit_rex_rxb(buf, 0, src_x, index, base)
+    buf.add(15)
+    buf.add(127) // 0F 7F
+    emit_idx_modrm(buf, src_x, base, index, scale, disp)
+
+fn emit_pxor_rr(buf, dst_x, src_x):
+    buf.add(102)
+    emit_rex_rb(buf, 0, dst_x, src_x)
+    buf.add(15)
+    buf.add(239) // 0F EF
+    buf.add(emit_modrm(3, dst_x, src_x))
+
+fn emit_pand_rr(buf, dst_x, src_x):
+    buf.add(102)
+    emit_rex_rb(buf, 0, dst_x, src_x)
+    buf.add(15)
+    buf.add(219) // 0F DB
+    buf.add(emit_modrm(3, dst_x, src_x))
+
+fn emit_por_rr(buf, dst_x, src_x):
+    buf.add(102)
+    emit_rex_rb(buf, 0, dst_x, src_x)
+    buf.add(15)
+    buf.add(235) // 0F EB
+    buf.add(emit_modrm(3, dst_x, src_x))
+
+fn emit_pcmpeqb_rr(buf, dst_x, src_x):
+    buf.add(102)
+    emit_rex_rb(buf, 0, dst_x, src_x)
+    buf.add(15)
+    buf.add(116) // 0F 74
+    buf.add(emit_modrm(3, dst_x, src_x))
+
+fn emit_pmovmskb_rx(buf, dst_gp, src_x):
+    buf.add(102)
+    emit_rex_rb(buf, 0, dst_gp, src_x)
+    buf.add(15)
+    buf.add(215) // 0F D7
+    buf.add(emit_modrm(3, dst_gp, src_x))
+
+// VEX 3-byte prefix (AVX2 / FMA3 256-bit)
+fn emit_vex3(buf, r_reg, x_reg, b_reg, mmmmm, w, vvvv, l, pp):
+    var r_bit = 1
+    if r_reg >= 8: r_bit = 0
+    var x_bit = 1
+    if x_reg >= 8: x_bit = 0
+    var b_bit = 1
+    if b_reg >= 8: b_bit = 0
+    buf.add(196) // 0xC4
+    buf.add((r_bit * 128) + (x_bit * 64) + (b_bit * 32) + mmmmm)
+    buf.add((w * 128) + ((15 - vvvv) * 8) + (l * 4) + pp)
+
+fn emit_vxorpd_rrr(buf, dst_y, s1_y, s2_y):
+    emit_vex3(buf, dst_y, 0, s2_y, 1, 0, s1_y, 1, 1)
+    buf.add(87) // 0x57
+    buf.add(emit_modrm(3, dst_y, s2_y))
+
+fn emit_vmovupd_ym_idx(buf, dst_y, base, index, scale, disp):
+    emit_vex3(buf, dst_y, index, base, 1, 0, 0, 1, 1)
+    buf.add(16) // 0x10
+    emit_idx_modrm(buf, dst_y, base, index, scale, disp)
+
+fn emit_vmovupd_my_idx(buf, base, index, scale, disp, src_y):
+    emit_vex3(buf, src_y, index, base, 1, 0, 0, 1, 1)
+    buf.add(17) // 0x11
+    emit_idx_modrm(buf, src_y, base, index, scale, disp)
+
+fn emit_vaddpd_rrr(buf, dst_y, s1_y, s2_y):
+    emit_vex3(buf, dst_y, 0, s2_y, 1, 0, s1_y, 1, 1)
+    buf.add(88) // 0x58
+    buf.add(emit_modrm(3, dst_y, s2_y))
+
+fn emit_vmulpd_rrr(buf, dst_y, s1_y, s2_y):
+    emit_vex3(buf, dst_y, 0, s2_y, 1, 0, s1_y, 1, 1)
+    buf.add(89) // 0x59
+    buf.add(emit_modrm(3, dst_y, s2_y))
+
+fn emit_vfmadd231pd_rrr(buf, dst_y, s1_y, s2_y):
+    emit_vex3(buf, dst_y, 0, s2_y, 2, 1, s1_y, 1, 1)
+    buf.add(184) // 0xB8 (FMA3: dst = s1 * s2 + dst)
+    buf.add(emit_modrm(3, dst_y, s2_y))
+
+fn emit_vextractf128_xxi(buf, dst_x, src_y, imm8):
+    emit_vex3(buf, src_y, 0, dst_x, 3, 0, 0, 1, 1)
+    buf.add(25) // 0x19
+    buf.add(emit_modrm(3, src_y, dst_x))
+    write_u8(buf, imm8)
+
+fn emit_vzeroupper(buf):
+    buf.add(197) // C5 F8 77
+    buf.add(248)
+    buf.add(119)
+
+fn emit_cpuid(buf):
+    buf.add(15)
+    buf.add(162) // 0F A2
+
 fn emit_fld_m64(buf, base, disp):
     emit_rex_rb(buf, 0, 0, base)
     buf.add(221) // 0xDD /0

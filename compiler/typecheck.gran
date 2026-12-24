@@ -211,11 +211,11 @@ fn tc_infer_expr(expr, scopes, tc, in_fn):
         // Builtins connus
         if cname == "str" or cname == "chr" or cname == "typeof" or cname == "file_read" or cname == "cwd" or cname == "input" or cname == "stdin_read":
             return "string"
-        if cname == "int" or cname == "ord" or cname == "floor" or cname == "ceil" or cname == "round" or cname == "get_ticks" or cname == "random" or cname == "rgb":
+        if cname == "int" or cname == "ord" or cname == "floor" or cname == "ceil" or cname == "round" or cname == "get_ticks" or cname == "random" or cname == "rgb" or cname == "f64_axpy" or cname == "bytes_xor":
             return "int"
-        if cname == "float" or cname == "sqrt" or cname == "sin" or cname == "cos" or cname == "pow":
+        if cname == "float" or cname == "sqrt" or cname == "sin" or cname == "cos" or cname == "pow" or cname == "f64_sum" or cname == "f64_dot":
             return "float"
-        if cname == "bool" or cname == "file_exists" or cname == "file_write" or cname == "file_remove" or cname == "chdir" or cname == "mkdir" or cname == "env_set":
+        if cname == "bool" or cname == "file_exists" or cname == "file_write" or cname == "file_remove" or cname == "chdir" or cname == "mkdir" or cname == "env_set" or cname == "bytes_eq":
             return "bool"
         if cname == "list_dir": return "list"
         if cname == "exec" or cname == "shell": return "dict"

@@ -608,8 +608,9 @@ fn cg_static_scalar_type(expr, env, ctx):
         return null
     if k == "CallExpr" and expr["callee"]["kind"] == "Identifier":
         var cnm = expr["callee"]["name"]
-        if cnm == "int" or cnm == "ord" or cnm == "get_ticks": return "int"
-        if cnm == "float" or cnm == "sqrt" or cnm == "sin" or cnm == "cos": return "float"
+        if cnm == "int" or cnm == "ord" or cnm == "get_ticks" or cnm == "f64_axpy" or cnm == "bytes_xor": return "int"
+        if cnm == "float" or cnm == "sqrt" or cnm == "sin" or cnm == "cos" or cnm == "f64_sum" or cnm == "f64_dot": return "float"
+        if cnm == "bytes_eq": return "bool"
         if ctx["fn_ret_types"] != null:
             var frt = ctx["fn_ret_types"][cnm]
             if frt == "int" or frt == "float" or frt == "bool":
@@ -3891,6 +3892,41 @@ fn compile_expr(buf, expr, env, ctx):
         if fn_name == "file_read_bytes":
             if check_arity(ctx, "file_read_bytes", argc, 1, ln): emit_rt_call_args(buf, cargs, "rt_file_read_bytes", env, ctx)
             return
+        if fn_name == "f64_sum":
+            if check_arity(ctx, "f64_sum", argc, 1, ln): emit_rt_call_args(buf, cargs, "rt_f64_sum", env, ctx)
+            return
+        if fn_name == "f64_dot":
+            if check_arity(ctx, "f64_dot", argc, 2, ln): emit_rt_call_args(buf, cargs, "rt_f64_dot", env, ctx)
+            return
+        if fn_name == "f64_axpy":
+            if check_arity(ctx, "f64_axpy", argc, 4, ln):
+                var t_ax = []
+                var s_ax = []
+                var axi = 0
+                while axi < 4:
+                    compile_expr(buf, cargs[axi], env, ctx)
+                    var tax = env_alloc_temp(env)
+                    emit_mov_mr(buf, reg_rbp(), -tax, reg_rax())
+                    t_ax.add(tax)
+                    s_ax.add(is_scalar_expr(cargs[axi], ctx))
+                    axi += 1
+                emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_ax[0])
+                emit_mov_rm(buf, reg_rdx(), reg_rbp(), -t_ax[1])
+                emit_mov_rm(buf, reg_r8(), reg_rbp(), -t_ax[2])
+                emit_mov_rm(buf, reg_r9(), reg_rbp(), -t_ax[3])
+                emit_call_rt(buf, ctx, "rt_f64_axpy")
+                var axj = 3
+                while axj >= 0:
+                    emit_release_temp_keep_rax(buf, t_ax[axj], s_ax[axj], env, ctx)
+                    env_free_temp(env, t_ax[axj])
+                    axj -= 1
+            return
+        if fn_name == "bytes_eq":
+            if check_arity(ctx, "bytes_eq", argc, 2, ln): emit_rt_call_args(buf, cargs, "rt_bytes_eq", env, ctx)
+            return
+        if fn_name == "bytes_xor":
+            if check_arity(ctx, "bytes_xor", argc, 3, ln): emit_rt_call_args(buf, cargs, "rt_bytes_xor", env, ctx)
+            return
         if fn_name == "bytes" or fn_name == "u8_buf" or fn_name == "i64_buf" or fn_name == "f64_buf":
             if check_arity(ctx, fn_name, argc, 1, ln):
                 var btid = -7
@@ -5310,8 +5346,169 @@ fn compile_stmt(buf, stmt, env, ctx):
                     ai_b += 1
 
             var body_u = stmt["body"]
+
+            // Phase 4 : Auto-vectorisation SSE2 128-bit sur boucles f64[] simples (reduction `s += a[i]` & elementwise `c[i] = a[i] op b[i]`) !
+            if body_u.length() == 2:
+                var st0 = body_u[0]
+                // Pattern 1 : s += a[i] ou s = s + a[i]
+                var vec_sum_var = null
+                var vec_sum_buf = null
+                if st0["kind"] == "CompoundAssignStmt" and st0["op"] == "+" and st0["target"]["kind"] == "Identifier":
+                    var sv = st0["target"]["name"]
+                    if env["raw_float_vars"] != null and env["raw_float_vars"][sv] == true:
+                        var rv_s = st0["val"]
+                        if rv_s["kind"] == "IndexExpr" and rv_s["target"]["kind"] == "Identifier" and rv_s["index"]["kind"] == "Identifier" and rv_s["index"]["name"] == s_idx:
+                            var sb = rv_s["target"]["name"]
+                            if env["static_types"][sb] == "f64[]" and env["hoisted_bufs"][sb] != null:
+                                vec_sum_var = sv
+                                vec_sum_buf = sb
+                elif st0["kind"] == "AssignStmt":
+                    var sv2 = st0["target"]["name"]
+                    if env["raw_float_vars"] != null and env["raw_float_vars"][sv2] == true and st0["val"]["kind"] == "BinaryOp" and st0["val"]["op"] == "+":
+                        var bl = st0["val"]["left"]
+                        var br = st0["val"]["right"]
+                        if bl["kind"] == "Identifier" and bl["name"] == sv2 and br["kind"] == "IndexExpr" and br["target"]["kind"] == "Identifier" and br["index"]["kind"] == "Identifier" and br["index"]["name"] == s_idx:
+                            var sb2 = br["target"]["name"]
+                            if env["static_types"][sb2] == "f64[]" and env["hoisted_bufs"][sb2] != null:
+                                vec_sum_var = sv2
+                                vec_sum_buf = sb2
+                if vec_sum_var != null and vec_sum_buf != null:
+                    did_fast_loop = true
+                    var hb_vs = env["hoisted_bufs"][vec_sum_buf]
+                    var vs_slow = []
+                    emit_load_raw_int_local(buf, env, s_idx, reg_r8())
+                    emit_test_rr(buf, reg_r8(), reg_r8())
+                    vs_slow.add(emit_jcc_ph(buf, cond_js()))
+                    if s_bnd["kind"] == "LiteralNumber": emit_mov_ri64(buf, reg_r10(), gran_str_to_int(s_bnd["val"]))
+                    else: emit_load_raw_int_local(buf, env, s_bnd["name"], reg_r10())
+                    emit_cmp_rr(buf, reg_r8(), reg_r10())
+                    var jge_vs_skip = emit_jcc_ph(buf, cond_jge())
+                    emit_mov_rm(buf, reg_rcx(), reg_rbp(), -hb_vs["len_slot"])
+                    emit_cmp_rr(buf, reg_r10(), reg_rcx())
+                    vs_slow.add(emit_jcc_ph(buf, cond_ja()))
+                    cg_emit_load_hoisted_ptr(buf, hb_vs, reg_r9())
+                    emit_xorpd_rr(buf, xmm0(), xmm0())
+                    emit_xorpd_rr(buf, xmm1(), xmm1())
+                    emit_mov_rr(buf, reg_r11(), reg_r10())
+                    emit_sub_ri(buf, reg_r11(), 3)
+                    var vs_sse4 = buf.length()
+                    emit_cmp_rr(buf, reg_r8(), reg_r11())
+                    var jge_vs_t = emit_jcc_ph(buf, cond_jge())
+                    emit_movupd_xm_idx(buf, xmm2(), reg_r9(), reg_r8(), 3, 0)
+                    emit_addpd_rr(buf, xmm0(), xmm2())
+                    emit_movupd_xm_idx(buf, xmm3(), reg_r9(), reg_r8(), 3, 16)
+                    emit_addpd_rr(buf, xmm1(), xmm3())
+                    emit_add_ri(buf, reg_r8(), 4)
+                    emit_jmp_to(buf, vs_sse4)
+                    patch_here(buf, jge_vs_t)
+                    emit_addpd_rr(buf, xmm0(), xmm1())
+                    emit_movapd_rr(buf, xmm2(), xmm0())
+                    emit_unpckhpd_rr(buf, xmm2(), xmm2())
+                    emit_addsd(buf, xmm0(), xmm2())
+                    var vs_tail = buf.length()
+                    emit_cmp_rr(buf, reg_r8(), reg_r10())
+                    var jge_vs_ok = emit_jcc_ph(buf, cond_jge())
+                    emit_movsd_xm_idx(buf, xmm2(), reg_r9(), reg_r8(), 3, 0)
+                    emit_addsd(buf, xmm0(), xmm2())
+                    emit_inc_r(buf, reg_r8())
+                    emit_jmp_to(buf, vs_tail)
+                    patch_here(buf, jge_vs_ok)
+                    emit_load_raw_float_local(buf, env, vec_sum_var, xmm1())
+                    emit_addsd(buf, xmm0(), xmm1())
+                    emit_store_raw_float_local(buf, env, vec_sum_var, xmm0())
+                    emit_store_raw_int_local(buf, env, s_idx, reg_r8())
+                    var jmp_vs_done = emit_jmp_ph(buf)
+                    patch_all_here(buf, vs_slow)
+                    var vs_fb = buf.length()
+                    var vs_fb_ex = emit_jump_if_false(buf, stmt["cond"], env, ctx)
+                    env_push_scope(env)
+                    compile_stmt(buf, body_u[0], env, ctx)
+                    compile_stmt(buf, body_u[1], env, ctx)
+                    env_pop_scope(buf, env, ctx)
+                    emit_jmp_to(buf, vs_fb)
+                    patch_all_here(buf, vs_fb_ex)
+                    patch_here(buf, jge_vs_skip)
+                    patch_here(buf, jmp_vs_done)
+
+                // Pattern 2 : c[i] = a[i] (+|-|*) b[i]
+                if (not did_fast_loop) and st0["kind"] == "IndexAssignStmt":
+                    if st0["target"]["kind"] == "Identifier" and st0["index"]["kind"] == "Identifier" and st0["index"]["name"] == s_idx:
+                        var vc_b = st0["target"]["name"]
+                        if env["static_types"][vc_b] == "f64[]" and env["hoisted_bufs"][vc_b] != null and st0["val"]["kind"] == "BinaryOp":
+                            var vop = st0["val"]["op"]
+                            if vop == "+" or vop == "-" or vop == "*":
+                                var vbl = st0["val"]["left"]
+                                var vbr = st0["val"]["right"]
+                                if vbl["kind"] == "IndexExpr" and vbr["kind"] == "IndexExpr":
+                                    if vbl["target"]["kind"] == "Identifier" and vbl["index"]["kind"] == "Identifier" and vbl["index"]["name"] == s_idx:
+                                        if vbr["target"]["kind"] == "Identifier" and vbr["index"]["kind"] == "Identifier" and vbr["index"]["name"] == s_idx:
+                                            var va_b = vbl["target"]["name"]
+                                            var vb_b = vbr["target"]["name"]
+                                            if env["static_types"][va_b] == "f64[]" and env["static_types"][vb_b] == "f64[]" and env["hoisted_bufs"][va_b] != null and env["hoisted_bufs"][vb_b] != null:
+                                                did_fast_loop = true
+                                                var hbc = env["hoisted_bufs"][vc_b]
+                                                var hba = env["hoisted_bufs"][va_b]
+                                                var hbb = env["hoisted_bufs"][vb_b]
+                                                var ve_slow = []
+                                                emit_load_raw_int_local(buf, env, s_idx, reg_r8())
+                                                emit_test_rr(buf, reg_r8(), reg_r8())
+                                                ve_slow.add(emit_jcc_ph(buf, cond_js()))
+                                                if s_bnd["kind"] == "LiteralNumber": emit_mov_ri64(buf, reg_r10(), gran_str_to_int(s_bnd["val"]))
+                                                else: emit_load_raw_int_local(buf, env, s_bnd["name"], reg_r10())
+                                                emit_cmp_rr(buf, reg_r8(), reg_r10())
+                                                var jge_ve_skip = emit_jcc_ph(buf, cond_jge())
+                                                emit_mov_rm(buf, reg_rax(), reg_rbp(), -hbc["len_slot"])
+                                                emit_cmp_rr(buf, reg_r10(), reg_rax())
+                                                ve_slow.add(emit_jcc_ph(buf, cond_ja()))
+                                                emit_mov_rm(buf, reg_rax(), reg_rbp(), -hba["len_slot"])
+                                                emit_cmp_rr(buf, reg_r10(), reg_rax())
+                                                ve_slow.add(emit_jcc_ph(buf, cond_ja()))
+                                                emit_mov_rm(buf, reg_rax(), reg_rbp(), -hbb["len_slot"])
+                                                emit_cmp_rr(buf, reg_r10(), reg_rax())
+                                                ve_slow.add(emit_jcc_ph(buf, cond_ja()))
+                                                cg_emit_load_hoisted_ptr(buf, hbc, reg_rcx())
+                                                cg_emit_load_hoisted_ptr(buf, hba, reg_rdx())
+                                                cg_emit_load_hoisted_ptr(buf, hbb, reg_r9())
+                                                emit_mov_rr(buf, reg_r11(), reg_r10())
+                                                emit_sub_ri(buf, reg_r11(), 1)
+                                                var ve_sse2 = buf.length()
+                                                emit_cmp_rr(buf, reg_r8(), reg_r11())
+                                                var jge_ve_t = emit_jcc_ph(buf, cond_jge())
+                                                emit_movupd_xm_idx(buf, xmm0(), reg_rdx(), reg_r8(), 3, 0)
+                                                emit_movupd_xm_idx(buf, xmm1(), reg_r9(), reg_r8(), 3, 0)
+                                                if vop == "+": emit_addpd_rr(buf, xmm0(), xmm1())
+                                                elif vop == "-": emit_subpd_rr(buf, xmm0(), xmm1())
+                                                else: emit_mulpd_rr(buf, xmm0(), xmm1())
+                                                emit_movupd_mx_idx(buf, reg_rcx(), reg_r8(), 3, 0, xmm0())
+                                                emit_add_ri(buf, reg_r8(), 2)
+                                                emit_jmp_to(buf, ve_sse2)
+                                                patch_here(buf, jge_ve_t)
+                                                emit_cmp_rr(buf, reg_r8(), reg_r10())
+                                                var jge_ve_ok = emit_jcc_ph(buf, cond_jge())
+                                                emit_movsd_xm_idx(buf, xmm0(), reg_rdx(), reg_r8(), 3, 0)
+                                                emit_movsd_xm_idx(buf, xmm1(), reg_r9(), reg_r8(), 3, 0)
+                                                if vop == "+": emit_addsd(buf, xmm0(), xmm1())
+                                                elif vop == "-": emit_subsd(buf, xmm0(), xmm1())
+                                                else: emit_mulsd(buf, xmm0(), xmm1())
+                                                emit_movsd_mx_idx(buf, reg_rcx(), reg_r8(), 3, 0, xmm0())
+                                                emit_inc_r(buf, reg_r8())
+                                                patch_here(buf, jge_ve_ok)
+                                                emit_store_raw_int_local(buf, env, s_idx, reg_r8())
+                                                var jmp_ve_done = emit_jmp_ph(buf)
+                                                patch_all_here(buf, ve_slow)
+                                                var ve_fb = buf.length()
+                                                var ve_fb_ex = emit_jump_if_false(buf, stmt["cond"], env, ctx)
+                                                env_push_scope(env)
+                                                compile_stmt(buf, body_u[0], env, ctx)
+                                                compile_stmt(buf, body_u[1], env, ctx)
+                                                env_pop_scope(buf, env, ctx)
+                                                emit_jmp_to(buf, ve_fb)
+                                                patch_all_here(buf, ve_fb_ex)
+                                                patch_here(buf, jge_ve_skip)
+                                                patch_here(buf, jmp_ve_done)
+
             // Cas A : boucles avec acces buffers affines -> garde pre-boucle + fast loop BCE-safe x4 unrolled + fallback safe !
-            if aff_ok[0] == true and need_chk.length() > 0:
+            if (not did_fast_loop) and aff_ok[0] == true and need_chk.length() > 0:
                 did_fast_loop = true
                 var slow_jmps = []
                 // Guard 0 : s_idx >= 0
@@ -5436,7 +5633,7 @@ fn compile_stmt(buf, stmt, env, ctx):
                 patch_all_here(buf, sl_exits)
                 patch_here(buf, jge_skip_all)
                 patch_here(buf, jmp_fast_done)
-            elif aff_ok[0] == true:
+            elif (not did_fast_loop) and aff_ok[0] == true:
                 // Cas B : boucle simple comptee sans acces non-verifie (ex: stack_struct, int_bitwise, nbody k-loop) -> x4 unrolled direct !
                 did_fast_loop = true
                 var t_lim4_b = env_alloc_temp(env)
