@@ -211,6 +211,8 @@ fn emit_rex_rxb(buf, w, reg_field, idx_reg, base_reg):
 // --- [4] MOV & LEA ---
 
 fn emit_mov_rr(buf, dst, src):
+    if dst == src:
+        return
     emit_rex_rb(buf, 1, src, dst)
     buf.add(137) // 0x89
     buf.add(emit_modrm(3, src, dst))
@@ -437,6 +439,17 @@ fn emit_imul_rr(buf, dst, src):
     buf.add(175) // 0F AF
     buf.add(emit_modrm(3, dst, src))
 
+fn emit_imul_rri(buf, dst, src, imm):
+    emit_rex_rb(buf, 1, dst, src)
+    if imm >= -128 and imm <= 127:
+        buf.add(107) // 0x6B /r imm8
+        buf.add(emit_modrm(3, dst, src))
+        write_u8(buf, imm)
+    else:
+        buf.add(105) // 0x69 /r imm32
+        buf.add(emit_modrm(3, dst, src))
+        write_u32(buf, imm)
+
 fn emit_alu_ri(buf, ext, dst, imm):
     emit_rex_rb(buf, 1, 0, dst)
     if imm >= -128 and imm <= 127:
@@ -448,10 +461,14 @@ fn emit_alu_ri(buf, ext, dst, imm):
         buf.add(emit_modrm(3, ext, dst))
         write_u32(buf, imm)
 
-fn emit_add_ri(buf, dst, imm): emit_alu_ri(buf, 0, dst, imm)
+fn emit_add_ri(buf, dst, imm):
+    if imm == 0: return
+    emit_alu_ri(buf, 0, dst, imm)
 fn emit_or_ri(buf, dst, imm):  emit_alu_ri(buf, 1, dst, imm)
 fn emit_and_ri(buf, dst, imm): emit_alu_ri(buf, 4, dst, imm)
-fn emit_sub_ri(buf, dst, imm): emit_alu_ri(buf, 5, dst, imm)
+fn emit_sub_ri(buf, dst, imm):
+    if imm == 0: return
+    emit_alu_ri(buf, 5, dst, imm)
 fn emit_xor_ri(buf, dst, imm): emit_alu_ri(buf, 6, dst, imm)
 fn emit_cmp_ri(buf, dst, imm): emit_alu_ri(buf, 7, dst, imm)
 

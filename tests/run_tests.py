@@ -34,6 +34,7 @@ NATIVE_TESTS = [
     "tests/test_v22_edge_cases.gran",
     "tests/test_phase1_raw_unboxed.gran",
     "tests/test_phase2_loops_bce_licm.gran",
+    "tests/test_phase3_regalloc_opt.gran",
 ]
 
 CLI_EXAMPLES = [

@@ -1,0 +1,79 @@
+// ===================================================================
+// TEST PHASE 3 : Leaf R12/R13 ABI, Shrink-Wrap, Peephole & AST Opt
+// ===================================================================
+
+var failures = 0
+
+fn assert_eq(label, actual, expected):
+    if actual != expected:
+        print("FAIL:", label, "| got:", actual, "| expected:", expected)
+        failures += 1
+
+// 1. Fonction feuille pure utilisant >= 6 variables int -> alloue R12 & R13 !
+// Apres son retour, print() (R12=hStdOut) et allocation tas (R13=hHeap) doivent rester 100% intacts !
+fn leaf_six_regs(a: int, b: int, c: int, d: int) -> int:
+    let mut s1: int = a + b
+    let mut s2: int = c + d
+    let mut s3: int = s1 * 3 + s2 * 5
+    let mut i: int = 0
+    while i < 100:
+        s1 += 1
+        s2 += 2
+        s3 = s3 + (s1 ^ s2)
+        i += 1
+    return s1 + s2 + s3
+
+// 2. Multi-statement pure function inlining (let ...; let ...; return ...)
+fn poly_step(x: int, y: int) -> int:
+    let a = x * 2 + 1
+    let b = y * 3 - a
+    return a * 4 + b
+
+// 3. Propagation de constantes locales `let` + shadowing strict
+fn test_local_const_prop_shadow() -> int:
+    let k: int = 10
+    let mut sum: int = k * 3 // 30
+    if true:
+        let k: int = 20
+        sum += k * 2 // +40 -> 70
+        if true:
+            let mut k: int = 5
+            k += 7
+            sum += k // +12 -> 82
+    sum += k // outer k MUST still be 10 -> 92
+    return sum
+
+// 4. Strength reduction exacte (positifs & negatifs)
+fn test_strength_reduction(x: int) -> int:
+    let a: int = x * 0 + x * 1 + x * 2 + x * 3 + x * 4 + x * 5 + x * 8 + x * 9 + x * 17
+    // (0+1+2+3+4+5+8+9+17) = 49 * x
+    let mut pos: int = 100
+    let r1: int = pos % 8 // 4
+    let r2: int = pos / 4 // 25
+    let neg: int = -13
+    let r3: int = neg / 4 // -3 (ne doit PAS utiliser shr sur negatif!)
+    return a + r1 + r2 + r3
+
+// 5. Shrink-wrap base case sur fonction recursive
+fn fib_sw(n: int) -> int:
+    if n <= 1:
+        return n
+    return fib_sw(n - 1) + fib_sw(n - 2)
+
+gran:
+    let r_leaf = leaf_six_regs(1, 2, 3, 4)
+    // Verifier immediatement R13 (HeapAlloc) et R12 (print/WriteFile) apres retour de leaf_six_regs !
+    let s_alloc = "heap_ok_" + str(r_leaf)
+    assert_eq("leaf_r12_r13_preserved", s_alloc.length() > 8, true)
+    assert_eq("leaf_six_regs_val", r_leaf, 12896)
+
+    assert_eq("multi_stmt_inline", poly_step(5, 7), 54)
+    assert_eq("local_const_shadow", test_local_const_prop_shadow(), 92)
+    assert_eq("strength_red_pos", test_strength_reduction(10), 516)
+    assert_eq("strength_red_neg", test_strength_reduction(-10), -464)
+    assert_eq("fib_shrink_wrap", fib_sw(20), 6765)
+
+    if failures == 0:
+        print("ALL_PHASE3_OPT_TESTS_PASSED")
+    else:
+        print("PHASE3_OPT_TESTS_FAILED:", failures)

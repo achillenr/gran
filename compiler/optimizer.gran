@@ -34,7 +34,7 @@ fn opt_is_pure_const_lit(e):
 fn opt_expr_size_and_safe(e, fn_name, count_box):
     if e == null: return true
     count_box[0] = count_box[0] + 1
-    if count_box[0] > 9: return false
+    if count_box[0] > 16: return false
     var k = e["kind"]
     if k == "LiteralNumber" or k == "LiteralFloat" or k == "LiteralBool" or k == "LiteralNull" or k == "LiteralString" or k == "Identifier":
         return true
@@ -93,6 +93,50 @@ fn opt_clone_lit(lit, ln):
         return { "kind": "LiteralNull", "line": ln }
     return { "kind": k, "val": lit["val"], "line": ln }
 
+fn opt_clone_expr(e, ln):
+    if e == null: return null
+    var k = e["kind"]
+    if k == "Identifier": return { "kind": "Identifier", "name": e["name"], "line": ln }
+    if k == "LiteralNull": return { "kind": "LiteralNull", "line": ln }
+    if k == "LiteralNumber" or k == "LiteralFloat" or k == "LiteralBool" or k == "LiteralString":
+        return { "kind": k, "val": e["val"], "line": ln }
+    if k == "UnaryOp":
+        return { "kind": "UnaryOp", "op": e["op"], "operand": opt_clone_expr(e["operand"], ln), "line": ln }
+    if k == "BinaryOp":
+        return { "kind": "BinaryOp", "op": e["op"], "left": opt_clone_expr(e["left"], ln), "right": opt_clone_expr(e["right"], ln), "line": ln }
+    if k == "MemberExpr":
+        return { "kind": "MemberExpr", "target": opt_clone_expr(e["target"], ln), "name": e["name"], "line": ln }
+    return e
+
+fn opt_subst_expr_deep(e, param_map, ln):
+    if e == null: return null
+    var k = e["kind"]
+    if k == "Identifier":
+        var sub = param_map[e["name"]]
+        if sub != null:
+            return opt_clone_expr(sub, ln)
+        return { "kind": "Identifier", "name": e["name"], "line": ln }
+    if k == "LiteralNull":
+        return { "kind": "LiteralNull", "line": ln }
+    if k == "LiteralNumber" or k == "LiteralFloat" or k == "LiteralBool" or k == "LiteralString":
+        return { "kind": k, "val": e["val"], "line": ln }
+    if k == "UnaryOp":
+        return { "kind": "UnaryOp", "op": e["op"], "operand": opt_subst_expr_deep(e["operand"], param_map, ln), "line": ln }
+    if k == "BinaryOp":
+        return { "kind": "BinaryOp", "op": e["op"], "left": opt_subst_expr_deep(e["left"], param_map, ln), "right": opt_subst_expr_deep(e["right"], param_map, ln), "line": ln }
+    if k == "MemberExpr":
+        return { "kind": "MemberExpr", "target": opt_subst_expr_deep(e["target"], param_map, ln), "name": e["name"], "line": ln }
+    return e
+
+fn opt_lit_matches_ann(lit, ann):
+    if ann == null or ann == "" or ann == "any": return true
+    var k = lit["kind"]
+    if k == "LiteralNumber": return ann == "int" or ann == "i64" or ann == "i32" or ann == "u64" or ann == "u32" or ann == "usize"
+    if k == "LiteralFloat": return ann == "float" or ann == "f64"
+    if k == "LiteralBool": return ann == "bool"
+    if k == "LiteralString": return ann == "string" or ann == "str"
+    return false
+
 fn opt_expr_ctx(expr, octx):
     if expr == null:
         return null
@@ -101,10 +145,13 @@ fn opt_expr_ctx(expr, octx):
 
     if k == "Identifier":
         var vname = expr["name"]
-        if octx != null and octx["shadowed"][vname] != true:
-            var cv = octx["consts"][vname]
-            if cv != null:
-                return opt_clone_lit(cv, ln)
+        if octx != null:
+            if octx["local_consts"] != null and octx["local_consts"][vname] != null:
+                return opt_clone_lit(octx["local_consts"][vname], ln)
+            if octx["shadowed"][vname] != true:
+                var cv = octx["consts"][vname]
+                if cv != null:
+                    return opt_clone_lit(cv, ln)
         return expr
 
     if k == "UnaryOp":
@@ -308,48 +355,99 @@ fn opt_collect_local_names(stmts, out_map):
                 mai += 1
         i += 1
 
+fn opt_clone_lconsts(src, names_list):
+    var dst = {}
+    if src == null or names_list == null: return dst
+    var i = 0
+    while i < names_list.length():
+        var nm = names_list[i]
+        if src[nm] != null:
+            dst[nm] = src[nm]
+        i += 1
+    return dst
+
 fn opt_stmt_list(stmts, is_top_level, octx):
     var out = []
+    var cur_octx = octx
+    var lc_map = {}
+    var lc_names = []
+    if (not is_top_level) and octx != null:
+        // Cloner les local_consts parents et purger toute variable redeclaree dans ce bloc
+        if octx["local_consts"] != null and octx["lc_names"] != null:
+            var pi_lc = 0
+            while pi_lc < octx["lc_names"].length():
+                var pnm = octx["lc_names"][pi_lc]
+                if octx["local_consts"][pnm] != null:
+                    lc_map[pnm] = octx["local_consts"][pnm]
+                    lc_names.add(pnm)
+                pi_lc += 1
+        var blk_decls = {}
+        opt_collect_local_names(stmts, blk_decls)
+        var rmi = 0
+        while rmi < lc_names.length():
+            if blk_decls[lc_names[rmi]] == true:
+                lc_map.remove(lc_names[rmi])
+            rmi += 1
+        cur_octx = {
+            "leaf_fns": octx["leaf_fns"],
+            "inline_fns": octx["inline_fns"],
+            "consts": octx["consts"],
+            "shadowed": octx["shadowed"],
+            "local_consts": lc_map,
+            "lc_names": lc_names
+        }
     var i = 0
     while i < stmts.length():
         var st = stmts[i]
         var k = st["kind"]
         if k == "VarDecl" or k == "ConstDecl":
-            st["init"] = opt_expr_ctx(st["init"], octx)
+            st["init"] = opt_expr_ctx(st["init"], cur_octx)
+            // Propagation locale des constantes `let` scalaires (int/float/bool/string)
+            if (not is_top_level) and k == "ConstDecl" and st["init"] != null and opt_is_pure_const_lit(st["init"]) and opt_lit_matches_ann(st["init"], st["type_ann"]):
+                // Ne pas propager LiteralString (eviter duplication) ni LiteralNull, uniquement scalaires !
+                var ik = st["init"]["kind"]
+                if ik == "LiteralNumber" or ik == "LiteralFloat" or ik == "LiteralBool":
+                    lc_map[st["name"]] = st["init"]
+                    lc_names.add(st["name"])
+            else:
+                lc_map.remove(st["name"])
             out.add(st)
         elif k == "AssignStmt":
-            st["val"] = opt_expr_ctx(st["val"], octx)
+            st["val"] = opt_expr_ctx(st["val"], cur_octx)
+            lc_map.remove(st["target"]["name"])
             out.add(st)
         elif k == "CompoundAssignStmt":
             var tgt = st["target"]
             if tgt["kind"] == "IndexExpr":
-                tgt["target"] = opt_expr_ctx(tgt["target"], octx)
-                tgt["index"] = opt_expr_ctx(tgt["index"], octx)
+                tgt["target"] = opt_expr_ctx(tgt["target"], cur_octx)
+                tgt["index"] = opt_expr_ctx(tgt["index"], cur_octx)
             elif tgt["kind"] == "MemberExpr":
-                tgt["target"] = opt_expr_ctx(tgt["target"], octx)
-            st["val"] = opt_expr_ctx(st["val"], octx)
+                tgt["target"] = opt_expr_ctx(tgt["target"], cur_octx)
+            elif tgt["kind"] == "Identifier":
+                lc_map.remove(tgt["name"])
+            st["val"] = opt_expr_ctx(st["val"], cur_octx)
             out.add(st)
         elif k == "IndexAssignStmt":
-            st["target"] = opt_expr_ctx(st["target"], octx)
-            st["index"] = opt_expr_ctx(st["index"], octx)
-            st["val"] = opt_expr_ctx(st["val"], octx)
+            st["target"] = opt_expr_ctx(st["target"], cur_octx)
+            st["index"] = opt_expr_ctx(st["index"], cur_octx)
+            st["val"] = opt_expr_ctx(st["val"], cur_octx)
             out.add(st)
         elif k == "MemberAssignStmt":
-            st["target"] = opt_expr_ctx(st["target"], octx)
-            st["val"] = opt_expr_ctx(st["val"], octx)
+            st["target"] = opt_expr_ctx(st["target"], cur_octx)
+            st["val"] = opt_expr_ctx(st["val"], cur_octx)
             out.add(st)
         elif k == "PrintStmt":
             var pargs = st["args"]
             var pi = 0
             while pi < pargs.length():
-                pargs[pi] = opt_expr_ctx(pargs[pi], octx)
+                pargs[pi] = opt_expr_ctx(pargs[pi], cur_octx)
                 pi += 1
             out.add(st)
         elif k == "ExprStmt":
-            st["expr"] = opt_expr_ctx(st["expr"], octx)
+            st["expr"] = opt_expr_ctx(st["expr"], cur_octx)
             out.add(st)
         elif k == "ReturnStmt":
-            st["expr"] = opt_expr_ctx(st["expr"], octx)
+            st["expr"] = opt_expr_ctx(st["expr"], cur_octx)
             out.add(st)
             if not is_top_level:
                 break
@@ -358,10 +456,10 @@ fn opt_stmt_list(stmts, is_top_level, octx):
             if not is_top_level:
                 break
         elif k == "IfStmt":
-            st["cond"] = opt_expr_ctx(st["cond"], octx)
-            st["then"] = opt_stmt_list(st["then"], false, octx)
+            st["cond"] = opt_expr_ctx(st["cond"], cur_octx)
+            st["then"] = opt_stmt_list(st["then"], false, cur_octx)
             if st["else"] != null:
-                st["else"] = opt_stmt_list(st["else"], false, octx)
+                st["else"] = opt_stmt_list(st["else"], false, cur_octx)
             if st["cond"]["kind"] == "LiteralBool":
                 if st["cond"]["val"] == true:
                     var tb = st["then"]
@@ -387,27 +485,27 @@ fn opt_stmt_list(stmts, is_top_level, octx):
             else:
                 out.add(st)
         elif k == "WhileStmt":
-            st["cond"] = opt_expr_ctx(st["cond"], octx)
-            st["body"] = opt_stmt_list(st["body"], false, octx)
+            st["cond"] = opt_expr_ctx(st["cond"], cur_octx)
+            st["body"] = opt_stmt_list(st["body"], false, cur_octx)
             if st["cond"]["kind"] == "LiteralBool" and st["cond"]["val"] == false:
                 i += 1
                 continue
             out.add(st)
         elif k == "ForInStmt":
-            st["iter"] = opt_expr_ctx(st["iter"], octx)
-            st["body"] = opt_stmt_list(st["body"], false, octx)
+            st["iter"] = opt_expr_ctx(st["iter"], cur_octx)
+            st["body"] = opt_stmt_list(st["body"], false, cur_octx)
             out.add(st)
         elif k == "DeferStmt":
-            st["body"] = opt_stmt_list(st["body"], false, octx)
+            st["body"] = opt_stmt_list(st["body"], false, cur_octx)
             out.add(st)
         elif k == "MatchStmt":
-            st["expr"] = opt_expr_ctx(st["expr"], octx)
+            st["expr"] = opt_expr_ctx(st["expr"], cur_octx)
             var msa = st["arms"]
             var msai = 0
             while msai < msa.length():
                 if msa[msai]["pat_kind"] == "Literal":
-                    msa[msai]["val_expr"] = opt_expr_ctx(msa[msai]["val_expr"], octx)
-                msa[msai]["body"] = opt_stmt_list(msa[msai]["body"], false, octx)
+                    msa[msai]["val_expr"] = opt_expr_ctx(msa[msai]["val_expr"], cur_octx)
+                msa[msai]["body"] = opt_stmt_list(msa[msai]["body"], false, cur_octx)
                 msai += 1
             out.add(st)
         elif k == "ImplDecl":
@@ -487,7 +585,6 @@ fn optimize_program(stmts):
                     if opt_is_pure_const_lit(re):
                         leaf_fns[st["name"]] = re
                 elif st["params"].length() <= 3 and st["entity"] == null:
-                    // Seulement inliner si pure (aucune ref hors parametres, pas d'appel recursif, <= 9 noeuds)
                     var cnt_b = [0]
                     if opt_expr_size_and_safe(b[0]["expr"], st["name"], cnt_b):
                         var pset = {}
@@ -497,6 +594,34 @@ fn optimize_program(stmts):
                             pi += 1
                         if opt_expr_only_params(b[0]["expr"], pset):
                             inline_fns[st["name"]] = { "params": st["params"], "expr": b[0]["expr"] }
+            elif b.length() >= 2 and b.length() <= 10 and st["params"].length() >= 1 and st["params"].length() <= 3 and st["entity"] == null:
+                // Inlining multi-instructions : suite de `let x = expr_pure` suivie de `return expr_pure` !
+                if b[b.length() - 1]["kind"] == "ReturnStmt" and b[b.length() - 1]["expr"] != null:
+                    var pset2 = {}
+                    var pi2 = 0
+                    while pi2 < st["params"].length():
+                        pset2[st["params"][pi2]] = true
+                        pi2 += 1
+                    var subst_m = {}
+                    var multi_ok = true
+                    var bi2 = 0
+                    while bi2 < b.length() - 1 and multi_ok:
+                        var bst = b[bi2]
+                        if bst["kind"] == "ConstDecl" and bst["init"] != null and pset2[bst["name"]] != true:
+                            var sub_e = opt_subst_expr_deep(bst["init"], subst_m, bst["line"])
+                            var cnt_s = [0]
+                            if opt_expr_size_and_safe(sub_e, st["name"], cnt_s) and opt_expr_only_params(sub_e, pset2):
+                                subst_m[bst["name"]] = sub_e
+                            else:
+                                multi_ok = false
+                        else:
+                            multi_ok = false
+                        bi2 += 1
+                    if multi_ok:
+                        var ret_sub = opt_subst_expr_deep(b[b.length() - 1]["expr"], subst_m, b[b.length() - 1]["line"])
+                        var cnt_r = [0]
+                        if opt_expr_size_and_safe(ret_sub, st["name"], cnt_r) and opt_expr_only_params(ret_sub, pset2):
+                            inline_fns[st["name"]] = { "params": st["params"], "expr": ret_sub }
         elif k == "ConstDecl":
             var ci = opt_expr(st["init"])
             if opt_is_pure_const_lit(ci):

@@ -2545,9 +2545,26 @@ fn emit_int_tree_to_rax(buf, expr, env, ctx):
             if lt == "int" and rt == "int":
                 var le = expr["left"]
                 var re = expr["right"]
-                // Operande droit constante immediate (0 spill, 1 instruction!)
+                // Peephole LEA : reg1 + reg2 -> lea rax, [reg1 + reg2] (1 instruction!)
+                if op == "+" and le["kind"] == "Identifier" and re["kind"] == "Identifier":
+                    if env["raw_int_vars"] != null and env["raw_int_vars"][le["name"]] == true and env["raw_int_vars"][re["name"]] == true:
+                        var r_l1 = env["reg_vars"][le["name"]]
+                        var r_r1 = env["reg_vars"][re["name"]]
+                        if r_l1 != null and r_r1 != null and r_r1 != reg_rsp():
+                            emit_lea_rm_idx(buf, reg_rax(), r_l1, r_r1, 0, 0)
+                            return
+                // Operande droit constante immediate (0 spill, 1 instruction : lea / shl / imul rri / and !)
                 if re["kind"] == "LiteralNumber" and int_str_fits_int48(re["val"]):
                     var rv = gran_str_to_int(re["val"])
+                    // Peephole LEA : raw_reg +/- imm -> lea rax, [raw_reg +/- imm] (1 instruction!)
+                    if (op == "+" or op == "-") and le["kind"] == "Identifier" and env["raw_int_vars"] != null and env["raw_int_vars"][le["name"]] == true and env["reg_vars"][le["name"]] != null:
+                        var l_gpr = env["reg_vars"][le["name"]]
+                        var d_lea = rv
+                        if op == "-": d_lea = -rv
+                        if d_lea >= -2147483648 and d_lea <= 2147483647:
+                            if d_lea == 0: emit_mov_rr(buf, reg_rax(), l_gpr)
+                            else: emit_lea_rm(buf, reg_rax(), l_gpr, d_lea)
+                            return
                     if op == "<<" or op == ">>":
                         emit_int_tree_to_rax(buf, le, env, ctx)
                         if rv >= 0 and rv < 64:
@@ -2557,6 +2574,42 @@ fn emit_int_tree_to_rax(buf, expr, env, ctx):
                             if op == "<<": emit_xor_rr(buf, reg_rax(), reg_rax())
                             else: emit_sar_ri(buf, reg_rax(), 63)
                         return
+                    if op == "*" and rv >= -2147483648 and rv <= 2147483647:
+                        if rv == 0:
+                            emit_xor_rr(buf, reg_rax(), reg_rax())
+                            return
+                        emit_int_tree_to_rax(buf, le, env, ctx)
+                        if rv == 1: return
+                        if rv == 2: emit_shl_ri(buf, reg_rax(), 1)
+                        elif rv == 4: emit_shl_ri(buf, reg_rax(), 2)
+                        elif rv == 8: emit_shl_ri(buf, reg_rax(), 3)
+                        elif rv == 16: emit_shl_ri(buf, reg_rax(), 4)
+                        elif rv == 32: emit_shl_ri(buf, reg_rax(), 5)
+                        elif rv == 64: emit_shl_ri(buf, reg_rax(), 6)
+                        elif rv == 128: emit_shl_ri(buf, reg_rax(), 7)
+                        elif rv == 256: emit_shl_ri(buf, reg_rax(), 8)
+                        elif rv == 3: emit_lea_rm_idx(buf, reg_rax(), reg_rax(), reg_rax(), 1, 0)
+                        elif rv == 5: emit_lea_rm_idx(buf, reg_rax(), reg_rax(), reg_rax(), 2, 0)
+                        elif rv == 9: emit_lea_rm_idx(buf, reg_rax(), reg_rax(), reg_rax(), 3, 0)
+                        else: emit_imul_rri(buf, reg_rax(), reg_rax(), rv)
+                        return
+                    if (op == "%" or op == "/") and rv > 0 and cg_is_nonneg_expr(le, env):
+                        var p2k = -1
+                        if rv == 2: p2k = 1
+                        elif rv == 4: p2k = 2
+                        elif rv == 8: p2k = 3
+                        elif rv == 16: p2k = 4
+                        elif rv == 32: p2k = 5
+                        elif rv == 64: p2k = 6
+                        elif rv == 128: p2k = 7
+                        elif rv == 256: p2k = 8
+                        elif rv == 512: p2k = 9
+                        elif rv == 1024: p2k = 10
+                        if p2k > 0:
+                            emit_int_tree_to_rax(buf, le, env, ctx)
+                            if op == "%": emit_and_ri(buf, reg_rax(), rv - 1)
+                            else: emit_shr_ri(buf, reg_rax(), p2k)
+                            return
                     if rv >= -2147483648 and rv <= 2147483647 and (op == "+" or op == "-" or op == "&" or op == "|" or op == "^"):
                         emit_int_tree_to_rax(buf, le, env, ctx)
                         if op == "+":
@@ -5987,6 +6040,122 @@ fn cg_scan_stmt_weights(stmts, w, weights, names, decl_count_box):
                 mai += 1
         i += 1
 
+// Phase 3 : Detection stricte d'une fonction feuille pure (n'appelle ni rt_alloc/rt_free ni WriteFile -> libere R12 & R13 -> 6 GP regs !)
+fn cg_expr_leaf_safe(e, ctx):
+    if e == null: return true
+    var k = e["kind"]
+    if k == "LiteralNumber" or k == "LiteralFloat" or k == "LiteralBool" or k == "LiteralNull" or k == "Identifier":
+        return true
+    if k == "UnaryOp":
+        return cg_expr_leaf_safe(e["operand"], ctx)
+    if k == "BinaryOp":
+        return cg_expr_leaf_safe(e["left"], ctx) and cg_expr_leaf_safe(e["right"], ctx)
+    if k == "IndexExpr":
+        return cg_expr_leaf_safe(e["target"], ctx) and cg_expr_leaf_safe(e["index"], ctx)
+    if k == "MemberExpr":
+        return cg_expr_leaf_safe(e["target"], ctx)
+    if k == "CallExpr":
+        if e["callee"]["kind"] == "Identifier":
+            var cn = e["callee"]["name"]
+            if cn == "sqrt" or cn == "float" or cn == "int":
+                var ca = e["args"]
+                var i = 0
+                while i < ca.length():
+                    if ca[i]["kind"] == "NamedArg" or (not cg_expr_leaf_safe(ca[i], ctx)): return false
+                    i += 1
+                return true
+            if ctx["entities"][cn] != null and ctx["entities"][cn]["is_value_struct"] == true:
+                var ca2 = e["args"]
+                var i2 = 0
+                while i2 < ca2.length():
+                    if ca2[i2]["kind"] == "NamedArg":
+                        if not cg_expr_leaf_safe(ca2[i2]["val"], ctx): return false
+                    else:
+                        if not cg_expr_leaf_safe(ca2[i2], ctx): return false
+                    i2 += 1
+                return true
+        return false
+    if k == "MethodCall":
+        if e["method"] == "length" and e["args"].length() == 0:
+            return cg_expr_leaf_safe(e["target"], ctx)
+        return false
+    return false
+
+fn cg_stmts_leaf_safe(stmts, ctx, buf_vars):
+    if stmts == null: return true
+    var i = 0
+    while i < stmts.length():
+        var st = stmts[i]
+        var k = st["kind"]
+        if k == "VarDecl" or k == "ConstDecl":
+            var an = tc_norm_type(st["type_ann"])
+            if an == "bytes" or an == "i64[]" or an == "f64[]":
+                buf_vars[st["name"]] = true
+                return false // allocation heap rt_buf_new -> utilise R13 !
+            if an != "int" and an != "float" and an != "bool":
+                if not (an != null and ctx["entities"][an] != null and ctx["entities"][an]["is_value_struct"] == true):
+                    return false
+            if not cg_expr_leaf_safe(st["init"], ctx): return false
+        elif k == "AssignStmt" or k == "MemberAssignStmt":
+            if not cg_expr_leaf_safe(st["val"], ctx): return false
+        elif k == "CompoundAssignStmt":
+            if not cg_expr_leaf_safe(st["target"], ctx): return false
+            if not cg_expr_leaf_safe(st["val"], ctx): return false
+        elif k == "IndexAssignStmt":
+            if not cg_expr_leaf_safe(st["target"], ctx): return false
+            if not cg_expr_leaf_safe(st["index"], ctx): return false
+            if not cg_expr_leaf_safe(st["val"], ctx): return false
+        elif k == "ReturnStmt":
+            if not cg_expr_leaf_safe(st["expr"], ctx): return false
+        elif k == "IfStmt":
+            if not cg_expr_leaf_safe(st["cond"], ctx): return false
+            if not cg_stmts_leaf_safe(st["then"], ctx, buf_vars): return false
+            if not cg_stmts_leaf_safe(st["else"], ctx, buf_vars): return false
+        elif k == "WhileStmt":
+            if not cg_expr_leaf_safe(st["cond"], ctx): return false
+            if not cg_stmts_leaf_safe(st["body"], ctx, buf_vars): return false
+        elif k == "BreakStmt" or k == "ContinueStmt":
+            var _ok = true
+        else:
+            return false
+        i += 1
+    return true
+
+fn cg_collect_buf_decls(stmts, buf_vars):
+    if stmts == null: return
+    var i = 0
+    while i < stmts.length():
+        var st = stmts[i]
+        var k = st["kind"]
+        if k == "VarDecl" or k == "ConstDecl":
+            var an = tc_norm_type(st["type_ann"])
+            if an == "bytes" or an == "i64[]" or an == "f64[]":
+                buf_vars[st["name"]] = true
+        elif k == "IfStmt":
+            cg_collect_buf_decls(st["then"], buf_vars)
+            cg_collect_buf_decls(st["else"], buf_vars)
+        elif k == "WhileStmt" or k == "ForInStmt":
+            cg_collect_buf_decls(st["body"], buf_vars)
+        i += 1
+
+fn cg_has_tail_self_call(stmts, fn_name):
+    if stmts == null: return false
+    var i = 0
+    while i < stmts.length():
+        var st = stmts[i]
+        var k = st["kind"]
+        if k == "ReturnStmt" and st["expr"] != null and st["expr"]["kind"] == "CallExpr":
+            if st["expr"]["callee"]["kind"] == "Identifier" and st["expr"]["callee"]["name"] == fn_name:
+                return true
+        elif k == "IfStmt":
+            if cg_has_tail_self_call(st["then"], fn_name) or cg_has_tail_self_call(st["else"], fn_name):
+                return true
+        elif k == "WhileStmt" or k == "ForInStmt":
+            if cg_has_tail_self_call(st["body"], fn_name):
+                return true
+        i += 1
+    return false
+
 fn compile_fn_decl(buf, stmt, ctx):
     var fn_name = stmt["name"]
     var ln = stmt["line"]
@@ -6052,22 +6221,149 @@ fn compile_fn_decl(buf, stmt, ctx):
             "pushed_regs": []
         })
 
-    var fn_start = buf.length()
+    var fn_entry_raw = buf.length()
     if raw_sig != null:
-        ctx["fn_raw_table"][fn_name] = fn_start
-        patch_u32(buf, wrap_call_patch + 1, fn_start - (wrap_call_patch + 5))
-    else:
+        ctx["fn_raw_table"][fn_name] = fn_entry_raw
+        patch_u32(buf, wrap_call_patch + 1, fn_entry_raw - (wrap_call_patch + 5))
+
+    // Phase 3 : Shrink-wrapping 0-frame pour cas de base recursif en tete de fn$raw (ex: fib `if n <= 1: return n`, qs `if lo >= hi: return 0`) !
+    var skip_first_stmt = false
+    if raw_sig != null and raw_sig["ret_type"] == "int" and body.length() >= 2 and body[0]["kind"] == "IfStmt" and (not cg_has_tail_self_call(body, fn_name)):
+        var if0 = body[0]
+        if (if0["else"] == null or if0["else"].length() == 0) and if0["then"].length() == 1 and if0["then"][0]["kind"] == "ReturnStmt" and if0["then"][0]["expr"] != null:
+            var c0 = if0["cond"]
+            var r0 = if0["then"][0]["expr"]
+            if c0["kind"] == "BinaryOp":
+                var op0 = c0["op"]
+                if op0 == "<" or op0 == "<=" or op0 == ">" or op0 == ">=" or op0 == "==" or op0 == "!=":
+                    var sw_gp = [reg_rcx(), reg_rdx(), reg_r8(), reg_r9()]
+                    var sw_pts = raw_sig["param_types"]
+                    var l_pidx = -1
+                    var r_pidx = -1
+                    var r_imm_ok = false
+                    var r_imm_val = 0
+                    var ret_pidx = -1
+                    var ret_imm_ok = false
+                    var ret_imm_val = 0
+                    var spi = 0
+                    while spi < params.length():
+                        if sw_pts[spi] == "int":
+                            if c0["left"]["kind"] == "Identifier" and c0["left"]["name"] == params[spi]: l_pidx = spi
+                            if c0["right"]["kind"] == "Identifier" and c0["right"]["name"] == params[spi]: r_pidx = spi
+                            if r0["kind"] == "Identifier" and r0["name"] == params[spi]: ret_pidx = spi
+                        spi += 1
+                    if c0["right"]["kind"] == "LiteralNumber" and int_str_fits_int48(c0["right"]["val"]):
+                        var rtv = gran_str_to_int(c0["right"]["val"])
+                        if rtv >= -2147483648 and rtv <= 2147483647:
+                            r_imm_ok = true
+                            r_imm_val = rtv
+                    if r0["kind"] == "LiteralNumber" and int_str_fits_int48(r0["val"]):
+                        var rrv = gran_str_to_int(r0["val"])
+                        if rrv >= -2147483648 and rrv <= 2147483647:
+                            ret_imm_ok = true
+                            ret_imm_val = rrv
+                    if l_pidx >= 0 and (r_pidx >= 0 or r_imm_ok) and (ret_pidx >= 0 or ret_imm_ok):
+                        if r_pidx >= 0: emit_cmp_rr(buf, sw_gp[l_pidx], sw_gp[r_pidx])
+                        else: emit_cmp_ri(buf, sw_gp[l_pidx], r_imm_val)
+                        var jcc_full = emit_jcc_ph(buf, cmp_inv_cond(op0))
+                        if ret_pidx >= 0: emit_mov_rr(buf, reg_rax(), sw_gp[ret_pidx])
+                        elif ret_imm_val == 0: emit_xor_rr(buf, reg_rax(), reg_rax())
+                        else: emit_mov_ri32(buf, reg_rax(), ret_imm_val)
+                        emit_ret(buf)
+                        patch_here(buf, jcc_full)
+                        skip_first_stmt = true
+
+                        // Phase 3 : Accumulator-TCO sur recursion binaire additive `return f(e1) + f(e2)` (1 param int, comme gcc -O2 !)
+                        if r_imm_ok and params.length() == 1 and body.length() == 2 and body[1]["kind"] == "ReturnStmt" and body[1]["expr"] != null:
+                            var rx1 = body[1]["expr"]
+                            if rx1["kind"] == "BinaryOp" and rx1["op"] == "+":
+                                var c_l = rx1["left"]
+                                var c_r = rx1["right"]
+                                if c_l["kind"] == "CallExpr" and c_r["kind"] == "CallExpr":
+                                    if c_l["callee"]["kind"] == "Identifier" and c_l["callee"]["name"] == fn_name and c_l["args"].length() == 1 and c_l["args"][0]["kind"] != "NamedArg":
+                                        if c_r["callee"]["kind"] == "Identifier" and c_r["callee"]["name"] == fn_name and c_r["args"].length() == 1 and c_r["args"][0]["kind"] != "NamedArg" and cg_expr_leaf_safe(c_l["args"][0], ctx) and cg_expr_leaf_safe(c_r["args"][0], ctx):
+                                            var atco_start = buf.length()
+                                            emit_push_r(buf, reg_rbp())
+                                            emit_mov_rr(buf, reg_rbp(), reg_rsp())
+                                            var atco_pushed = []
+                                            emit_push_r(buf, reg_rbx())
+                                            atco_pushed.add([buf.length() - atco_start, reg_rbx()])
+                                            emit_push_r(buf, reg_rsi())
+                                            atco_pushed.add([buf.length() - atco_start, reg_rsi()])
+                                            emit_sub_ri(buf, reg_rsp(), 32)
+                                            var atco_prolog = buf.length() - atco_start
+                                            emit_mov_rr(buf, reg_rbx(), reg_rcx())
+                                            emit_xor_rr(buf, reg_rsi(), reg_rsi())
+                                            var atco_env = {
+                                                "locals": {},
+                                                "reg_vars": {},
+                                                "raw_int_vars": {},
+                                                "static_types": {},
+                                                "next_slot": 24,
+                                                "max_slot": 24,
+                                                "free_temps": []
+                                            }
+                                            atco_env["locals"][params[0]] = -1
+                                            atco_env["reg_vars"][params[0]] = reg_rbx()
+                                            atco_env["raw_int_vars"][params[0]] = true
+                                            atco_env["static_types"][params[0]] = "int"
+                                            var atco_loop = buf.length()
+                                            emit_int_tree_to_rax(buf, c_l["args"][0], atco_env, ctx)
+                                            emit_mov_rr(buf, reg_rcx(), reg_rax())
+                                            emit_call_rel32(buf, fn_entry_raw - (buf.length() + 5))
+                                            emit_add_rr(buf, reg_rsi(), reg_rax())
+                                            emit_int_tree_to_rax(buf, c_r["args"][0], atco_env, ctx)
+                                            emit_mov_rr(buf, reg_rbx(), reg_rax())
+                                            emit_cmp_ri(buf, reg_rbx(), r_imm_val)
+                                            var jcc_again = emit_jcc_ph(buf, cmp_inv_cond(op0))
+                                            patch_u32(buf, jcc_again, atco_loop - (jcc_again + 4))
+                                            if ret_pidx >= 0: emit_mov_rr(buf, reg_rax(), reg_rbx())
+                                            elif ret_imm_val == 0: emit_xor_rr(buf, reg_rax(), reg_rax())
+                                            else: emit_mov_ri32(buf, reg_rax(), ret_imm_val)
+                                            emit_add_rr(buf, reg_rax(), reg_rsi())
+                                            emit_lea_rm(buf, reg_rsp(), reg_rbp(), -16)
+                                            emit_pop_r(buf, reg_rsi())
+                                            emit_pop_r(buf, reg_rbx())
+                                            emit_pop_r(buf, reg_rbp())
+                                            emit_ret(buf)
+                                            ctx["pdata_entries"].add({
+                                                "begin_off": atco_start,
+                                                "end_off": buf.length(),
+                                                "prolog_size": atco_prolog,
+                                                "frame_size": 32,
+                                                "pushed_regs": atco_pushed
+                                            })
+                                            return
+
+    var fn_start = buf.length()
+    if raw_sig == null:
         ctx["fn_table"][fn_name] = fn_start
 
-    // Analyse de poids des variables par profondeur de boucle (top-4 GP -> RBX/RSI/RDI/R14, top-6 float -> XMM6..11)
+    // Analyse de poids des variables par profondeur de boucle + detection fonction feuille pure (R12/R13)
     var weights = {}
     var wnames = []
     var decl_box = [params.length()]
+    var buf_vars = {}
     var pwi = 0
     while pwi < params.length():
         cg_add_weight(weights, wnames, params[pwi], 2)
+        if pwi < ptypes_ann.length():
+            var ptn_b = tc_norm_type(ptypes_ann[pwi])
+            if ptn_b == "bytes" or ptn_b == "i64[]" or ptn_b == "f64[]":
+                buf_vars[params[pwi]] = true
         pwi += 1
     cg_scan_stmt_weights(body, 1, weights, wnames, decl_box)
+    cg_collect_buf_decls(body, buf_vars)
+
+    // Deprioritiser les variables buffers dans hot_vars GP car leurs data_ptr sont hisses par LICM !
+    var bwi = 0
+    while bwi < wnames.length():
+        var bwn = wnames[bwi]
+        if buf_vars[bwn] == true and weights[bwn] > 8:
+            weights[bwn] = floor(weights[bwn] / 8)
+        bwi += 1
+
+    var is_pure_leaf = (raw_sig != null and cg_stmts_leaf_safe(body, ctx, {}))
 
     var fvars = {}
     var fnames = []
@@ -6122,8 +6418,13 @@ fn compile_fn_decl(buf, stmt, ctx):
 
     var total_vars = decl_box[0]
     var all_pool = [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()]
+    var max_gp = 4
+    if is_pure_leaf:
+        all_pool.add(reg_r12())
+        all_pool.add(reg_r13())
+        max_gp = 6
     var reg_count = total_vars
-    if reg_count > 4: reg_count = 4
+    if reg_count > max_gp: reg_count = max_gp
     var saved_regs = []
     var free_regs = []
     var rci = 0
@@ -6132,13 +6433,13 @@ fn compile_fn_decl(buf, stmt, ctx):
         free_regs.add(all_pool[rci])
         rci += 1
 
-    // Selectionner les top-4 variables non-float les plus chaudes si > 4 variables dans la fonction
+    // Selectionner les top-max_gp variables non-float les plus chaudes si > max_gp variables dans la fonction
     var hot_vars = {}
-    if total_vars > 4:
+    if total_vars > max_gp:
         hot_vars["__active"] = true
         var picked = {}
         var pk = 0
-        while pk < 4:
+        while pk < max_gp:
             var best_n = ""
             var best_w = -1
             var wi = 0
@@ -6280,6 +6581,8 @@ fn compile_fn_decl(buf, stmt, ctx):
     env["fn_body_start"] = buf.length()
 
     var bi = 0
+    if skip_first_stmt:
+        bi = 1
     while bi < body.length():
         compile_stmt(buf, body[bi], env, ctx)
         bi += 1
