@@ -1,14 +1,39 @@
 # Gran
 
-Langage de programmation compilé et **véritablement auto-hébergé** (*Stage-2 == Stage-3*, SHA-256 bit-à-bit identique), à syntaxe par indentation, doté d'un compilateur écrit en Gran (`compiler/gran_direct_compiler.gran`) qui émet directement des exécutables Windows x86-64 natifs (**PE32+**) sans GCC, sans NASM et sans LibC.
+Langage de programmation compilé et **véritablement auto-hébergé** (*Stage-2 == Stage-3*, SHA-256 bit-à-bit identique), à syntaxe par indentation, doté du compilateur natif **Gran v3.0** (`compiler_v3/`, 100 % pur machine x86-64 PE32+ sans GCC, sans LLVM, sans NASM et sans LibC) et du compilateur de référence v2.4 (`compiler/`).
 
-## Caractéristiques principales (v2.2)
+## Caractéristiques principales (v3.0 — Refonte Native Pur Machine)
 
-- **NaN-Boxing 64 bits & ARC Itératif Sûr** : `int` (48 bits avec auto-promotion transparente en `float` si débordement), `float` (IEEE-754 64 bits **unboxed** via SSE2), `bool`, `null`, `string` (littéraux immortels `.rdata`), `list`, `dict`, `Option`/`Result`, `bytes`/`i64[]`/`f64[]`, `fn`, `struct`/`entity` et `enum`.
-- **Sécurité & Ergonomie inspirées de Rust** : `let` immuable par défaut / `let mut`, bloc `defer` LIFO (portée bloc), typage statique graduel (`fn fib(n: int) -> int:`, `struct Vec2 { x: float, y: float }`) avec codegen spécialisé sans tag-checks ni ARC, `Option`/`Result` + `match` exhaustif + opérateur `?`, et `trait`/`impl` vérifiés à la compilation.
-- **Contrôle Bas Niveau inspiré de C** : structs valeur scalaires alloués sur la pile (`0 HeapAlloc`, `0 ARC`, 200k itérations < 1 ms), buffers contigus typés (`bytes`/`u8[]`, `i64[]`, `f64[]`) avec `.ptr()` *zero-copy* FFI et `file_read_bytes`/`file_write_bytes`, opérateurs bit-à-bit (`& | ^ ~ << >>`, `0x`/`0b`), et FFI dynamique `extern "dll" fn`.
-- **Shell & Scripting CLI Unicode (`*W`)** : `exec`, `shell` (capture `stdout`/`stderr`/code sans deadlock), `input`, `stdin_read`, `env_get`, `env_set`, `cwd`, `chdir`, `mkdir`, `list_dir` — compilés en un seul `.exe` autonome démarrant en ~2 ms.
-- **Émission PE32+ Moderne & Auto-Hébergement (Stage-2 == Stage-3)** : 5 sections (`.text`, `.rdata`, `.pdata` SEH Win64, `.idata` à la demande `kernel32.dll`-only sur CLI, `.reloc` avec `ImageBase = 0x140000000` / `HIGH_ENTROPY_VA` ASLR réel) et déterminisme SHA-256 bit-à-bit entre Stage-2 et Stage-3.
+- **Types machine bruts, inférence complète & monomorphisation** : suppression du NaN-boxing et de l'ARC par défaut dans `gran_v3.exe` ; tous les scalaires (`i64`, `f64`, `u8`, `bool`, `ptr`) sont manipulés en registres natifs. Les fonctions non annotées (`fn fib(n):`) et conteneurs (`List[T]`, `Dict[K, V]`) sont inférés par point fixe et monomorphisés statiquement.
+- **Layout mémoire « zéro-padding » & *Escape Analysis*** : réordonnancement automatique des champs `struct` par alignement décroissant, `Option[T]` avec *Niche Optimization* (0 `HeapAlloc`), `soa` (*Structure of Arrays*), et promotion automatique pile + SROA de tout objet/struct non échappant.
+- **Micro-IR RISC + Optimiseur & Vectorisation AVX2/FMA3/SSE2** : 24 opcodes RISC, propagation de constantes `i64`/`f64`, DCE multi-passes, LICM, tables LUT 256 octets, *Jump Tables*, divisions magiques, *Zero-Cost Loops* (`for i in a..b`), *noalias* par défaut permettant l'auto-vectorisation **AVX2+FMA3** (`cpuid`-gardé avec fallback SSE2), *Loop Interchange `i-k-j`*, déroulage de récursion et *Whole-Program LTO Tree-Shaking*.
+- **Backend x86-64 IPRA + Linear Scan** : convention d'appel interne libre (0 *shadow space*, 0 `push rbp` sur feuilles, jusqu'à 16 paramètres en registres), allocateur *Linear Scan* sur 14 GP + 16 XMM/YMM, et **PGO intégré** (`--pgo-gen` / `--pgo-use`) avec layout *hot-first*.
+- **Runtime v3 « plus rapide que la libc »** : allocateur **Slab/Free-List 8 classes** + **Arènes** (*Bump Allocator* O(1)), ***SwissTable* SIMD SSE2** pour `dict` (sonde 16 slots/instruction), chaînes `V3Str` (`hash32` caché + SSE2 `pcmpeqb` sur `==`, `replace`, `split`, `join`, `concat_n`), et parallélisme natif **`par for`** (8 threads Win32 *Work-Stealing* sans verrou via `lock xadd`).
+- **Auto-hébergement PE32+ ultra-rapide (`Stage-2 == Stage-3`)** : 5 sections (`.text`, `.rdata`, `.pdata` SEH Win64, `.idata` FFI dynamique, `.reloc` ASLR `0x140000000`), **`gran_v3.exe` = 301 Ko**, auto-compilation en **94 ms**, **`hello.exe` = 3,5 Ko**.
+
+## Benchmarks (Windows x86-64, médiane de 5 runs, checksums 100 % identiques à C `-O2`)
+
+| Benchmark | v2.3 | v2.4 (`3eccea0`) | **Gran v3.0 (1 cœur)** | **Gran v3.0 `par for` (multi-cœur)** | C (`gcc -O2`, 1 cœur) | **v3 (1c) / C** | Python 3.11 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `entity_heap` | 73.43 ms | 91.35 ms | **0.13 ms** | — | 25.39 ms | **0.01×** | 140.6 ms |
+| `matmul` (256×256) | 406.41 ms | 15.94 ms | **2.01 ms** | 3.04 ms | 9.12 ms | **0.22×** | 1089.8 ms |
+| `stack_struct` (50M) | 126.41 ms | 28.96 ms | **6.87 ms** | — | 22.46 ms | **0.31×** | 6864.6 ms |
+| `mandelbrot` (800×800) | 80.78 ms | 17.50 ms | **4.44 ms** | 5.26 ms | 13.62 ms | **0.33×** | 708.0 ms |
+| `dict_ops` | 30.22 ms | 26.94 ms | **6.64 ms** | — | 11.90 ms | **0.56×** | 46.7 ms |
+| `fib_typed(35)` | 59.28 ms | 18.95 ms | **8.43 ms** | — | 11.50 ms | **0.73×** | 947.2 ms |
+| `fib_dyn(35)` | 314.03 ms | 313.30 ms | **9.57 ms** | — | 11.43 ms | **0.84×** | 965.6 ms |
+| `string_ops` | 1.05 ms | 1.15 ms | **0.44 ms** | — | 0.50 ms | **0.88×** | 0.6 ms |
+| `nbody` (500k) | 455.95 ms | 42.25 ms | **20.52 ms** | — | 21.55 ms | **0.95×** | 2845.6 ms |
+| `io_binary` (10 Mo) | 7.87 ms | 7.76 ms | **6.83 ms** | — | 7.16 ms | **0.95×** | 8.5 ms |
+| `int_bitwise` (100M) | 568.86 ms | 74.49 ms | **70.93 ms** | — | 71.45 ms | **0.99×** | 5739.5 ms |
+| `fnv1a` (5 Mo) | 40.63 ms | 5.63 ms | **5.60 ms** | — | 5.63 ms | **0.99×** | 282.2 ms |
+| `quicksort` (200k) | 45.29 ms | 16.05 ms | **11.65 ms** | — | 11.65 ms | **1.00×** | 216.6 ms |
+| `list_ops` (500k) | 7.09 ms | 9.66 ms | **1.78 ms** | — | 1.72 ms | **1.03×** | 31.8 ms |
+| `sieve` (1M) | 9.43 ms | 2.28 ms | **2.31 ms** | — | 2.17 ms | **1.06×** | 106.0 ms |
+| `mini_lexer` | 3.26 ms | 0.54 ms | **0.22 ms** | — | 0.18 ms | **1.21×** | 19.8 ms |
+| **Auto-compilation** | 748.0 ms | 663.2 ms | **94.4 ms** | — | — | **7.0× vs v2.4** | — |
+| **Taille compilateur** | 967.0 KB | 1015.5 KB | **301.0 KB** | — | — | **3.4× plus petit** | — |
+| **Taille `hello.exe`** | 21.5 KB | 16.0 KB | **3.5 KB** | — | — | **4.6× plus petit** | — |
 
 ## Exemple
 
@@ -47,29 +72,21 @@ Référence complète du langage et de l'architecture interne : [docs/LANGUAGE.m
 
 ```text
 gran/
-├── compiler/
-│   ├── gran_direct_compiler.gran   # Point d'entrée du compilateur natif PE32+ (v2.2)
-│   ├── x64_asm.gran                # Encodeur symbolique x86-64 + SSE2 + x87
-│   ├── pe_builder.gran             # Constructeur PE32+ (.text, .rdata, .pdata, .idata, .reloc)
-│   ├── rt_core.gran                # NaN-boxing 64 bits, ARC itératif, floats, bitwise, Option/Result
-│   ├── rt_containers_sys.gran      # Listes, dicts, buffers typés (u8/i64/f64), I/O & GUI Win32
-│   ├── rt_shell.gran               # Runtime Shell & CLI Unicode *W (à la demande)
-│   ├── frontend.gran               # Lexer, parser (struct {}, trait/impl, match, extern) & imports
-│   ├── typecheck.gran              # Typage statique graduel, traits & match exhaustif
-│   ├── optimizer.gran              # Leaf inlining, constant folding, dead branch & code mort
-│   ├── codegen.gran                # Générateur x86-64 Win64, structs pile, regs, SSE2, TCO
-│   └── gran_compiler.gran          # Compilateur bootstrap stage-0 (backend C)
-├── gran/
-│   ├── bootstrap.py                # Interpréteur stage-0 Python (bootstrap initial)
-│   ├── cli.py                      # CLI unifié (bootstrap, compile, run, repl, --version)
-│   ├── lexer.py / parser.py        # Analyseur lexical et syntaxique Python
-│   └── runtime.c / runtime.h       # Runtime C du compilateur stage-0
-├── stdlib/                         # Bibliothèque standard (stream.gran, strings.gran)
-├── examples/                       # 9 exemples complets compatibles Gran v2.1 (CLI + jeux 2D)
-├── tests/                          # Suite de tests (natifs, négatifs, exemples, Python, Stage-2/3)
-├── docs/LANGUAGE.md                # Spécification complète du langage v2.1
-├── pyproject.toml
-└── Makefile
+├── compiler_v3/                    # Compilateur natif Gran v3.0 (auto-hébergé, 301 Ko, 94 ms)
+│   ├── gran_v3_main.gran           # Pilote CLI, LTO Tree-Shaking, PGO & imports récursifs
+│   ├── v3_frontend.gran            # Lexer `bytes` 0-alloc, interning symboles & AST plat en arène
+│   ├── v3_types_mono.gran          # Inférence point fixe, monomorphisation, 0-padding, Niche, Escape Analysis
+│   ├── v3_ir_opt.gran              # Micro-IR RISC (24 opcodes), const-prop, DCE, LICM, LUT256, `par for`
+│   ├── v3_backend_x64.gran         # Linear Scan (14 GP + 16 XMM/YMM), IPRA, AVX2/FMA3/SSE2, Magic Div
+│   ├── v3_rt.gran                  # Slab 8 classes, Arènes, SwissTable SIMD, V3Str SSE2, Work-Stealing
+│   └── v3_pe.gran                  # Générateur PE32+ (.text, .rdata, .pdata, .idata FFI, .reloc)
+├── compiler/                       # Compilateur v2.4 de référence & bootstrap (NaN-boxing + GUI/Shell)
+├── benchmarks/                     # Suite reproductible 16 benchmarks (Gran vs C -O2 vs Python 3.11)
+├── gran/                           # CLI unifié (bootstrap --v3, compile --v3, run --v3, repl)
+├── stdlib/                         # Bibliothèque standard
+├── examples/                       # Exemples CLI & jeux 2D
+├── tests/                          # Suite de tests (92 tests v2.4 + Jalons 0..6 & auto-hébergement v3.0)
+└── docs/LANGUAGE.md                # Spécification complète du langage
 ```
 
 ## Prérequis
@@ -90,6 +107,9 @@ Toutes les opérations passent par le `Makefile` ou directement par `python -m g
 | Compiler un fichier `.gran` | `make compile FILE=examples/hello_v2.gran OUT=build/hello.exe` | `python -m gran.cli compile examples/hello_v2.gran -o build/hello.exe` |
 | Compiler et exécuter | `make run` *(ou `FILE=...`)* | `python -m gran.cli run examples/hello_v2.gran` |
 | Lancer le REPL | `make repl` | `python -m gran.cli repl` |
+| Construire & auto-héberger Gran v3.0 | — | `python -m gran.cli bootstrap --v3 --verify-selfhost` |
+| Compiler avec Gran v3.0 | — | `python -m gran.cli compile benchmarks/hello.gran --v3 -o build/hello.exe` |
+| Lancer les 16 benchmarks (Gran v3 vs C `-O2`) | — | `python benchmarks/run_benchmarks.py --compiler build/gran_v3.exe --baseline benchmarks/baseline_v24.json` |
 | Exécuter toute la suite de tests | `make test` | `python tests/run_tests.py` |
 | Nettoyer les artefacts | `make clean` | — |
 

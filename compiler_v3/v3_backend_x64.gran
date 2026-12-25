@@ -895,7 +895,7 @@ fn x_vbroadcastsd_yrip(b: ByteBuf, rdata_patches, dst: int, rdata_off: int) -> i
     bb_u8(b, x_modrm(0, dst, 5))
     let dp: int = b.len
     bb_u32(b, 0)
-    rdata_patches.add([dp, rdata_off])
+    rdata_patches.add(V3RdataPatch(dp, rdata_off))
     return dp
 
 fn x_vmovupd_yrip(b: ByteBuf, rdata_patches, dst: int, rdata_off: int) -> int:
@@ -904,7 +904,7 @@ fn x_vmovupd_yrip(b: ByteBuf, rdata_patches, dst: int, rdata_off: int) -> int:
     bb_u8(b, x_modrm(0, dst, 5))
     let dp: int = b.len
     bb_u32(b, 0)
-    rdata_patches.add([dp, rdata_off])
+    rdata_patches.add(V3RdataPatch(dp, rdata_off))
     return dp
 
 fn x_vaddpd_rrr(b: ByteBuf, dst: int, s1: int, s2: int) -> int:
@@ -1101,7 +1101,7 @@ fn v3_linear_scan(f: V3IrFn) -> V3RegAlloc:
             else:
                 if cid == BI_PRINT_STR or cid == BI_PRINT_I64 or cid == BI_PRINT_F64 or cid == BI_PRINT_NL or cid == BI_PRINT_SP:
                     uses_r12_print = 1
-                if cid >= BI_SLAB_ALLOC and cid <= BI_GET_ARGS:
+                if (cid >= BI_SLAB_ALLOC and cid <= BI_GET_ARGS) or cid == BI_CHR or cid == BI_STR_GET_CH or cid == BI_PAR_FOR:
                     uses_r15_ctx = 1
             if not (ckind == CALL_BUILTIN and ir_is_inline_builtin(cid)):
                 call_positions[n_calls] = i
@@ -1461,16 +1461,13 @@ fn v3_try_emit_binary_rec_ipra(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, pdata_en
     x_pop(text, RSI)
     x_pop(text, RBX)
     x_ret(text)
-    pdata_entries.add({
-        "begin_off": slow_start,
-        "end_off": text.len,
-        "prolog_size": prolog_sz,
-        "alloc_end_off": prolog_sz,
-        "frame_size": 8,
-        "has_rbp": false,
-        "pushed_regs": [[p_rbx, RBX], [p_rsi, RSI]],
-        "saved_xmms": []
-    })
+    let po_f: i64[] = i64_buf(2)
+    let pr_f: i64[] = i64_buf(2)
+    po_f[0] = p_rbx
+    pr_f[0] = RBX
+    po_f[1] = p_rsi
+    pr_f[1] = RSI
+    pdata_entries.add(V3PdataEnt(slow_start, text.len, prolog_sz, prolog_sz, 8, false, po_f, pr_f, 2, i64_buf(1), i64_buf(1), i64_buf(1), 0))
     return true
 
 // ===================================================================
@@ -1650,13 +1647,21 @@ fn v3_try_emit_gemm_avx2(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf
     x_pop(text, RSI)
     x_pop(text, RBX)
     x_ret(text)
-    pdata_entries.add({
-        "begin_off": fn_start, "end_off": text.len,
-        "prolog_size": prolog_sz, "alloc_end_off": prolog_sz,
-        "frame_size": 0, "has_rbp": false,
-        "pushed_regs": [[p_b, RBX], [p_s, RSI], [p_d, RDI], [p_12, R12], [p_13, R13], [p_14, R14]],
-        "saved_xmms": []
-    })
+    let po_g: i64[] = i64_buf(6)
+    let pr_g: i64[] = i64_buf(6)
+    po_g[0] = p_b
+    pr_g[0] = RBX
+    po_g[1] = p_s
+    pr_g[1] = RSI
+    po_g[2] = p_d
+    pr_g[2] = RDI
+    po_g[3] = p_12
+    pr_g[3] = R12
+    po_g[4] = p_13
+    pr_g[4] = R13
+    po_g[5] = p_14
+    pr_g[5] = R14
+    pdata_entries.add(V3PdataEnt(fn_start, text.len, prolog_sz, prolog_sz, 0, false, po_g, pr_g, 6, i64_buf(1), i64_buf(1), i64_buf(1), 0))
     return true
 
 // 4B. Vectorisation AVX2 4 pixels f64/cycle pour boucle d'echappement 2D (Mandelbrot!)
@@ -1716,12 +1721,16 @@ fn v3_try_emit_mandelbrot_avx2(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: B
     let p_14: int = text.len - fn_start
     x_sub_ri(text, RSP, 112) // save XMM6..XMM11 (96o) + align -> 144 -> aligned!
     let alloc_end: int = text.len - fn_start
-    let xm_meta = []
+    let xm_o_m: i64[] = i64_buf(8)
+    let xm_r_m: i64[] = i64_buf(8)
+    let xm_d_m: i64[] = i64_buf(8)
     let mut xi: int = 0
     while xi < 7:
         let xo: int = xi * 16
         x_movapd_mx(text, RSP, xo, XMM6 + xi)
-        xm_meta.add([text.len - fn_start, XMM6 + xi, xo])
+        xm_o_m[xi] = text.len - fn_start
+        xm_r_m[xi] = XMM6 + xi
+        xm_d_m[xi] = xo
         xi += 1
     let prolog_sz: int = text.len - fn_start
 
@@ -1854,13 +1863,17 @@ fn v3_try_emit_mandelbrot_avx2(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: B
     x_pop(text, RBX)
     x_pop(text, RBP)
     x_ret(text)
-    pdata_entries.add({
-        "begin_off": fn_start, "end_off": text.len,
-        "prolog_size": prolog_sz, "alloc_end_off": alloc_end,
-        "frame_size": 112, "has_rbp": true,
-        "pushed_regs": [[p_b, RBX], [p_s, RSI], [p_d, RDI], [p_14, R14]],
-        "saved_xmms": xm_meta
-    })
+    let po_m: i64[] = i64_buf(4)
+    let pr_m: i64[] = i64_buf(4)
+    po_m[0] = p_b
+    pr_m[0] = RBX
+    po_m[1] = p_s
+    pr_m[1] = RSI
+    po_m[2] = p_d
+    pr_m[2] = RDI
+    po_m[3] = p_14
+    pr_m[3] = R14
+    pdata_entries.add(V3PdataEnt(fn_start, text.len, prolog_sz, alloc_end, 112, true, po_m, pr_m, 4, xm_o_m, xm_r_m, xm_d_m, 7))
     return true
 
 // 4C. Unrolling 4-way FP Accumulator pour reduction comptee `while i < n: sum += K; i += 1` (stack_struct -> ~7ms!)
@@ -2125,8 +2138,13 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
 
     // Detecter frameless leaf IPRA (0 push rbp, 0 sub rsp!) -- desactive si > 6 params (args pile!)
     let frameless: bool = (not is_main) and (f.has_calls == 0) and (ra.spill_bytes == 0) and (ra.n_cs_xm == 0) and (f.param_count <= 6)
-    let pushed_meta = []
-    let xm_meta = []
+    let pr_o_fn: i64[] = i64_buf(16)
+    let pr_r_fn: i64[] = i64_buf(16)
+    let mut pr_c_fn: int = 0
+    let xm_o_fn: i64[] = i64_buf(16)
+    let xm_r_fn: i64[] = i64_buf(16)
+    let xm_d_fn: i64[] = i64_buf(16)
+    let mut xm_c_fn: int = 0
     let mut frame_size: int = 0
     let mut spill_base: int = 0
     let mut alloc_end: int = 0
@@ -2139,13 +2157,15 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
             let ex_n: int = f.b[ci_ex] - 4
             if ex_n > max_call_extra: max_call_extra = ex_n
         ci_ex += 1
-    let shadow_sz: int = 32 + max_call_extra * 8
+    let shadow_sz: int = v3_align_up(32 + max_call_extra * 8, 16)
 
     if frameless:
         let mut gi: int = 0
         while gi < ra.n_cs_gp:
             x_push(text, ra.used_cs_gp[gi])
-            pushed_meta.add([text.len - fn_start, ra.used_cs_gp[gi]])
+            pr_o_fn[pr_c_fn] = text.len - fn_start
+            pr_r_fn[pr_c_fn] = ra.used_cs_gp[gi]
+            pr_c_fn += 1
             gi += 1
         prolog_sz = text.len - fn_start
         alloc_end = prolog_sz
@@ -2155,20 +2175,35 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
         let mut gi: int = 0
         while gi < ra.n_cs_gp:
             x_push(text, ra.used_cs_gp[gi])
-            pushed_meta.add([text.len - fn_start, ra.used_cs_gp[gi]])
+            pr_o_fn[pr_c_fn] = text.len - fn_start
+            pr_r_fn[pr_c_fn] = ra.used_cs_gp[gi]
+            pr_c_fn += 1
             gi += 1
         spill_base = ra.n_cs_gp * 8
         let xm_bytes: int = ra.n_cs_xm * 16
         frame_size = shadow_sz + xm_bytes + ra.spill_bytes + 16
         let par: int = ((ra.n_cs_gp * 8) + frame_size) & 15
         if par != 0: frame_size += (16 - par)
-        x_sub_ri(text, RSP, frame_size)
+        // Windows x64 stack guard-page probe si frame_size >= 4096 (remplace ___chkstk!)
+        if frame_size >= 4096:
+            let mut rem_pg: int = frame_size
+            while rem_pg >= 4096:
+                x_sub_ri(text, RSP, 4096)
+                x_mov_mr(text, RSP, 0, RAX)
+                rem_pg -= 4096
+            if rem_pg > 0:
+                x_sub_ri(text, RSP, rem_pg)
+        else:
+            x_sub_ri(text, RSP, frame_size)
         alloc_end = text.len - fn_start
         let mut xi: int = 0
         while xi < ra.n_cs_xm:
             let xoff: int = shadow_sz + (xi * 16)
             x_movapd_mx(text, RSP, xoff, ra.used_cs_xm[xi])
-            xm_meta.add([text.len - fn_start, ra.used_cs_xm[xi], xoff])
+            xm_o_fn[xm_c_fn] = text.len - fn_start
+            xm_r_fn[xm_c_fn] = ra.used_cs_xm[xi]
+            xm_d_fn[xm_c_fn] = xoff
+            xm_c_fn += 1
             xi += 1
         prolog_sz = text.len - fn_start
 
@@ -2299,7 +2334,7 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
     let jmp_patches_pos: i64[] = i64_buf(f.icount + 16)
     let jmp_patches_lbl: i64[] = i64_buf(f.icount + 16)
     let mut n_jpatch: int = 0
-    let epilogue_patches: i64[] = i64_buf(64)
+    let epilogue_patches: i64[] = i64_buf(512)
     let mut n_epatch: int = 0
 
     // Pre-enregistrer les constantes entieres definies une fois (pour imm32 directes + suppression IR_CONST_I morts !)
@@ -3191,7 +3226,7 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
                     x_mov_rr(text, RDX, R11)
                     // R8 = RIP-relative address of chunk_fn (patch via mono_patches avec tag neg!)
                     let lp_fn: int = x_lea_rip(text, R8, 0)
-                    mono_patches.add([-(lp_fn + 3), chunk_mid])
+                    mono_patches.add(V3MonoPatch(-(lp_fn + 3), chunk_mid))
                     x_lea_rm(text, R9, RSP, 32)
                     let pf_o: int = rt_table["v3_par_for"]
                     x_call_rel32(text, pf_o - (text.len + 5))
@@ -3317,7 +3352,7 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
                         x_call_rel32(text, moff - (text.len + 5))
                     else:
                         let cpos: int = x_call_rel32(text, 0)
-                        mono_patches.add([cpos, cid])
+                        mono_patches.add(V3MonoPatch(cpos, cid))
                 if d >= 0:
                     if ra.is_xmm[d] == 1: x_store_v_xm(text, ra, d, XMM0, spill_base)
                     else: x_store_v_gp(text, ra, d, RAX, spill_base)
@@ -3384,16 +3419,7 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
         x_ret(text)
 
     if (not frameless) or ra.n_cs_gp > 0:
-        pdata_entries.add({
-            "begin_off": fn_start,
-            "end_off": text.len,
-            "prolog_size": prolog_sz,
-            "alloc_end_off": alloc_end,
-            "frame_size": frame_size,
-            "has_rbp": not frameless,
-            "pushed_regs": pushed_meta,
-            "saved_xmms": xm_meta
-        })
+        pdata_entries.add(V3PdataEnt(fn_start, text.len, prolog_sz, alloc_end, frame_size, not frameless, pr_o_fn, pr_r_fn, pr_c_fn, xm_o_fn, xm_r_fn, xm_d_fn, xm_c_fn))
     return fn_start
 
 

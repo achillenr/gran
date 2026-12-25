@@ -238,7 +238,7 @@ fn v3_compile_program(src_bytes: bytes, out_path: string, release_mode: bool, av
         if ast.nc[end] >= 0:
             sym_str = v3_str_node_to_str(ast, ast.nc[end])
         let ekey = "iat_ext_" + str(ei)
-        extra_imports.add([ekey, dll_str, sym_str])
+        extra_imports.add(V3ExtImp(ekey, dll_str, sym_str))
         ext_iat_keys.add(ekey)
         ei += 1
 
@@ -252,16 +252,61 @@ fn v3_compile_program(src_bytes: bytes, out_path: string, release_mode: bool, av
         mono_irs.add(mir)
         mi += 1
 
-    // 3. Tree-shaking strict du runtime a la demande
+    // 2b. Whole-Program LTO Tree-Shaking : BFS d'atteignabilite depuis gran: (+ par_chunks) !
+    // Elimine toutes les fonctions mortes et instances mono TY_UNK non appelees.
+    let n_monos: int = mono_irs.length()
+    let reachable: i64[] = i64_buf(n_monos + 8)
+    let wl: i64[] = i64_buf(n_monos + 16)
+    let mut wl_h: int = 0
+    let mut wl_t: int = 0
+    let mut k_r: int = 0
+    while k_r < main_ir.icount:
+        if main_ir.op[k_r] == IR_CALL and (main_ir.aux[k_r] >> 20) == CALL_MONO:
+            let cid_r: int = main_ir.aux[k_r] & 1048575
+            if cid_r < n_monos and reachable[cid_r] == 0:
+                reachable[cid_r] = 1
+                wl[wl_t] = cid_r
+                wl_t += 1
+        k_r += 1
+    let mut ci_p: int = 0
+    while ci_p < par_chunks.length():
+        let pc_ir: V3IrFn = par_chunks[ci_p]
+        k_r = 0
+        while k_r < pc_ir.icount:
+            if pc_ir.op[k_r] == IR_CALL and (pc_ir.aux[k_r] >> 20) == CALL_MONO:
+                let cid_r2: int = pc_ir.aux[k_r] & 1048575
+                if cid_r2 < n_monos and reachable[cid_r2] == 0:
+                    reachable[cid_r2] = 1
+                    wl[wl_t] = cid_r2
+                    wl_t += 1
+            k_r += 1
+        ci_p += 1
+    while wl_h < wl_t:
+        let cur_m: int = wl[wl_h]
+        wl_h += 1
+        let cur_ir: V3IrFn = mono_irs[cur_m]
+        k_r = 0
+        while k_r < cur_ir.icount:
+            if cur_ir.op[k_r] == IR_CALL and (cur_ir.aux[k_r] >> 20) == CALL_MONO:
+                let cid_r3: int = cur_ir.aux[k_r] & 1048575
+                if cid_r3 < n_monos and reachable[cid_r3] == 0:
+                    reachable[cid_r3] = 1
+                    wl[wl_t] = cid_r3
+                    wl_t += 1
+            k_r += 1
+
+    // 3. Tree-shaking strict du runtime a la demande (uniquement fonctions atteignables!)
     let needs: i64[] = i64_buf(24)
     v3_scan_ir_rt_needs(main_ir, needs)
     mi = 0
-    while mi < mono_irs.length():
-        v3_scan_ir_rt_needs(mono_irs[mi], needs)
+    while mi < n_monos:
+        if reachable[mi] == 1:
+            v3_scan_ir_rt_needs(mono_irs[mi], needs)
         mi += 1
-    let mut ci_p: int = 0
+    ci_p = 0
     while ci_p < par_chunks.length():
-        v3_scan_ir_rt_needs(par_chunks[ci_p], needs)
+        let pc_sc: V3IrFn = par_chunks[ci_p]
+        v3_scan_ir_rt_needs(pc_sc, needs)
         ci_p += 1
 
     let total_fns: int = mono_irs.length() + par_chunks.length()
@@ -358,13 +403,16 @@ fn v3_compile_program(src_bytes: bytes, out_path: string, release_mode: bool, av
 
     mi = 0
     while mi < mono_irs.length():
-        v3_emit_ir_fn(te, mono_irs[emit_order[mi]], text, rdata, rdata_patches, iat_patches, pdata_entries, rt_table, mono_offs, mono_patches, ext_iat_keys)
+        let em_id: int = emit_order[mi]
+        if reachable[em_id] == 1:
+            v3_emit_ir_fn(te, mono_irs[em_id], text, rdata, rdata_patches, iat_patches, pdata_entries, rt_table, mono_offs, mono_patches, ext_iat_keys)
         mi += 1
 
     // Emettre les chunks par for
     ci_p = 0
     while ci_p < par_chunks.length():
-        v3_emit_ir_fn(te, par_chunks[ci_p], text, rdata, rdata_patches, iat_patches, pdata_entries, rt_table, mono_offs, mono_patches, ext_iat_keys)
+        let pc_em: V3IrFn = par_chunks[ci_p]
+        v3_emit_ir_fn(te, pc_em, text, rdata, rdata_patches, iat_patches, pdata_entries, rt_table, mono_offs, mono_patches, ext_iat_keys)
         ci_p += 1
 
     // 5. Point d'entree Win64 `gran:`
@@ -374,9 +422,9 @@ fn v3_compile_program(src_bytes: bytes, out_path: string, release_mode: bool, av
     // 6. Patcher tous les appels directs & lea RIP-relative (par for chunk_fn!)
     let mut mpi: int = 0
     while mpi < mono_patches.length():
-        let mp = mono_patches[mpi]
-        let cpos: int = mp[0]
-        let cid: int = mp[1]
+        let mp: V3MonoPatch = mono_patches[mpi]
+        let cpos: int = mp.pos
+        let cid: int = mp.cid
         if cpos < 0:
             let dp: int = -cpos
             bb_patch_u32(text, dp, mono_offs[cid] - (dp + 4))

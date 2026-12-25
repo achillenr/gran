@@ -49,17 +49,17 @@ fn v3_rdata_add_cstr(rdata: ByteBuf, s: string) -> int:
 
 fn v3_call_iat(text: ByteBuf, iat_patches, name: string) -> int:
     let ph: int = x_call_iat_ph(text)
-    iat_patches.add([ph, name])
+    iat_patches.add(V3IatPatch(ph, name))
     return ph
 
 fn v3_lea_rdata(text: ByteBuf, rdata_patches, dst: int, rdata_off: int) -> int:
     let lp: int = x_lea_rip(text, dst, 0)
-    rdata_patches.add([lp + 3, rdata_off])
+    rdata_patches.add(V3RdataPatch(lp + 3, rdata_off))
     return lp
 
 fn v3_movsd_rdata(text: ByteBuf, rdata_patches, dst: int, rdata_off: int) -> int:
     let dp: int = x_movsd_xrip(text, dst, 0)
-    rdata_patches.add([dp, rdata_off])
+    rdata_patches.add(V3RdataPatch(dp, rdata_off))
     return dp
 
 extern "kernel32.dll" fn v3_rtl_copy "RtlMoveMemory" (dst: ptr, src: ptr, n: i64) -> i64
@@ -75,16 +75,16 @@ fn v3_rdata_add_f64(rdata: ByteBuf, val: float) -> int:
     return pos
 
 fn v3_add_pdata(pdata_entries, fn_start: int, end_off: int, prolog_sz: int, frame_size: int, has_rbp: bool, pushed_regs) -> int:
-    pdata_entries.add({
-        "begin_off": fn_start,
-        "end_off": end_off,
-        "prolog_size": prolog_sz,
-        "alloc_end_off": prolog_sz,
-        "frame_size": frame_size,
-        "has_rbp": has_rbp,
-        "pushed_regs": pushed_regs,
-        "saved_xmms": []
-    })
+    let n: int = pushed_regs.length()
+    let po: i64[] = i64_buf(n + 1)
+    let pr: i64[] = i64_buf(n + 1)
+    let mut i: int = 0
+    while i < n:
+        let pair = pushed_regs[i]
+        po[i] = pair[0]
+        pr[i] = pair[1]
+        i += 1
+    pdata_entries.add(V3PdataEnt(fn_start, end_off, prolog_sz, prolog_sz, frame_size, has_rbp, po, pr, n, i64_buf(1), i64_buf(1), i64_buf(1), 0))
     return 0
 
 // ===================================================================

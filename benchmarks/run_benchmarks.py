@@ -84,16 +84,18 @@ def compile_targets(extra_gran_flags, compiler_path):
     return gran_exe, hello_exe, compute_exe, c_exe
 
 
-def measure_self_compile(runs: int):
+def measure_self_compile(runs: int, compiler_path: Path = GRAN_DIRECT):
     # Compile true Stage-2 pure-machine self-hosted compiler first, then benchmark Stage-2 -> Stage-3!
+    is_v3 = "gran_v3" in compiler_path.name.lower()
+    comp_src = "compiler_v3/gran_v3_main.gran" if is_v3 else "compiler/gran_direct_compiler.gran"
     stage2_exe = BENCH_DIR / "_gran_stage2.exe"
     stage3_exe = BENCH_DIR / "_gran_stage3.exe"
-    run_cmd([str(GRAN_DIRECT), "compiler/gran_direct_compiler.gran", "-o", str(stage2_exe)])
+    run_cmd([str(compiler_path), comp_src, "-o", str(stage2_exe)])
     stage2_size = stage2_exe.stat().st_size
     times = []
     for _ in range(runs):
         t0 = time.perf_counter()
-        run_cmd([str(stage2_exe), "compiler/gran_direct_compiler.gran", "-o", str(stage3_exe)])
+        run_cmd([str(stage2_exe), comp_src, "-o", str(stage3_exe)])
         t1 = time.perf_counter()
         times.append((t1 - t0) * 1000.0)
     for p in (stage2_exe, stage3_exe):
@@ -153,7 +155,7 @@ def main():
         }
 
     if not selected:
-        sc_ms, s2_size = measure_self_compile(args.runs)
+        sc_ms, s2_size = measure_self_compile(args.runs, Path(args.compiler))
         results["self_compile_ms"] = round(sc_ms, 1)
         results["sizes"] = {
             "hello_exe": hello_exe.stat().st_size,
@@ -178,14 +180,15 @@ def main():
 
     if not selected:
         print()
+        comp_label = Path(args.compiler).name
         b_sc = baseline.get("self_compile_ms")
         sc_gain = f" ({b_sc / results['self_compile_ms']:.2f}x)" if b_sc else ""
-        print(f"Self-compile (gran_direct.exe): {results['self_compile_ms']:.1f} ms{sc_gain}")
+        print(f"Self-compile ({comp_label}): {results['self_compile_ms']:.1f} ms{sc_gain}")
         sz = results["sizes"]
         print(
             f"Binary sizes: hello.exe = {sz['hello_exe']/1024:.1f} KB | "
             f"bench_compute.exe = {sz['bench_compute_exe']/1024:.1f} KB | "
-            f"gran_direct.exe = {sz['gran_direct_exe']/1024:.1f} KB"
+            f"{comp_label} = {sz['gran_direct_exe']/1024:.1f} KB"
         )
 
     if args.save_baseline:

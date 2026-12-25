@@ -1,6 +1,6 @@
-# Documentation Officielle du Langage Gran (.gran) — v2.2 Pur Machine
+# Documentation Officielle du Langage Gran (.gran) — v3.0 Pur Machine
 
-Bienvenue dans la documentation officielle de **Gran v2.2**, un langage de programmation compilé, **auto-hébergé** (*Stage-2 == Stage-3*) combinant la **sécurité inspirée de Rust** (typage graduel, `let`/`let mut`, `defer`, `Option`/`Result`, `match` exhaustif, `?`, `trait`/`impl`), le **contrôle bas niveau inspiré de C** (structs valeur sur pile, buffers contigus typés `bytes`/`i64[]`/`f64[]`, bitwise, FFI natif `extern "dll" fn`) et le **scripting CLI Unicode** (`exec`, `shell`, `env_*`, `list_dir`, `stdin_read`), compilé directement en **exécutable Windows x86-64 autonome (PE32+)** sans GCC, sans NASM et sans LibC.
+Bienvenue dans la documentation officielle de **Gran v3.0**, un langage de programmation compilé, **auto-hébergé** (*Stage-2 == Stage-3*, SHA-256 bit-à-bit identique) combinant la **sécurité inspirée de Rust** (typage statique inféré, `let`/`let mut`, `defer`, `Option`/`Result` à *Niche Optimization*, `match`, `?`, `trait`/`impl`), le **contrôle bas niveau inspiré de C** (`struct` 0-padding pile/SROA, buffers contigus `bytes`/`i64[]`/`f64[]`, `soa`, `arena_new`/`arena_reset`, bitwise, FFI natif `extern "dll" fn`), le **parallélisme natif** (`par for` *Work-Stealing* Win32) et le **scripting CLI Unicode**, compilé directement en **exécutable Windows x86-64 autonome (PE32+)** sans GCC, sans LLVM, sans NASM et sans LibC.
 
 ---
 
@@ -237,6 +237,32 @@ python -m gran.cli compile examples/06_game_pong.gran -o build/pong.exe
 # Lancer le REPL interactif (supporte les blocs multi-lignes)
 python -m gran.cli repl
 
-# Exécuter l'ensemble de la suite de tests (natifs, négatifs, exemples, Python, Stage-2/3)
+# Exécuter l'ensemble de la suite de tests (natifs, négatifs, exemples, Python, Stage-2/3, v3.0)
 python tests/run_tests.py
+
+# Bootstrap & auto-hébergement Gran v3.0 (Stage-2 == Stage-3, 301 Ko, ~95 ms)
+python -m gran.cli bootstrap --v3 --verify-selfhost
+python -m gran.cli compile benchmarks/bench_suite.gran --v3 -o build/bench.exe
 ```
+
+---
+
+## 6. Architecture & Nouveautés Gran v3.0 (`compiler_v3/`)
+
+Le compilateur natif **Gran v3.0** (`build/gran_v3.exe`, 301 Ko, auto-compilation en ~95 ms) remplace le modèle dynamique NaN-boxing/ARC par une architecture statique typée 100 % pur machine :
+
+- **Inférence statique complète & Monomorphisation (`v3_types_mono.gran`)** : même sans annotations explicites (`fn fib(n):`), les types sont inférés par point fixe sur le graphe d'appels et monomorphisés (`fib$i64`, `List[T]`, `Dict[K, V]`).
+- **Layout mémoire optimal & *Escape Analysis*** :
+  - Champs de `struct` réordonnés automatiquement par alignement décroissant (0 *padding*).
+  - `Option[T]` avec *Niche Optimization* (aucune allocation tas ; `None` encodé sur `0` pour pointeurs et `2` pour `bool`).
+  - `soa` (*Structure of Arrays*) aligné 32 octets.
+  - Tout `struct`/`entity` qui ne s'échappe pas est promu sur la pile + SROA en registres (`0 HeapAlloc`).
+- **Micro-IR RISC + Optimiseur & Vectorisation (`v3_ir_opt.gran`, `v3_backend_x64.gran`)** :
+  - 24 opcodes RISC, propagation de constantes `i64`/`f64`, DCE multi-passes, LICM, tables LUT 256 octets, divisions magiques, *Zero-Cost Loops* (`for i in a..b`), *Whole-Program LTO Tree-Shaking*.
+  - Sémantique **`noalias` par défaut** sur les buffers/slices paramètres : auto-vectorisation **AVX2+FMA3** (`cpuid`-gardé avec fallback SSE2), *Loop Interchange `i-k-j`* sur produits matriciels et déroulage de récursion.
+  - **IPRA** (ABI interne libre sans *shadow space* ni `push rbp` sur feuilles, jusqu'à 16 paramètres) + **Linear Scan** sur 14 GP + 16 XMM/YMM + **PGO** (`--pgo-gen` / `--pgo-use`).
+- **Runtime haute vitesse (`v3_rt.gran`)** :
+  - **Slab / Free-List 8 classes** + **Arènes** (`arena_new`, `arena_alloc`, `arena_reset`, `arena_free`).
+  - ***SwissTable* SIMD SSE2** pour `dict` (`pcmpeqb` + `pmovmskb` sur 16 slots/instruction).
+  - **`V3Str`** (`hash32` caché + SSE2 sur `==`, `replace`, `split`, `join`, `concat_n`).
+  - **Parallélisme natif `par for i in a..b:`** : pool de 8 threads Win32 *Work-Stealing* sans verrou (`lock xadd`).

@@ -104,21 +104,21 @@ fn v3_ty_add(te: V3TypeEnv, kind: int, sz: int, al: int, a: int, b: int) -> int:
     return id
 
 fn v3_te_new(ast: V3Ast) -> V3TypeEnv:
-    let max_ty: int = 512
+    let max_ty: int = 1024
     let ncnt: int = ast.ncount + 16
     let te: V3TypeEnv = V3TypeEnv(
         ast,
         i64_buf(max_ty), i64_buf(max_ty), i64_buf(max_ty), i64_buf(max_ty), i64_buf(max_ty), 0,
-        i64_buf(128), i64_buf(128), i64_buf(128), i64_buf(128), i64_buf(128), i64_buf(128), 0,
+        i64_buf(256), i64_buf(256), i64_buf(256), i64_buf(256), i64_buf(256), i64_buf(256), 0,
+        i64_buf(2048), i64_buf(2048), i64_buf(2048), 0,
+        i64_buf(1024), i64_buf(1024), 0,
+        i64_buf(256), i64_buf(256), i64_buf(256), 0,
+        i64_buf(1024), i64_buf(1024), i64_buf(1024), i64_buf(1024), 0,
+        i64_buf(8192), 0,
+        i64_buf(ncnt),
+        i64_buf(ncnt),
         i64_buf(1024), i64_buf(1024), i64_buf(1024), 0,
-        i64_buf(512), i64_buf(512), 0,
-        i64_buf(128), i64_buf(128), i64_buf(128), 0,
-        i64_buf(512), i64_buf(512), i64_buf(512), i64_buf(512), 0,
-        i64_buf(2048), 0,
-        i64_buf(ncnt),
-        i64_buf(ncnt),
-        i64_buf(512), i64_buf(512), i64_buf(512), 0,
-        i64_buf(64), i64_buf(64), 0,
+        i64_buf(128), i64_buf(128), 0,
         0
     )
     // Enregistrer les 16 slots primitifs (0..15)
@@ -655,6 +655,9 @@ fn v3_esc_expr(te: V3TypeEnv, nd: int, local_syms: i64[], local_decls: i64[], lc
     if k == ND_MEMBER:
         // Lecture de champ p.x ne fait PAS echapper p !
         return v3_esc_expr(te, ast.na[nd], local_syms, local_decls, lcnt, 0)
+    if k == ND_INDEX:
+        v3_esc_expr(te, ast.na[nd], local_syms, local_decls, lcnt, 0)
+        return v3_esc_expr(te, ast.nb[nd], local_syms, local_decls, lcnt, 0)
     if k == ND_BINOP:
         v3_esc_expr(te, ast.nb[nd], local_syms, local_decls, lcnt, 0)
         return v3_esc_expr(te, ast.nc[nd], local_syms, local_decls, lcnt, 0)
@@ -665,13 +668,28 @@ fn v3_esc_expr(te: V3TypeEnv, nd: int, local_syms: i64[], local_decls: i64[], lc
         let argc: int = ast.nc[nd]
         let mut ai: int = 0
         while ai < argc:
-            v3_esc_expr(te, ast.list_pool[astart + ai], local_syms, local_decls, lcnt, 1)
+            let a_n: int = ast.list_pool[astart + ai]
+            if ast.nk[a_n] == ND_NAMED_ARG:
+                v3_esc_expr(te, ast.nb[a_n], local_syms, local_decls, lcnt, 1)
+            else:
+                v3_esc_expr(te, a_n, local_syms, local_decls, lcnt, 1)
             ai += 1
+    elif k == ND_METHOD_CALL:
+        v3_esc_expr(te, ast.na[nd], local_syms, local_decls, lcnt, 1)
+        let mut ai2: int = 0
+        while ai2 < ast.nd[nd]:
+            v3_esc_expr(te, ast.list_pool[ast.nc[nd] + ai2], local_syms, local_decls, lcnt, 1)
+            ai2 += 1
     elif k == ND_LIST_LIT:
         let mut li: int = 0
         while li < ast.nb[nd]:
             v3_esc_expr(te, ast.list_pool[ast.na[nd] + li], local_syms, local_decls, lcnt, 1)
             li += 1
+    elif k == ND_DICT_LIT:
+        let mut di: int = 0
+        while di < ast.nb[nd]:
+            v3_esc_expr(te, ast.list_pool[ast.na[nd] + di * 2 + 1], local_syms, local_decls, lcnt, 1)
+            di += 1
     return 0
 
 fn v3_esc_stmts(te: V3TypeEnv, start: int, cnt: int, local_syms: i64[], local_decls: i64[], lcnt_box: i64[]) -> int:
@@ -689,18 +707,40 @@ fn v3_esc_stmts(te: V3TypeEnv, start: int, cnt: int, local_syms: i64[], local_de
         elif k == ND_RETURN:
             v3_esc_expr(te, ast.na[st], local_syms, local_decls, lcnt_box[0], 1)
         elif k == ND_ASSIGN:
+            v3_esc_expr(te, ast.na[st], local_syms, local_decls, lcnt_box[0], 0)
+            v3_esc_expr(te, ast.nb[st], local_syms, local_decls, lcnt_box[0], 1)
+        elif k == ND_CASSIGN:
             v3_esc_expr(te, ast.nb[st], local_syms, local_decls, lcnt_box[0], 0)
+            v3_esc_expr(te, ast.nc[st], local_syms, local_decls, lcnt_box[0], 0)
         elif k == ND_EXPR_STMT:
             v3_esc_expr(te, ast.na[st], local_syms, local_decls, lcnt_box[0], 0)
+        elif k == ND_PRINT:
+            let mut pi: int = 0
+            while pi < ast.nb[st]:
+                v3_esc_expr(te, ast.list_pool[ast.na[st] + pi], local_syms, local_decls, lcnt_box[0], 0)
+                pi += 1
         elif k == ND_WHILE:
+            v3_esc_expr(te, ast.na[st], local_syms, local_decls, lcnt_box[0], 0)
             v3_esc_stmts(te, ast.nb[st], ast.nc[st], local_syms, local_decls, lcnt_box)
         elif k == ND_FOR_RANGE:
             let bblk_e: int = ast.nc[st]
             v3_esc_stmts(te, ast.na[bblk_e], ast.nb[bblk_e], local_syms, local_decls, lcnt_box)
+        elif k == ND_FOR_IN:
+            v3_esc_expr(te, ast.nc[st], local_syms, local_decls, lcnt_box[0], 0)
+            let bblk_ei: int = ast.nd[st]
+            v3_esc_stmts(te, ast.na[bblk_ei], ast.nb[bblk_ei], local_syms, local_decls, lcnt_box)
         elif k == ND_IF:
+            v3_esc_expr(te, ast.na[st], local_syms, local_decls, lcnt_box[0], 0)
             v3_esc_stmts(te, ast.nb[st], ast.nc[st], local_syms, local_decls, lcnt_box)
-            if ast.nd[st] >= 0 and ast.nk[ast.nd[st]] == ND_BLOCK:
-                v3_esc_stmts(te, ast.na[ast.nd[st]], ast.nb[ast.nd[st]], local_syms, local_decls, lcnt_box)
+            let el_e: int = ast.nd[st]
+            if el_e >= 0:
+                if ast.nk[el_e] == ND_BLOCK:
+                    v3_esc_stmts(te, ast.na[el_e], ast.nb[el_e], local_syms, local_decls, lcnt_box)
+                else:
+                    let one_e: i64[] = i64_buf(1)
+                    one_e[0] = el_e
+                    let os_e: int = v3_ast_commit_list(ast, one_e, 1)
+                    v3_esc_stmts(te, os_e, 1, local_syms, local_decls, lcnt_box)
         i += 1
     return 0
 
@@ -818,8 +858,8 @@ fn v3_analyze_program(ast: V3Ast) -> V3TypeEnv:
         fi0 += 1
 
     // 4. Point fixe d'inference inter-procedurale & monomorphisation (jusqu'a 6 iterations)
-    let vsyms: i64[] = i64_buf(256)
-    let vtys: i64[] = i64_buf(256)
+    let vsyms: i64[] = i64_buf(2048)
+    let vtys: i64[] = i64_buf(2048)
     let vcnt_box: i64[] = i64_buf(1)
     let ret_box: i64[] = i64_buf(1)
     let mut pass: int = 0
@@ -865,8 +905,8 @@ fn v3_analyze_program(ast: V3Ast) -> V3TypeEnv:
         pass += 1
 
     // 5. Escape Analysis sur gran: et chaque fonction
-    let lsyms: i64[] = i64_buf(256)
-    let ldecls: i64[] = i64_buf(256)
+    let lsyms: i64[] = i64_buf(2048)
+    let ldecls: i64[] = i64_buf(2048)
     let lcnt_box: i64[] = i64_buf(1)
     i = 0
     while i < p_len:

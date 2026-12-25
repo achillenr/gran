@@ -1,264 +1,288 @@
 // ===================================================================
 // COMPILER_V3/V3_PE.GRAN
-// Constructeur PE32+ Windows x86-64 pur `bytes` (0 list d'octets!)
-// Sections : .text (RX: hot + .text.cold) + .rdata (R: chaines, xdata,
-//            jump tables) + .pdata (R: SEH x64) + .idata (RW: imports
-//            dynamiques a la demande + FFI) + .reloc (ASLR HIGH_ENTROPY_VA)
+// Constructeur PE32+ Windows x86-64 pur `bytes` & 100% type statiquement
+// (0 Dict heterogene, 0 List mixte -> self-hosting v3 natif ultra-rapide!)
+// Sections : .text (RX) + .rdata (R) + .pdata (R SEH) + .idata (RW) + .reloc (ASLR)
 // ===================================================================
 
-fn v3_pe_builtin_specs():
-    return [
-        {
-            "dll": "kernel32.dll",
-            "funcs": [
-                ["iat_exit", "ExitProcess"],
-                ["iat_std", "GetStdHandle"],
-                ["iat_write", "WriteFile"],
-                ["iat_sleep", "Sleep"],
-                ["iat_ticks", "GetTickCount64"],
-                ["iat_qpc", "QueryPerformanceCounter"],
-                ["iat_qpf", "QueryPerformanceFrequency"],
-                ["iat_getheap", "GetProcessHeap"],
-                ["iat_heapalloc", "HeapAlloc"],
-                ["iat_heaprealloc", "HeapReAlloc"],
-                ["iat_heapfree", "HeapFree"],
-                ["iat_getcmdline", "GetCommandLineA"],
-                ["iat_createfile", "CreateFileA"],
-                ["iat_readfile", "ReadFile"],
-                ["iat_closehandle", "CloseHandle"],
-                ["iat_getfilesize", "GetFileSize"],
-                ["iat_getfileattr", "GetFileAttributesA"],
-                ["iat_deletefile", "DeleteFileA"],
-                ["iat_setconcp", "SetConsoleOutputCP"],
-                ["iat_createthread", "CreateThread"],
-                ["iat_waitobj", "WaitForSingleObject"],
-                ["iat_waitmulti", "WaitForMultipleObjects"]
-            ]
-        }
-    ]
+struct V3IatPatch { pos: int, name: string }
+struct V3RdataPatch { disp_pos: int, r_off: int }
+struct V3MonoPatch { pos: int, cid: int }
+struct V3ExtImp { key: string, dll: string, sym: string }
+struct V3PdataEnt {
+    begin_off: int,
+    end_off: int,
+    prolog_size: int,
+    alloc_end_off: int,
+    frame_size: int,
+    has_rbp: bool,
+    pr_off: i64[],
+    pr_reg: i64[],
+    pr_cnt: int,
+    xm_off: i64[],
+    xm_reg: i64[],
+    xm_disp: i64[],
+    xm_cnt: int
+}
+struct V3IdataRes {
+    buf: ByteBuf,
+    iat_rvas: Dict,
+    idt_size: int,
+    iat_off: int,
+    iat_size: int
+}
+
+fn v3_pdata_simple(begin_off: int, end_off: int, prolog_size: int, alloc_end_off: int, frame_size: int, has_rbp: bool) -> V3PdataEnt:
+    return V3PdataEnt(begin_off, end_off, prolog_size, alloc_end_off, frame_size, has_rbp, i64_buf(1), i64_buf(1), 0, i64_buf(1), i64_buf(1), i64_buf(1), 0)
 
 fn v3_ascii_lower(s: string) -> string:
     let mut res = ""
     let mut i: int = 0
     let n: int = s.length()
     while i < n:
-        let ch = s[i]
-        let o: int = ord(ch)
+        let o: int = ord(s[i])
         if o >= 65 and o <= 90:
             res = res + chr(o + 32)
         else:
-            res = res + ch
+            res = res + chr(o)
         i += 1
     return res
 
-fn v3_pe_filter_imports(iat_patches, extra_imports):
+fn v3_pe_add_builtin(used, dlls, keys, syms, seen, k: string, sym: string) -> int:
+    if used[k] == true and seen[k] != true:
+        seen[k] = true
+        dlls.add("kernel32.dll")
+        keys.add(k)
+        syms.add(sym)
+    return 0
+
+fn v3_pe_build_idata(idata_rva: int, iat_patches, extra_imports) -> V3IdataRes:
     let used = {}
     let mut pi: int = 0
     while pi < iat_patches.length():
-        used[iat_patches[pi][1]] = true
+        let ip: V3IatPatch = iat_patches[pi]
+        used[ip.name] = true
         pi += 1
 
-    let all_specs = v3_pe_builtin_specs()
-    let dll_order = []
-    let dll_funcs = {}
+    let imp_dlls = []
+    let imp_keys = []
+    let imp_syms = []
+    let seen = {}
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_exit", "ExitProcess")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_std", "GetStdHandle")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_write", "WriteFile")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_sleep", "Sleep")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_ticks", "GetTickCount64")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_qpc", "QueryPerformanceCounter")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_qpf", "QueryPerformanceFrequency")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_getheap", "GetProcessHeap")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_heapalloc", "HeapAlloc")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_heaprealloc", "HeapReAlloc")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_heapfree", "HeapFree")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_getcmdline", "GetCommandLineA")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_createfile", "CreateFileA")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_readfile", "ReadFile")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_closehandle", "CloseHandle")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_getfilesize", "GetFileSize")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_getfileattr", "GetFileAttributesA")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_deletefile", "DeleteFileA")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_setconcp", "SetConsoleOutputCP")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_createthread", "CreateThread")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_waitobj", "WaitForSingleObject")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_waitmulti", "WaitForMultipleObjects")
+
+    let mut ei: int = 0
+    while ei < extra_imports.length():
+        let ex: V3ExtImp = extra_imports[ei]
+        if used[ex.key] == true and seen[ex.key] != true:
+            seen[ex.key] = true
+            imp_dlls.add(v3_ascii_lower(ex.dll))
+            imp_keys.add(ex.key)
+            imp_syms.add(ex.sym)
+        ei += 1
+
+    // Regrouper par DLL unique (ordre deterministe!)
+    let dll_names = []
     let dll_seen = {}
+    let mut ii: int = 0
+    while ii < imp_dlls.length():
+        let dn = imp_dlls[ii]
+        if dll_seen[dn] != true:
+            dll_seen[dn] = true
+            dll_names.add(dn)
+        ii += 1
 
-    let mut di: int = 0
-    while di < all_specs.length():
-        let spec = all_specs[di]
-        let dname = v3_ascii_lower(spec["dll"])
-        let funcs = spec["funcs"]
-        let mut fi: int = 0
-        while fi < funcs.length():
-            if used[funcs[fi][0]] == true:
-                if dll_funcs[dname] == null:
-                    dll_funcs[dname] = []
-                    dll_order.add(dname)
-                if dll_seen[funcs[fi][0]] != true:
-                    dll_seen[funcs[fi][0]] = true
-                    dll_funcs[dname].add(funcs[fi])
-            fi += 1
-        di += 1
-
-    if extra_imports != null:
-        let mut ei: int = 0
-        while ei < extra_imports.length():
-            let ex = extra_imports[ei]
-            let ekey = ex[0]
-            if used[ekey] == true and dll_seen[ekey] != true:
-                dll_seen[ekey] = true
-                let edll = v3_ascii_lower(ex[1])
-                if dll_funcs[edll] == null:
-                    dll_funcs[edll] = []
-                    dll_order.add(edll)
-                dll_funcs[edll].add([ekey, ex[2]])
-            ei += 1
-
-    let filtered = []
-    let mut oi: int = 0
-    while oi < dll_order.length():
-        let dn = dll_order[oi]
-        filtered.add({ "dll": dn, "funcs": dll_funcs[dn] })
-        oi += 1
-    return filtered
-
-fn v3_pe_build_idata(idata_rva: int, specs):
-    let dll_count: int = specs.length()
+    let dll_count: int = dll_names.length()
     let idt_size: int = (dll_count + 1) * 20
     let mut cur: int = v3_align_up(idt_size, 16)
-    let ilt_offs = []
-    let mut i: int = 0
-    while i < dll_count:
-        ilt_offs.add(cur)
-        cur += (specs[i]["funcs"].length() + 1) * 8
-        i += 1
+
+    // Pour chaque DLL, compter ses fonctions et calculer ILT / IAT / noms / hints
+    let dll_cnts: i64[] = i64_buf(dll_count + 1)
+    let ilt_offs: i64[] = i64_buf(dll_count + 1)
+    let iat_offs: i64[] = i64_buf(dll_count + 1)
+    let dname_offs: i64[] = i64_buf(dll_count + 1)
+    let total_imps: int = imp_keys.length()
+    let imp_dll_idx: i64[] = i64_buf(total_imps + 1)
+    let hint_offs: i64[] = i64_buf(total_imps + 1)
+
+    let mut d: int = 0
+    while d < dll_count:
+        ilt_offs[d] = cur
+        let dn = dll_names[d]
+        let mut fc: int = 0
+        ii = 0
+        while ii < total_imps:
+            if imp_dlls[ii] == dn:
+                imp_dll_idx[ii] = d
+                fc += 1
+            ii += 1
+        dll_cnts[d] = fc
+        cur += (fc + 1) * 8
+        d += 1
 
     cur = v3_align_up(cur, 16)
     let iat_start_off: int = cur
-    let iat_offs = []
     let iat_rvas = {}
-    i = 0
-    while i < dll_count:
-        iat_offs.add(cur)
-        let funcs = specs[i]["funcs"]
+    d = 0
+    while d < dll_count:
+        iat_offs[d] = cur
         let mut fi: int = 0
-        while fi < funcs.length():
-            iat_rvas[funcs[fi][0]] = idata_rva + cur + (fi * 8)
-            fi += 1
-        cur += (funcs.length() + 1) * 8
-        i += 1
+        ii = 0
+        while ii < total_imps:
+            if imp_dll_idx[ii] == d:
+                iat_rvas[imp_keys[ii]] = idata_rva + cur + (fi * 8)
+                fi += 1
+            ii += 1
+        cur += (dll_cnts[d] + 1) * 8
+        d += 1
     let iat_total_size: int = cur - iat_start_off
 
-    let dll_name_offs = []
-    i = 0
-    while i < dll_count:
-        dll_name_offs.add(cur)
-        cur += specs[i]["dll"].length() + 1
+    d = 0
+    while d < dll_count:
+        dname_offs[d] = cur
+        cur += dll_names[d].length() + 1
         cur = v3_align_up(cur, 2)
-        i += 1
+        d += 1
 
-    let hint_offs_by_dll = []
-    i = 0
-    while i < dll_count:
-        let funcs = specs[i]["funcs"]
-        let h_list = []
-        let mut fi: int = 0
-        while fi < funcs.length():
-            cur = v3_align_up(cur, 2)
-            h_list.add(cur)
-            cur += 2 + funcs[fi][1].length() + 1
-            fi += 1
-        hint_offs_by_dll.add(h_list)
-        i += 1
+    d = 0
+    while d < dll_count:
+        ii = 0
+        while ii < total_imps:
+            if imp_dll_idx[ii] == d:
+                cur = v3_align_up(cur, 2)
+                hint_offs[ii] = cur
+                cur += 2 + imp_syms[ii].length() + 1
+            ii += 1
+        d += 1
 
     let idata: ByteBuf = bb_new(cur + 64)
-    i = 0
-    while i < dll_count:
-        bb_u32(idata, idata_rva + ilt_offs[i])
+    d = 0
+    while d < dll_count:
+        bb_u32(idata, idata_rva + ilt_offs[d])
         bb_u32(idata, 0)
         bb_u32(idata, 0)
-        bb_u32(idata, idata_rva + dll_name_offs[i])
-        bb_u32(idata, idata_rva + iat_offs[i])
-        i += 1
+        bb_u32(idata, idata_rva + dname_offs[d])
+        bb_u32(idata, idata_rva + iat_offs[d])
+        d += 1
     bb_u32(idata, 0)
     bb_u32(idata, 0)
     bb_u32(idata, 0)
     bb_u32(idata, 0)
     bb_u32(idata, 0)
 
-    i = 0
-    while i < dll_count:
-        bb_pad_to(idata, ilt_offs[i])
-        let h_list = hint_offs_by_dll[i]
-        let mut fi: int = 0
-        while fi < h_list.length():
-            bb_u64(idata, idata_rva + h_list[fi], 0)
-            fi += 1
+    // ILT
+    d = 0
+    while d < dll_count:
+        bb_pad_to(idata, ilt_offs[d])
+        ii = 0
+        while ii < total_imps:
+            if imp_dll_idx[ii] == d:
+                bb_u64(idata, idata_rva + hint_offs[ii], 0)
+            ii += 1
         bb_u64(idata, 0, 0)
-        i += 1
+        d += 1
 
-    i = 0
-    while i < dll_count:
-        bb_pad_to(idata, iat_offs[i])
-        let h_list = hint_offs_by_dll[i]
-        let mut fi: int = 0
-        while fi < h_list.length():
-            bb_u64(idata, idata_rva + h_list[fi], 0)
-            fi += 1
+    // IAT
+    d = 0
+    while d < dll_count:
+        bb_pad_to(idata, iat_offs[d])
+        ii = 0
+        while ii < total_imps:
+            if imp_dll_idx[ii] == d:
+                bb_u64(idata, idata_rva + hint_offs[ii], 0)
+            ii += 1
         bb_u64(idata, 0, 0)
-        i += 1
+        d += 1
 
-    i = 0
-    while i < dll_count:
-        bb_pad_to(idata, dll_name_offs[i])
-        bb_write_str_z(idata, specs[i]["dll"])
-        i += 1
+    // DLL names
+    d = 0
+    while d < dll_count:
+        bb_pad_to(idata, dname_offs[d])
+        bb_write_str_z(idata, dll_names[d])
+        d += 1
 
-    i = 0
-    while i < dll_count:
-        let funcs = specs[i]["funcs"]
-        let h_list = hint_offs_by_dll[i]
-        let mut fi: int = 0
-        while fi < funcs.length():
-            bb_pad_to(idata, h_list[fi])
-            bb_u16(idata, 0)
-            bb_write_str_z(idata, funcs[fi][1])
-            fi += 1
-        i += 1
+    // Hint/Name entries
+    d = 0
+    while d < dll_count:
+        ii = 0
+        while ii < total_imps:
+            if imp_dll_idx[ii] == d:
+                bb_pad_to(idata, hint_offs[ii])
+                bb_u16(idata, 0)
+                bb_write_str_z(idata, imp_syms[ii])
+            ii += 1
+        d += 1
 
-    return {
-        "buf": idata,
-        "iat_rvas": iat_rvas,
-        "idt_size": idt_size,
-        "iat_off": iat_start_off,
-        "iat_size": iat_total_size
-    }
+    return V3IdataRes(idata, iat_rvas, idt_size, iat_start_off, iat_total_size)
 
-fn v3_pe_emit_unwind(rdata: ByteBuf, prolog_size: int, frame_size: int, has_rbp: bool, pushed_regs, saved_xmms, alloc_end_off: int) -> int:
+fn v3_pe_emit_unwind(rdata: ByteBuf, ent: V3PdataEnt) -> int:
     bb_pad_to(rdata, v3_align_up(rdata.len, 4))
     let uw_off: int = rdata.len
-    let mut a_off: int = alloc_end_off
-    if a_off <= 0: a_off = prolog_size
+    let mut a_off: int = ent.alloc_end_off
+    if a_off <= 0: a_off = ent.prolog_size
 
-    let codes = []
-    if saved_xmms != null:
-        let mut xi: int = saved_xmms.length() - 1
-        while xi >= 0:
-            let sx = saved_xmms[xi]
-            codes.add(sx[0] | (((sx[1] << 4) | 8) << 8))
-            codes.add(sx[2] >> 4)
-            xi -= 1
+    let codes: i64[] = i64_buf(64)
+    let mut c_cnt: int = 0
 
-    if frame_size > 0:
-        if frame_size <= 128:
-            let ainfo: int = (frame_size >> 3) - 1
-            codes.add(a_off | (((ainfo << 4) | 2) << 8))
+    let mut xi: int = ent.xm_cnt - 1
+    while xi >= 0:
+        codes[c_cnt] = ent.xm_off[xi] | (((ent.xm_reg[xi] << 4) | 8) << 8)
+        codes[c_cnt + 1] = ent.xm_disp[xi] >> 4
+        c_cnt += 2
+        xi -= 1
+
+    if ent.frame_size > 0:
+        if ent.frame_size <= 128:
+            let ainfo: int = (ent.frame_size >> 3) - 1
+            codes[c_cnt] = a_off | (((ainfo << 4) | 2) << 8)
+            c_cnt += 1
         else:
-            codes.add(a_off | (1 << 8))
-            codes.add(frame_size >> 3)
+            codes[c_cnt] = a_off | (1 << 8)
+            codes[c_cnt + 1] = ent.frame_size >> 3
+            c_cnt += 2
 
-    if pushed_regs != null:
-        let mut ri: int = pushed_regs.length() - 1
-        while ri >= 0:
-            let pr = pushed_regs[ri]
-            codes.add(pr[0] | ((pr[1] << 4) << 8))
-            ri -= 1
+    let mut ri: int = ent.pr_cnt - 1
+    while ri >= 0:
+        codes[c_cnt] = ent.pr_off[ri] | ((ent.pr_reg[ri] << 4) << 8)
+        c_cnt += 1
+        ri -= 1
 
-    if has_rbp:
-        codes.add(4 | (3 << 8))       // UWOP_SET_FPREG
-        codes.add(1 | ((5 << 4) << 8)) // UWOP_PUSH_NONVOL RBP
+    if ent.has_rbp:
+        codes[c_cnt] = 4 | (3 << 8)
+        codes[c_cnt + 1] = 1 | ((5 << 4) << 8)
+        c_cnt += 2
 
-    bb_u8(rdata, 1) // Version=1, Flags=0
-    bb_u8(rdata, prolog_size)
-    bb_u8(rdata, codes.length())
-    if has_rbp: bb_u8(rdata, 5)
+    bb_u8(rdata, 1)
+    bb_u8(rdata, ent.prolog_size)
+    bb_u8(rdata, c_cnt)
+    if ent.has_rbp: bb_u8(rdata, 5)
     else: bb_u8(rdata, 0)
 
     let mut ci: int = 0
-    while ci < codes.length():
+    while ci < c_cnt:
         bb_u16(rdata, codes[ci])
         ci += 1
-    if (codes.length() & 1) != 0:
+    if (c_cnt & 1) != 0:
         bb_u16(rdata, 0)
     return uw_off
 
@@ -290,14 +314,13 @@ fn v3_pe_build(out_path: string, text: ByteBuf, rdata: ByteBuf, rdata_patches, p
 
     let RDATA_RVA: int = TEXT_RVA + text_vspan
 
-    // Construire .pdata + UNWIND_INFO (.xdata) dans rdata
     let pdata: ByteBuf = bb_new((pdata_entries.length() + 1) * 16)
     let mut pei: int = 0
     while pei < pdata_entries.length():
-        let ent = pdata_entries[pei]
-        let uw_off: int = v3_pe_emit_unwind(rdata, ent["prolog_size"], ent["frame_size"], ent["has_rbp"], ent["pushed_regs"], ent["saved_xmms"], ent["alloc_end_off"])
-        bb_u32(pdata, TEXT_RVA + ent["begin_off"])
-        bb_u32(pdata, TEXT_RVA + ent["end_off"])
+        let ent: V3PdataEnt = pdata_entries[pei]
+        let uw_off: int = v3_pe_emit_unwind(rdata, ent)
+        bb_u32(pdata, TEXT_RVA + ent.begin_off)
+        bb_u32(pdata, TEXT_RVA + ent.end_off)
         bb_u32(pdata, RDATA_RVA + uw_off)
         pei += 1
 
@@ -309,13 +332,10 @@ fn v3_pe_build(out_path: string, text: ByteBuf, rdata: ByteBuf, rdata_patches, p
     let mut rdata_rsize: int = v3_align_up(rdata_len, FILE_ALIGN)
     if rdata_rsize < FILE_ALIGN: rdata_rsize = FILE_ALIGN
 
-    // Patcher toutes les references RIP-relatives .rdata dans .text (disp_pos universel: lea, movsd, jmp...)
     let mut rpi: int = 0
     while rpi < rdata_patches.length():
-        let rp = rdata_patches[rpi]
-        let disp_pos: int = rp[0]
-        let r_off: int = rp[1]
-        bb_patch_u32(text, disp_pos, (RDATA_RVA + r_off) - (TEXT_RVA + disp_pos + 4))
+        let rp: V3RdataPatch = rdata_patches[rpi]
+        bb_patch_u32(text, rp.disp_pos, (RDATA_RVA + rp.r_off) - (TEXT_RVA + rp.disp_pos + 4))
         rpi += 1
 
     let PDATA_RVA: int = RDATA_RVA + rdata_vspan
@@ -326,26 +346,22 @@ fn v3_pe_build(out_path: string, text: ByteBuf, rdata: ByteBuf, rdata_patches, p
     if pdata_rsize < FILE_ALIGN: pdata_rsize = FILE_ALIGN
 
     let IDATA_RVA: int = PDATA_RVA + pdata_vspan
-    let specs = v3_pe_filter_imports(iat_patches, extra_imports)
-    let id_info = v3_pe_build_idata(IDATA_RVA, specs)
-    let idata: ByteBuf = id_info["buf"]
+    let id_info: V3IdataRes = v3_pe_build_idata(IDATA_RVA, iat_patches, extra_imports)
+    let idata: ByteBuf = id_info.buf
     let idata_len: int = idata.len
     let mut idata_vspan: int = v3_align_up(idata_len, SEC_ALIGN)
     if idata_vspan < SEC_ALIGN: idata_vspan = SEC_ALIGN
     let mut idata_rsize: int = v3_align_up(idata_len, FILE_ALIGN)
     if idata_rsize < FILE_ALIGN: idata_rsize = FILE_ALIGN
 
-    // Patcher tous les appels IAT
-    let iat_rvas = id_info["iat_rvas"]
+    let iat_rvas = id_info.iat_rvas
     let mut ipi: int = 0
     while ipi < iat_patches.length():
-        let ip = iat_patches[ipi]
-        let ppos: int = ip[0]
-        let target_rva: int = iat_rvas[ip[1]]
-        bb_patch_u32(text, ppos, target_rva - (TEXT_RVA + ppos + 4))
+        let ip: V3IatPatch = iat_patches[ipi]
+        let target_rva: int = iat_rvas[ip.name]
+        bb_patch_u32(text, ip.pos, target_rva - (TEXT_RVA + ip.pos + 4))
         ipi += 1
 
-    // .reloc minimal (12 octets, PIC -> ASLR HIGH_ENTROPY_VA a 0x140000000)
     let RELOC_RVA: int = IDATA_RVA + idata_vspan
     let reloc: ByteBuf = bb_new(32)
     bb_u32(reloc, TEXT_RVA)
@@ -366,9 +382,8 @@ fn v3_pe_build(out_path: string, text: ByteBuf, rdata: ByteBuf, rdata_patches, p
 
     let pe: ByteBuf = bb_new(total_file)
 
-    // 1. DOS Header (64o) + DOS Stub (64o) -> e_lfanew = 128
-    bb_u8(pe, 77) // 'M'
-    bb_u8(pe, 90) // 'Z'
+    bb_u8(pe, 77)
+    bb_u8(pe, 90)
     bb_u16(pe, 144)
     bb_u16(pe, 3)
     bb_u16(pe, 0)
@@ -378,31 +393,29 @@ fn v3_pe_build(out_path: string, text: ByteBuf, rdata: ByteBuf, rdata_patches, p
     bb_u16(pe, 0)
     bb_u16(pe, 184)
     bb_pad_to(pe, 60)
-    bb_u32(pe, 128) // e_lfanew
+    bb_u32(pe, 128)
     bb_pad_to(pe, 128)
 
-    // 2. PE Signature + COFF Header (24o)
-    bb_u8(pe, 80) // 'P'
-    bb_u8(pe, 69) // 'E'
+    bb_u8(pe, 80)
+    bb_u8(pe, 69)
     bb_u16(pe, 0)
-    bb_u16(pe, 34404) // AMD64 0x8664
-    bb_u16(pe, 5)     // 5 sections
-    bb_u32(pe, 0)     // TimeDateStamp = 0 (deterministe)
+    bb_u16(pe, 34404)
+    bb_u16(pe, 5)
     bb_u32(pe, 0)
     bb_u32(pe, 0)
-    bb_u16(pe, 240)   // SizeOfOptionalHeader
-    bb_u16(pe, 34)    // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+    bb_u32(pe, 0)
+    bb_u16(pe, 240)
+    bb_u16(pe, 34)
 
-    // 3. Optional Header PE32+ (240o)
-    bb_u16(pe, 523)   // 0x20B PE32+
-    bb_u8(pe, 3)      // Gran v3.0
+    bb_u16(pe, 523)
+    bb_u8(pe, 3)
     bb_u8(pe, 0)
     bb_u32(pe, text_rsize)
     bb_u32(pe, rdata_rsize + pdata_rsize + idata_rsize + reloc_rsize)
     bb_u32(pe, 0)
     bb_u32(pe, TEXT_RVA)
     bb_u32(pe, TEXT_RVA)
-    bb_u64(pe, 1073741824, 1) // 0x140000000 (HIGH_ENTROPY_VA)
+    bb_u64(pe, 1073741824, 1)
     bb_u32(pe, SEC_ALIGN)
     bb_u32(pe, FILE_ALIGN)
     bb_u16(pe, 6)
@@ -415,8 +428,8 @@ fn v3_pe_build(out_path: string, text: ByteBuf, rdata: ByteBuf, rdata_patches, p
     bb_u32(pe, SIZE_OF_IMAGE)
     bb_u32(pe, HDR_RSIZE)
     bb_u32(pe, 0)
-    bb_u16(pe, 3)     // WINDOWS_CUI
-    bb_u16(pe, 33120) // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | TSA
+    bb_u16(pe, 3)
+    bb_u16(pe, 33120)
     bb_u64(pe, 8388608, 0)
     bb_u64(pe, 65536, 0)
     bb_u64(pe, 1048576, 0)
@@ -424,12 +437,11 @@ fn v3_pe_build(out_path: string, text: ByteBuf, rdata: ByteBuf, rdata_patches, p
     bb_u32(pe, 0)
     bb_u32(pe, 16)
 
-    // Data Directories (16)
     let mut dd: int = 0
     while dd < 16:
         if dd == 1:
             bb_u32(pe, IDATA_RVA)
-            bb_u32(pe, id_info["idt_size"])
+            bb_u32(pe, id_info.idt_size)
         elif dd == 3:
             bb_u32(pe, PDATA_RVA)
             bb_u32(pe, pdata_len)
@@ -437,21 +449,19 @@ fn v3_pe_build(out_path: string, text: ByteBuf, rdata: ByteBuf, rdata_patches, p
             bb_u32(pe, RELOC_RVA)
             bb_u32(pe, reloc_len)
         elif dd == 12:
-            bb_u32(pe, IDATA_RVA + id_info["iat_off"])
-            bb_u32(pe, id_info["iat_size"])
+            bb_u32(pe, IDATA_RVA + id_info.iat_off)
+            bb_u32(pe, id_info.iat_size)
         else:
             bb_u32(pe, 0)
             bb_u32(pe, 0)
         dd += 1
 
-    // 4. Section Headers (5 x 40o)
     v3_pe_write_sec_hdr(pe, ".text", text_len, TEXT_RVA, text_rsize, off_text, 1610612768)
     v3_pe_write_sec_hdr(pe, ".rdata", rdata_len, RDATA_RVA, rdata_rsize, off_rdata, 1073741888)
     v3_pe_write_sec_hdr(pe, ".pdata", pdata_len, PDATA_RVA, pdata_rsize, off_pdata, 1073741888)
     v3_pe_write_sec_hdr(pe, ".idata", idata_len, IDATA_RVA, idata_rsize, off_idata, 3221225536)
     v3_pe_write_sec_hdr(pe, ".reloc", reloc_len, RELOC_RVA, reloc_rsize, off_reloc, 1107296320)
 
-    // 5. Payload des sections (zero-copy ByteBuf -> exact bytes)
     bb_pad_to(pe, off_text)
     bb_copy_from(pe, text)
     bb_pad_to(pe, off_rdata)
@@ -464,4 +474,5 @@ fn v3_pe_build(out_path: string, text: ByteBuf, rdata: ByteBuf, rdata_patches, p
     bb_copy_from(pe, reloc)
     bb_pad_to(pe, total_file)
 
-    return file_write_bytes(out_path, bb_to_exact_bytes(pe))
+    file_write_bytes(out_path, bb_to_exact_bytes(pe))
+    return true

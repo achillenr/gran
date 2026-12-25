@@ -322,6 +322,54 @@ def bootstrap_compilers(repo_root: Path, verify_selfhost: bool = False) -> None:
         os.chdir(orig_cwd)
 
 
+def bootstrap_v3(repo_root: Path, verify_selfhost: bool = True) -> Path:
+    """Build self-hosted Gran v3.0 native compiler (build/gran_v3.exe).
+
+    Uses build/gran_v24.exe (or build/gran_direct.exe) to compile Stage-1, then
+    Stage-1 -> Stage-2 -> Stage-3 and verifies strict bit-for-bit SHA-256 identity.
+    """
+    import shutil
+    orig_cwd = os.getcwd()
+    try:
+        os.chdir(repo_root)
+        build_dir = repo_root / "build"
+        build_dir.mkdir(exist_ok=True)
+        v3_src = repo_root / "compiler_v3" / "gran_v3_main.gran"
+        bootstrapper = build_dir / "gran_v24.exe"
+        if not bootstrapper.exists():
+            bootstrapper = build_dir / "gran_direct.exe"
+        if not bootstrapper.exists():
+            bootstrap_compilers(repo_root, verify_selfhost=False)
+            bootstrapper = build_dir / "gran_direct.exe"
+
+        s1 = build_dir / "gran_v3_s1.exe"
+        s2 = build_dir / "gran_v3_s2.exe"
+        s3 = build_dir / "gran_v3_s3.exe"
+        out_v3 = build_dir / "gran_v3.exe"
+
+        r1 = subprocess.run([str(bootstrapper), str(v3_src), "-o", str(s1)])
+        if r1.returncode != 0:
+            raise RuntimeError(f"Gran v3 Stage-1 build failed (exit {r1.returncode})")
+        r2 = subprocess.run([str(s1), str(v3_src), "-o", str(s2)])
+        if r2.returncode != 0:
+            raise RuntimeError(f"Gran v3 Stage-2 build failed (exit {r2.returncode})")
+
+        if verify_selfhost:
+            r3 = subprocess.run([str(s2), str(v3_src), "-o", str(s3)])
+            if r3.returncode != 0:
+                raise RuntimeError(f"Gran v3 Stage-3 build failed (exit {r3.returncode})")
+            h2 = _sha256_file(s2)
+            h3 = _sha256_file(s3)
+            if h2 != h3:
+                raise RuntimeError(f"Gran v3 self-hosting non-deterministe : S2 ({h2}) != S3 ({h3})")
+            print(f"[OK] Gran v3.0 auto-hebergement Stage-2 == Stage-3 verifie ({s2.stat().st_size} octets, SHA-256: {h2})")
+
+        shutil.copy2(s2, out_v3)
+        return out_v3
+    finally:
+        os.chdir(orig_cwd)
+
+
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         bootstrap_compilers(Path(__file__).resolve().parent.parent)

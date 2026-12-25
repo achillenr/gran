@@ -321,6 +321,29 @@ def main() -> int:
                             else:
                                 print(f"[PASS] stage2:{srel}")
                                 total_passed += 1
+
+        if (ROOT / "compiler_v3" / "gran_v3_main.gran").exists():
+            print("\n=== [6/6] Compilateur Gran v3.0 (Jalons 0..6 & Auto-hebergement S2 == S3) ===")
+            v3_tests = [
+                "tests/test_v3_jalon0.py",
+                "tests/test_v3_jalon1.py",
+                "tests/test_v3_jalon2.py",
+                "tests/test_v3_jalon3.py",
+                "tests/test_v3_jalon4.py",
+                "tests/test_v3_jalon5.py",
+                "tests/test_v3_jalon6_selfhost.py",
+            ]
+            for v3t in v3_tests:
+                tp = ROOT / v3t
+                if not tp.exists():
+                    continue
+                vr = _run([sys.executable, str(tp)], ROOT, timeout=120)
+                if vr.returncode != 0:
+                    print(f"[FAIL] {v3t}\n{vr.stdout}\n{vr.stderr}", file=sys.stderr)
+                    total_failed += 1
+                else:
+                    print(f"[PASS] {v3t}")
+                    total_passed += 1
     finally:
         for p in generated:
             if p.exists():
