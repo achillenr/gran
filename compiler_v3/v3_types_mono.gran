@@ -1,0 +1,735 @@
+// ===================================================================
+// COMPILER_V3/V3_TYPES_MONO.GRAN
+// Systeme de types statiques Gran v3.0 :
+// - Types machine bruts (i64, i32, u8, f64, bool, ptr, Slice[T], Struct,
+//   Option/Result Niche Optimization, SOA, List[T], Dict[K,V], Enum)
+// - Reordonnancement automatique des champs de struct (alignement decroissant = 0 padding)
+// - Inference de types intra- & inter-procedurale (point fixe sur graphe d'appels)
+// - Monomorphisation complete (`fn fib(n):` -> `fib$i64`)
+// - Escape Analysis (promotion pile/registres SROA)
+// ===================================================================
+
+// --- Type IDs primitifs (0..15) ---
+const TY_UNK    = 0
+const TY_VOID   = 1
+const TY_I64    = 2
+const TY_I32    = 3
+const TY_U8     = 4
+const TY_F64    = 5
+const TY_BOOL   = 6
+const TY_PTR    = 7
+const TY_STR    = 8   // Slice[u8] { ptr, len } (16o)
+const TY_BYTES  = 9   // Contiguous u8 buffer
+const TY_I64BUF = 10  // Contiguous i64 buffer
+const TY_F64BUF = 11  // Contiguous f64 buffer
+const TY_DYN    = 12  // Tagged union explicite Dyn
+
+// --- Type kinds composes (pour id >= 16) ---
+const TYK_PRIM   = 0
+const TYK_STRUCT = 1
+const TYK_SLICE  = 2
+const TYK_OPTION = 3
+const TYK_RESULT = 4
+const TYK_LIST   = 5
+const TYK_DICT   = 6
+const TYK_ENUM   = 7
+
+// --- Niche modes pour Option[T] ---
+const NICHE_TAGGED  = 0 // union taggee sur pile { tag: u8, payload } (0 HeapAlloc)
+const NICHE_ZERO    = 1 // None = 0 (ptr / str / Slice / ref) -> 0 octet de surcout!
+const NICHE_BOOL2   = 2 // None = 2 (bool = 0|1) -> 1 octet total!
+
+struct V3TypeEnv {
+    ast: V3Ast,
+    // Table des types (indices 0..ty_count-1)
+    ty_kind: i64[],
+    ty_size: i64[],
+    ty_align: i64[],
+    ty_a: i64[],    // struct_idx / elem_ty / ok_ty / key_ty / enum_idx
+    ty_b: i64[],    // niche_mode / err_ty / val_ty
+    ty_count: int,
+    // Table des structs (avec reordonnancement automatique par alignement decroissant!)
+    st_name_sym: i64[],
+    st_ty_id: i64[],
+    st_is_entity: i64[],
+    st_is_soa: i64[],
+    st_fstart: i64[],      // dans st_f_* arrays
+    st_fcount: i64[],
+    st_count: int,
+    // Champs de structs : ordre declaratif -> offset physique reordonne !
+    sf_sym: i64[],
+    sf_ty: i64[],
+    sf_off: i64[],         // offset physique apres tri alignement decroissant
+    sf_count: int,
+    // Table des fonctions declarees (ast node id)
+    fn_name_sym: i64[],
+    fn_node: i64[],
+    fn_count: int,
+    // Table des fonctions extern
+    ext_name_sym: i64[],
+    ext_node: i64[],
+    ext_ret_ty: i64[],
+    ext_count: int,
+    // Table des instances monomorphisees (ex: fib_dyn$i64)
+    mono_fn_idx: i64[],    // index dans fn_node
+    mono_pt_start: i64[],  // dans mono_pt_pool
+    mono_pt_count: i64[],
+    mono_ret_ty: i64[],
+    mono_count: int,
+    mono_pt_pool: i64[],
+    mono_pt_len: int,
+    // Types inferes par noeud AST (pour le lowering IR)
+    node_ty: i64[],
+    // Escape Analysis par noeud ND_VAR_DECL (0=STACK/SROA, 1=HEAP)
+    var_escapes: i64[],
+    err_count: int
+}
+
+fn v3_ty_add(te: V3TypeEnv, kind: int, sz: int, al: int, a: int, b: int) -> int:
+    let id: int = te.ty_count
+    te.ty_kind[id] = kind
+    te.ty_size[id] = sz
+    te.ty_align[id] = al
+    te.ty_a[id] = a
+    te.ty_b[id] = b
+    te.ty_count = id + 1
+    return id
+
+fn v3_te_new(ast: V3Ast) -> V3TypeEnv:
+    let max_ty: int = 512
+    let ncnt: int = ast.ncount + 16
+    let te: V3TypeEnv = V3TypeEnv(
+        ast,
+        i64_buf(max_ty), i64_buf(max_ty), i64_buf(max_ty), i64_buf(max_ty), i64_buf(max_ty), 0,
+        i64_buf(128), i64_buf(128), i64_buf(128), i64_buf(128), i64_buf(128), i64_buf(128), 0,
+        i64_buf(1024), i64_buf(1024), i64_buf(1024), 0,
+        i64_buf(512), i64_buf(512), 0,
+        i64_buf(128), i64_buf(128), i64_buf(128), 0,
+        i64_buf(512), i64_buf(512), i64_buf(512), i64_buf(512), 0,
+        i64_buf(2048), 0,
+        i64_buf(ncnt),
+        i64_buf(ncnt),
+        0
+    )
+    // Enregistrer les 16 slots primitifs (0..15)
+    v3_ty_add(te, TYK_PRIM, 0, 1, 0, 0)   // 0 TY_UNK
+    v3_ty_add(te, TYK_PRIM, 0, 1, 0, 0)   // 1 TY_VOID
+    v3_ty_add(te, TYK_PRIM, 8, 8, 0, 0)   // 2 TY_I64
+    v3_ty_add(te, TYK_PRIM, 4, 4, 0, 0)   // 3 TY_I32
+    v3_ty_add(te, TYK_PRIM, 1, 1, 0, 0)   // 4 TY_U8
+    v3_ty_add(te, TYK_PRIM, 8, 8, 0, 0)   // 5 TY_F64
+    v3_ty_add(te, TYK_PRIM, 1, 1, 0, 0)   // 6 TY_BOOL
+    v3_ty_add(te, TYK_PRIM, 8, 8, 0, 0)   // 7 TY_PTR
+    v3_ty_add(te, TYK_SLICE, 16, 8, TY_U8, 0)  // 8 TY_STR (Slice[u8])
+    v3_ty_add(te, TYK_PRIM, 8, 8, TY_U8, 0)    // 9 TY_BYTES
+    v3_ty_add(te, TYK_PRIM, 8, 8, TY_I64, 0)   // 10 TY_I64BUF
+    v3_ty_add(te, TYK_PRIM, 8, 8, TY_F64, 0)   // 11 TY_F64BUF
+    v3_ty_add(te, TYK_PRIM, 16, 8, 0, 0)       // 12 TY_DYN ({tag, payload})
+    v3_ty_add(te, TYK_PRIM, 0, 1, 0, 0)        // 13 reserved
+    v3_ty_add(te, TYK_PRIM, 0, 1, 0, 0)        // 14 reserved
+    v3_ty_add(te, TYK_PRIM, 0, 1, 0, 0)        // 15 reserved
+    return te
+
+fn v3_ty_make_option(te: V3TypeEnv, inner: int) -> int:
+    let mut i: int = 16
+    while i < te.ty_count:
+        if te.ty_kind[i] == TYK_OPTION and te.ty_a[i] == inner:
+            return i
+        i += 1
+    // Niche Optimization !
+    if inner == TY_PTR or inner == TY_STR or inner == TY_BYTES or inner == TY_I64BUF or inner == TY_F64BUF or te.ty_kind[inner] == TYK_SLICE or te.ty_kind[inner] == TYK_LIST or te.ty_kind[inner] == TYK_DICT:
+        return v3_ty_add(te, TYK_OPTION, te.ty_size[inner], te.ty_align[inner], inner, NICHE_ZERO)
+    if inner == TY_BOOL:
+        return v3_ty_add(te, TYK_OPTION, 1, 1, inner, NICHE_BOOL2)
+    let al: int = te.ty_align[inner]
+    let sz: int = v3_align_up(al + te.ty_size[inner], al)
+    return v3_ty_add(te, TYK_OPTION, sz, al, inner, NICHE_TAGGED)
+
+fn v3_ty_make_result(te: V3TypeEnv, ok_ty: int, err_ty: int) -> int:
+    let mut i: int = 16
+    while i < te.ty_count:
+        if te.ty_kind[i] == TYK_RESULT and te.ty_a[i] == ok_ty and te.ty_b[i] == err_ty:
+            return i
+        i += 1
+    let mut psz: int = te.ty_size[ok_ty]
+    if te.ty_size[err_ty] > psz: psz = te.ty_size[err_ty]
+    let mut al: int = te.ty_align[ok_ty]
+    if te.ty_align[err_ty] > al: al = te.ty_align[err_ty]
+    if al < 1: al = 1
+    let sz: int = v3_align_up(al + psz, al)
+    return v3_ty_add(te, TYK_RESULT, sz, al, ok_ty, err_ty)
+
+fn v3_ty_make_slice(te: V3TypeEnv, elem: int) -> int:
+    let mut i: int = 16
+    while i < te.ty_count:
+        if te.ty_kind[i] == TYK_SLICE and te.ty_a[i] == elem:
+            return i
+        i += 1
+    return v3_ty_add(te, TYK_SLICE, 16, 8, elem, 0)
+
+fn v3_ty_make_list(te: V3TypeEnv, elem: int) -> int:
+    let mut i: int = 16
+    while i < te.ty_count:
+        if te.ty_kind[i] == TYK_LIST and te.ty_a[i] == elem:
+            return i
+        i += 1
+    return v3_ty_add(te, TYK_LIST, 24, 8, elem, 0) // { data_ptr, len, cap }
+
+fn v3_ty_make_dict(te: V3TypeEnv, kty: int, vty: int) -> int:
+    let mut i: int = 16
+    while i < te.ty_count:
+        if te.ty_kind[i] == TYK_DICT and te.ty_a[i] == kty and te.ty_b[i] == vty:
+            return i
+        i += 1
+    return v3_ty_add(te, TYK_DICT, 32, 8, kty, vty)
+
+fn v3_find_struct_by_sym(te: V3TypeEnv, sym: int) -> int:
+    let mut i: int = 0
+    while i < te.st_count:
+        if te.st_name_sym[i] == sym: return i
+        i += 1
+    return -1
+
+fn v3_find_fn_by_sym(te: V3TypeEnv, sym: int) -> int:
+    let mut i: int = 0
+    while i < te.fn_count:
+        if te.fn_name_sym[i] == sym: return i
+        i += 1
+    return -1
+
+fn v3_find_ext_by_sym(te: V3TypeEnv, sym: int) -> int:
+    let mut i: int = 0
+    while i < te.ext_count:
+        if te.ext_name_sym[i] == sym: return i
+        i += 1
+    return -1
+
+fn v3_resolve_type_node(te: V3TypeEnv, ty_nd: int) -> int:
+    if ty_nd < 0: return TY_UNK
+    let ast: V3Ast = te.ast
+    let st: V3SymTab = ast.syms
+    let bsym: int = ast.na[ty_nd]
+    let sub1: int = ast.nb[ty_nd]
+    let sub2: int = ast.nc[ty_nd]
+    let is_arr: int = ast.nd[ty_nd]
+
+    if is_arr == 1:
+        if v3_sym_is(st, bsym, "u8"): return TY_BYTES
+        if v3_sym_is(st, bsym, "i64") or v3_sym_is(st, bsym, "int"): return TY_I64BUF
+        if v3_sym_is(st, bsym, "f64") or v3_sym_is(st, bsym, "float"): return TY_F64BUF
+    if v3_sym_is(st, bsym, "int") or v3_sym_is(st, bsym, "i64"): return TY_I64
+    if v3_sym_is(st, bsym, "i32"): return TY_I32
+    if v3_sym_is(st, bsym, "u8"): return TY_U8
+    if v3_sym_is(st, bsym, "float") or v3_sym_is(st, bsym, "f64"): return TY_F64
+    if v3_sym_is(st, bsym, "bool"): return TY_BOOL
+    if v3_sym_is(st, bsym, "ptr"): return TY_PTR
+    if v3_sym_is(st, bsym, "void"): return TY_VOID
+    if v3_sym_is(st, bsym, "string") or v3_sym_is(st, bsym, "str") or v3_sym_is(st, bsym, "cstr"): return TY_STR
+    if v3_sym_is(st, bsym, "bytes"): return TY_BYTES
+    if v3_sym_is(st, bsym, "Dyn") or v3_sym_is(st, bsym, "any"): return TY_DYN
+    if v3_sym_is(st, bsym, "Slice"):
+        let et: int = v3_resolve_type_node(te, sub1)
+        if et == TY_UNK: return TY_STR
+        return v3_ty_make_slice(te, et)
+    if v3_sym_is(st, bsym, "Option"):
+        let it: int = v3_resolve_type_node(te, sub1)
+        if it == TY_UNK: return v3_ty_make_option(te, TY_I64)
+        return v3_ty_make_option(te, it)
+    if v3_sym_is(st, bsym, "Result"):
+        let ot: int = v3_resolve_type_node(te, sub1)
+        let et2: int = v3_resolve_type_node(te, sub2)
+        return v3_ty_make_result(te, ot, et2)
+    if v3_sym_is(st, bsym, "List"):
+        return v3_ty_make_list(te, v3_resolve_type_node(te, sub1))
+    if v3_sym_is(st, bsym, "Dict"):
+        return v3_ty_make_dict(te, v3_resolve_type_node(te, sub1), v3_resolve_type_node(te, sub2))
+    let sidx: int = v3_find_struct_by_sym(te, bsym)
+    if sidx >= 0: return te.st_ty_id[sidx]
+    return TY_UNK
+
+// --- Layout struct avec reordonnancement automatique par alignement decroissant (0 padding!) ---
+fn v3_layout_struct(te: V3TypeEnv, sidx: int) -> int:
+    let fstart: int = te.st_fstart[sidx]
+    let fcnt: int = te.st_fcount[sidx]
+    // Trier les indices [0..fcnt-1] par alignement decroissant (selection sort deterministe)
+    let order: i64[] = i64_buf(fcnt + 1)
+    let mut i: int = 0
+    while i < fcnt:
+        order[i] = i
+        i += 1
+    i = 0
+    while i < fcnt:
+        let mut best: int = i
+        let mut best_al: int = te.ty_align[te.sf_ty[fstart + order[i]]]
+        let mut j: int = i + 1
+        while j < fcnt:
+            let jal: int = te.ty_align[te.sf_ty[fstart + order[j]]]
+            if jal > best_al:
+                best_al = jal
+                best = j
+            j += 1
+        if best != i:
+            let tmp: int = order[i]
+            order[i] = order[best]
+            order[best] = tmp
+        i += 1
+    let mut off: int = 0
+    let mut max_al: int = 1
+    i = 0
+    while i < fcnt:
+        let fi: int = fstart + order[i]
+        let fty: int = te.sf_ty[fi]
+        let mut fal: int = te.ty_align[fty]
+        let mut fsz: int = te.ty_size[fty]
+        if fal < 1: fal = 1
+        if fsz < 1: fsz = 8
+        off = v3_align_up(off, fal)
+        te.sf_off[fi] = off
+        off += fsz
+        if fal > max_al: max_al = fal
+        i += 1
+    let total_sz: int = v3_align_up(off, max_al)
+    let tid: int = te.st_ty_id[sidx]
+    te.ty_size[tid] = total_sz
+    te.ty_align[tid] = max_al
+    return total_sz
+
+// --- Monomorphisation : trouver ou creer une instance (fn_idx, param_tys[]) ---
+fn v3_mono_get_or_create(te: V3TypeEnv, fn_idx: int, ptys: i64[], pcnt: int) -> int:
+    let mut i: int = 0
+    while i < te.mono_count:
+        if te.mono_fn_idx[i] == fn_idx and te.mono_pt_count[i] == pcnt:
+            let st: int = te.mono_pt_start[i]
+            let mut eq: bool = true
+            let mut j: int = 0
+            while j < pcnt:
+                if te.mono_pt_pool[st + j] != ptys[j]:
+                    eq = false
+                    break
+                j += 1
+            if eq: return i
+        i += 1
+    let mid: int = te.mono_count
+    let st2: int = te.mono_pt_len
+    let mut j2: int = 0
+    while j2 < pcnt:
+        te.mono_pt_pool[st2 + j2] = ptys[j2]
+        j2 += 1
+    te.mono_pt_len = st2 + pcnt
+    te.mono_fn_idx[mid] = fn_idx
+    te.mono_pt_start[mid] = st2
+    te.mono_pt_count[mid] = pcnt
+    te.mono_ret_ty[mid] = TY_UNK
+    te.mono_count = mid + 1
+    return mid
+
+// --- Inference de types + Monomorphisation (point fixe) ---
+fn v3_infer_expr(te: V3TypeEnv, nd: int, var_syms: i64[], var_tys: i64[], vcnt: int) -> int:
+    if nd < 0: return TY_VOID
+    let ast: V3Ast = te.ast
+    let k: int = ast.nk[nd]
+    let mut ty: int = TY_UNK
+
+    if k == ND_LIT_INT: ty = TY_I64
+    elif k == ND_LIT_FLOAT: ty = TY_F64
+    elif k == ND_LIT_STR: ty = TY_STR
+    elif k == ND_LIT_BOOL: ty = TY_BOOL
+    elif k == ND_LIT_NULL: ty = TY_PTR
+    elif k == ND_IDENT:
+        let sym: int = ast.na[nd]
+        let mut i: int = vcnt - 1
+        while i >= 0:
+            if var_syms[i] == sym:
+                ty = var_tys[i]
+                break
+            i -= 1
+    elif k == ND_UNOP:
+        let op: int = ast.na[nd]
+        let ot: int = v3_infer_expr(te, ast.nb[nd], var_syms, var_tys, vcnt)
+        if op == KW_NOT: ty = TY_BOOL
+        else: ty = ot
+    elif k == ND_BINOP:
+        let op: int = ast.na[nd]
+        let lt: int = v3_infer_expr(te, ast.nb[nd], var_syms, var_tys, vcnt)
+        let rt: int = v3_infer_expr(te, ast.nc[nd], var_syms, var_tys, vcnt)
+        if op == TK_EQEQ or op == TK_NEQ or op == TK_LT or op == TK_LTE or op == TK_GT or op == TK_GTE or op == KW_AND or op == KW_OR:
+            ty = TY_BOOL
+        elif lt == TY_F64 or rt == TY_F64:
+            ty = TY_F64
+        elif lt == TY_STR or rt == TY_STR:
+            ty = TY_STR
+        else:
+            ty = TY_I64
+    elif k == ND_INDEX:
+        let tt: int = v3_infer_expr(te, ast.na[nd], var_syms, var_tys, vcnt)
+        v3_infer_expr(te, ast.nb[nd], var_syms, var_tys, vcnt)
+        if tt == TY_BYTES or tt == TY_STR: ty = TY_I64
+        elif tt == TY_I64BUF: ty = TY_I64
+        elif tt == TY_F64BUF: ty = TY_F64
+        elif tt >= 16 and (te.ty_kind[tt] == TYK_SLICE or te.ty_kind[tt] == TYK_LIST): ty = te.ty_a[tt]
+        elif tt >= 16 and te.ty_kind[tt] == TYK_DICT: ty = te.ty_b[tt]
+        else: ty = TY_I64
+    elif k == ND_MEMBER:
+        let tt: int = v3_infer_expr(te, ast.na[nd], var_syms, var_tys, vcnt)
+        let fsym: int = ast.nb[nd]
+        if tt >= 16 and te.ty_kind[tt] == TYK_STRUCT:
+            let sidx: int = te.ty_a[tt]
+            let fst: int = te.st_fstart[sidx]
+            let fcnt: int = te.st_fcount[sidx]
+            let mut fi: int = 0
+            while fi < fcnt:
+                if te.sf_sym[fst + fi] == fsym:
+                    ty = te.sf_ty[fst + fi]
+                    break
+                fi += 1
+    elif k == ND_METHOD_CALL:
+        let tt: int = v3_infer_expr(te, ast.na[nd], var_syms, var_tys, vcnt)
+        let msym: int = ast.nb[nd]
+        let astart: int = ast.nc[nd]
+        let argc: int = ast.nd[nd]
+        let mut ai: int = 0
+        while ai < argc:
+            v3_infer_expr(te, ast.list_pool[astart + ai], var_syms, var_tys, vcnt)
+            ai += 1
+        if v3_sym_is(ast.syms, msym, "length") or v3_sym_is(ast.syms, msym, "ptr"): ty = TY_I64
+        elif v3_sym_is(ast.syms, msym, "is_some") or v3_sym_is(ast.syms, msym, "is_none"): ty = TY_BOOL
+        else: ty = TY_VOID
+    elif k == ND_CALL:
+        let cal: int = ast.na[nd]
+        let astart: int = ast.nb[nd]
+        let argc: int = ast.nc[nd]
+        let arg_tys: i64[] = i64_buf(argc + 1)
+        let mut ai: int = 0
+        while ai < argc:
+            let a_nd: int = ast.list_pool[astart + ai]
+            if ast.nk[a_nd] == ND_NAMED_ARG:
+                arg_tys[ai] = v3_infer_expr(te, ast.nb[a_nd], var_syms, var_tys, vcnt)
+            else:
+                arg_tys[ai] = v3_infer_expr(te, a_nd, var_syms, var_tys, vcnt)
+            ai += 1
+        if ast.nk[cal] == ND_IDENT:
+            let csym: int = ast.na[cal]
+            let st: V3SymTab = ast.syms
+            if v3_sym_is(st, csym, "int") or v3_sym_is(st, csym, "ord") or v3_sym_is(st, csym, "get_ticks"):
+                ty = TY_I64
+            elif v3_sym_is(st, csym, "float") or v3_sym_is(st, csym, "sqrt") or v3_sym_is(st, csym, "sin") or v3_sym_is(st, csym, "cos") or v3_sym_is(st, csym, "f64_sum") or v3_sym_is(st, csym, "f64_dot"):
+                ty = TY_F64
+            elif v3_sym_is(st, csym, "bytes") or v3_sym_is(st, csym, "u8_buf") or v3_sym_is(st, csym, "file_read_bytes"):
+                ty = TY_BYTES
+            elif v3_sym_is(st, csym, "i64_buf"):
+                ty = TY_I64BUF
+            elif v3_sym_is(st, csym, "f64_buf"):
+                ty = TY_F64BUF
+            elif v3_sym_is(st, csym, "str") or v3_sym_is(st, csym, "chr"):
+                ty = TY_STR
+            elif v3_sym_is(st, csym, "Some") and argc == 1:
+                ty = v3_ty_make_option(te, arg_tys[0])
+            else:
+                let sidx: int = v3_find_struct_by_sym(te, csym)
+                if sidx >= 0:
+                    ty = te.st_ty_id[sidx]
+                else:
+                    let eidx: int = v3_find_ext_by_sym(te, csym)
+                    if eidx >= 0:
+                        ty = te.ext_ret_ty[eidx]
+                    else:
+                        let fidx: int = v3_find_fn_by_sym(te, csym)
+                        if fidx >= 0:
+                            let mid: int = v3_mono_get_or_create(te, fidx, arg_tys, argc)
+                            ty = te.mono_ret_ty[mid]
+    elif k == ND_LIST_LIT:
+        let cnt: int = ast.nb[nd]
+        if cnt > 0:
+            let et: int = v3_infer_expr(te, ast.list_pool[ast.na[nd]], var_syms, var_tys, vcnt)
+            ty = v3_ty_make_list(te, et)
+        else:
+            ty = v3_ty_make_list(te, TY_UNK)
+    elif k == ND_DICT_LIT:
+        ty = v3_ty_make_dict(te, TY_STR, TY_UNK)
+
+    te.node_ty[nd] = ty
+    return ty
+
+fn v3_infer_stmts(te: V3TypeEnv, start: int, cnt: int, var_syms: i64[], var_tys: i64[], vcnt_box: i64[], ret_box: i64[]) -> int:
+    let ast: V3Ast = te.ast
+    let mut i: int = 0
+    while i < cnt:
+        let st: int = ast.list_pool[start + i]
+        let k: int = ast.nk[st]
+        if k == ND_VAR_DECL:
+            let vsym: int = ast.na[st]
+            let mut vty: int = v3_resolve_type_node(te, ast.nc[st])
+            let ity: int = v3_infer_expr(te, ast.nd[st], var_syms, var_tys, vcnt_box[0])
+            if vty == TY_UNK: vty = ity
+            te.node_ty[st] = vty
+            let idx: int = vcnt_box[0]
+            var_syms[idx] = vsym
+            var_tys[idx] = vty
+            vcnt_box[0] = idx + 1
+        elif k == ND_ASSIGN:
+            v3_infer_expr(te, ast.na[st], var_syms, var_tys, vcnt_box[0])
+            v3_infer_expr(te, ast.nb[st], var_syms, var_tys, vcnt_box[0])
+        elif k == ND_CASSIGN:
+            v3_infer_expr(te, ast.nb[st], var_syms, var_tys, vcnt_box[0])
+            v3_infer_expr(te, ast.nc[st], var_syms, var_tys, vcnt_box[0])
+        elif k == ND_EXPR_STMT:
+            v3_infer_expr(te, ast.na[st], var_syms, var_tys, vcnt_box[0])
+        elif k == ND_PRINT:
+            let mut ai: int = 0
+            while ai < ast.nb[st]:
+                v3_infer_expr(te, ast.list_pool[ast.na[st] + ai], var_syms, var_tys, vcnt_box[0])
+                ai += 1
+        elif k == ND_RETURN:
+            if ast.na[st] >= 0:
+                let rt: int = v3_infer_expr(te, ast.na[st], var_syms, var_tys, vcnt_box[0])
+                if rt != TY_UNK and ret_box[0] == TY_UNK:
+                    ret_box[0] = rt
+        elif k == ND_IF:
+            v3_infer_expr(te, ast.na[st], var_syms, var_tys, vcnt_box[0])
+            let sv: int = vcnt_box[0]
+            v3_infer_stmts(te, ast.nb[st], ast.nc[st], var_syms, var_tys, vcnt_box, ret_box)
+            vcnt_box[0] = sv
+            let el: int = ast.nd[st]
+            if el >= 0:
+                if ast.nk[el] == ND_BLOCK:
+                    v3_infer_stmts(te, ast.na[el], ast.nb[el], var_syms, var_tys, vcnt_box, ret_box)
+                else:
+                    let one: i64[] = i64_buf(1)
+                    one[0] = el
+                    let os: int = v3_ast_commit_list(ast, one, 1)
+                    v3_infer_stmts(te, os, 1, var_syms, var_tys, vcnt_box, ret_box)
+                vcnt_box[0] = sv
+        elif k == ND_WHILE:
+            v3_infer_expr(te, ast.na[st], var_syms, var_tys, vcnt_box[0])
+            let sv2: int = vcnt_box[0]
+            v3_infer_stmts(te, ast.nb[st], ast.nc[st], var_syms, var_tys, vcnt_box, ret_box)
+            vcnt_box[0] = sv2
+        elif k == ND_FOR_RANGE:
+            let meta: int = ast.nb[st]
+            v3_infer_expr(te, ast.na[meta], var_syms, var_tys, vcnt_box[0])
+            v3_infer_expr(te, ast.nb[meta], var_syms, var_tys, vcnt_box[0])
+            let sv3: int = vcnt_box[0]
+            var_syms[sv3] = ast.na[st]
+            var_tys[sv3] = TY_I64
+            vcnt_box[0] = sv3 + 1
+            let bblk: int = ast.nc[st]
+            v3_infer_stmts(te, ast.na[bblk], ast.nb[bblk], var_syms, var_tys, vcnt_box, ret_box)
+            vcnt_box[0] = sv3
+        i += 1
+    return 0
+
+// --- Analyse d'echappement (Escape Analysis) : marque var_escapes[decl_nd] = 1 si echappe ---
+fn v3_esc_expr(te: V3TypeEnv, nd: int, local_syms: i64[], local_decls: i64[], lcnt: int, is_escape_ctx: int) -> int:
+    if nd < 0: return 0
+    let ast: V3Ast = te.ast
+    let k: int = ast.nk[nd]
+    if k == ND_IDENT:
+        if is_escape_ctx == 1:
+            let sym: int = ast.na[nd]
+            let mut i: int = lcnt - 1
+            while i >= 0:
+                if local_syms[i] == sym:
+                    te.var_escapes[local_decls[i]] = 1
+                    break
+                i -= 1
+        return 0
+    if k == ND_MEMBER:
+        // Lecture de champ p.x ne fait PAS echapper p !
+        return v3_esc_expr(te, ast.na[nd], local_syms, local_decls, lcnt, 0)
+    if k == ND_BINOP:
+        v3_esc_expr(te, ast.nb[nd], local_syms, local_decls, lcnt, 0)
+        return v3_esc_expr(te, ast.nc[nd], local_syms, local_decls, lcnt, 0)
+    if k == ND_UNOP:
+        return v3_esc_expr(te, ast.nb[nd], local_syms, local_decls, lcnt, 0)
+    if k == ND_CALL:
+        let astart: int = ast.nb[nd]
+        let argc: int = ast.nc[nd]
+        let mut ai: int = 0
+        while ai < argc:
+            v3_esc_expr(te, ast.list_pool[astart + ai], local_syms, local_decls, lcnt, 1)
+            ai += 1
+    elif k == ND_LIST_LIT:
+        let mut li: int = 0
+        while li < ast.nb[nd]:
+            v3_esc_expr(te, ast.list_pool[ast.na[nd] + li], local_syms, local_decls, lcnt, 1)
+            li += 1
+    return 0
+
+fn v3_esc_stmts(te: V3TypeEnv, start: int, cnt: int, local_syms: i64[], local_decls: i64[], lcnt_box: i64[]) -> int:
+    let ast: V3Ast = te.ast
+    let mut i: int = 0
+    while i < cnt:
+        let st: int = ast.list_pool[start + i]
+        let k: int = ast.nk[st]
+        if k == ND_VAR_DECL:
+            let idx: int = lcnt_box[0]
+            local_syms[idx] = ast.na[st]
+            local_decls[idx] = st
+            lcnt_box[0] = idx + 1
+            v3_esc_expr(te, ast.nd[st], local_syms, local_decls, lcnt_box[0], 0)
+        elif k == ND_RETURN:
+            v3_esc_expr(te, ast.na[st], local_syms, local_decls, lcnt_box[0], 1)
+        elif k == ND_ASSIGN:
+            v3_esc_expr(te, ast.nb[st], local_syms, local_decls, lcnt_box[0], 0)
+        elif k == ND_WHILE:
+            v3_esc_stmts(te, ast.nb[st], ast.nc[st], local_syms, local_decls, lcnt_box)
+        elif k == ND_IF:
+            v3_esc_stmts(te, ast.nb[st], ast.nc[st], local_syms, local_decls, lcnt_box)
+            if ast.nd[st] >= 0 and ast.nk[ast.nd[st]] == ND_BLOCK:
+                v3_esc_stmts(te, ast.na[ast.nd[st]], ast.nb[ast.nd[st]], local_syms, local_decls, lcnt_box)
+        i += 1
+    return 0
+
+// --- Passe complete Jalon 1 : enregistrement + layouts + inference point fixe + monomorphisation + escape ---
+fn v3_analyze_program(ast: V3Ast) -> V3TypeEnv:
+    let te: V3TypeEnv = v3_te_new(ast)
+    let prog_id: int = ast.ncount - 1
+    let p_start: int = ast.na[prog_id]
+    let p_len: int = ast.nb[prog_id]
+
+    // 1. Pre-enregistrer structs/entities, externs, fns
+    let mut i: int = 0
+    while i < p_len:
+        let st: int = ast.list_pool[p_start + i]
+        let k: int = ast.nk[st]
+        if k == ND_STRUCT_DECL:
+            let sidx: int = te.st_count
+            let tid: int = v3_ty_add(te, TYK_STRUCT, 0, 1, sidx, 0)
+            te.st_name_sym[sidx] = ast.na[st]
+            te.st_ty_id[sidx] = tid
+            te.st_is_entity[sidx] = ast.nd[st] & 1
+            te.st_is_soa[sidx] = (ast.nd[st] >> 1) & 1
+            te.st_count = sidx + 1
+        elif k == ND_FN_DECL:
+            let fidx: int = te.fn_count
+            te.fn_name_sym[fidx] = ast.na[st]
+            te.fn_node[fidx] = st
+            te.fn_count = fidx + 1
+        elif k == ND_EXTERN_DECL:
+            let eidx: int = te.ext_count
+            te.ext_name_sym[eidx] = ast.na[st]
+            te.ext_node[eidx] = st
+            te.ext_ret_ty[eidx] = TY_I64
+            te.ext_count = eidx + 1
+        i += 1
+
+    // 2. Resoudre types de champs de structs & calculer layouts sans padding !
+    i = 0
+    let mut si_cur: int = 0
+    while i < p_len:
+        let st: int = ast.list_pool[p_start + i]
+        if ast.nk[st] == ND_STRUCT_DECL:
+            let fstart_ast: int = ast.nb[st]
+            let fcnt: int = ast.nc[st]
+            te.st_fstart[si_cur] = te.sf_count
+            te.st_fcount[si_cur] = fcnt
+            let mut fi: int = 0
+            while fi < fcnt:
+                let fsym: int = ast.list_pool[fstart_ast + fi * 3]
+                let fty_nd: int = ast.list_pool[fstart_ast + fi * 3 + 1]
+                let fdef_nd: int = ast.list_pool[fstart_ast + fi * 3 + 2]
+                let mut fty: int = v3_resolve_type_node(te, fty_nd)
+                if fty == TY_UNK and fdef_nd >= 0:
+                    let dummy_s: i64[] = i64_buf(1)
+                    let dummy_t: i64[] = i64_buf(1)
+                    fty = v3_infer_expr(te, fdef_nd, dummy_s, dummy_t, 0)
+                if fty == TY_UNK: fty = TY_I64
+                let sfi: int = te.sf_count
+                te.sf_sym[sfi] = fsym
+                te.sf_ty[sfi] = fty
+                te.sf_off[sfi] = 0
+                te.sf_count = sfi + 1
+                fi += 1
+            v3_layout_struct(te, si_cur)
+            si_cur += 1
+        elif ast.nk[st] == ND_EXTERN_DECL:
+            let eidx2: int = v3_find_ext_by_sym(te, ast.na[st])
+            let meta: int = ast.ne[st]
+            let rty: int = v3_resolve_type_node(te, ast.nb[meta])
+            if rty != TY_UNK: te.ext_ret_ty[eidx2] = rty
+        i += 1
+
+    // 3. Enregistrer les fonctions explicitement typees comme instances mono initiales
+    let mut fi0: int = 0
+    while fi0 < te.fn_count:
+        let fnd: int = te.fn_node[fi0]
+        let pst: int = ast.nb[fnd]
+        let pcnt: int = ast.nc[fnd]
+        let rty0: int = v3_resolve_type_node(te, ast.nd[fnd])
+        let ptys0: i64[] = i64_buf(pcnt + 1)
+        let mut all_known: bool = true
+        let mut pi0: int = 0
+        while pi0 < pcnt:
+            let pt: int = v3_resolve_type_node(te, ast.list_pool[pst + pi0 * 2 + 1])
+            ptys0[pi0] = pt
+            if pt == TY_UNK: all_known = false
+            pi0 += 1
+        if all_known:
+            let mid0: int = v3_mono_get_or_create(te, fi0, ptys0, pcnt)
+            if rty0 != TY_UNK: te.mono_ret_ty[mid0] = rty0
+        fi0 += 1
+
+    // 4. Point fixe d'inference inter-procedurale & monomorphisation (jusqu'a 6 iterations)
+    let vsyms: i64[] = i64_buf(256)
+    let vtys: i64[] = i64_buf(256)
+    let vcnt_box: i64[] = i64_buf(1)
+    let ret_box: i64[] = i64_buf(1)
+    let mut pass: int = 0
+    while pass < 6:
+        let prev_monos: int = te.mono_count
+        let mut changed: int = 0
+        // Inferer gran:
+        i = 0
+        while i < p_len:
+            let st: int = ast.list_pool[p_start + i]
+            if ast.nk[st] == ND_GRANMAIN:
+                vcnt_box[0] = 0
+                ret_box[0] = TY_I64
+                v3_infer_stmts(te, ast.na[st], ast.nb[st], vsyms, vtys, vcnt_box, ret_box)
+            i += 1
+        // Inferer chaque instance monomorphisee (y compris les nouvelles decouvertes !)
+        let mut mi: int = 0
+        while mi < te.mono_count:
+            let fnd: int = te.fn_node[te.mono_fn_idx[mi]]
+            let pst: int = ast.nb[fnd]
+            let pcnt: int = te.mono_pt_count[mi]
+            let mpt_st: int = te.mono_pt_start[mi]
+            vcnt_box[0] = 0
+            let mut pi: int = 0
+            while pi < pcnt:
+                vsyms[pi] = ast.list_pool[pst + pi * 2]
+                vtys[pi] = te.mono_pt_pool[mpt_st + pi]
+                pi += 1
+            vcnt_box[0] = pcnt
+            let rty_ann: int = v3_resolve_type_node(te, ast.nd[fnd])
+            ret_box[0] = te.mono_ret_ty[mi]
+            if rty_ann != TY_UNK: ret_box[0] = rty_ann
+            let bblk: int = ast.ne[fnd]
+            if bblk >= 0:
+                v3_infer_stmts(te, ast.na[bblk], ast.nb[bblk], vsyms, vtys, vcnt_box, ret_box)
+            if ret_box[0] == TY_UNK: ret_box[0] = TY_VOID
+            if ret_box[0] != te.mono_ret_ty[mi]:
+                te.mono_ret_ty[mi] = ret_box[0]
+                changed = 1
+            mi += 1
+        if changed == 0 and te.mono_count == prev_monos:
+            break
+        pass += 1
+
+    // 5. Escape Analysis sur gran: et chaque fonction
+    let lsyms: i64[] = i64_buf(256)
+    let ldecls: i64[] = i64_buf(256)
+    let lcnt_box: i64[] = i64_buf(1)
+    i = 0
+    while i < p_len:
+        let st: int = ast.list_pool[p_start + i]
+        if ast.nk[st] == ND_GRANMAIN:
+            lcnt_box[0] = 0
+            v3_esc_stmts(te, ast.na[st], ast.nb[st], lsyms, ldecls, lcnt_box)
+        elif ast.nk[st] == ND_FN_DECL and ast.ne[st] >= 0:
+            let bblk2: int = ast.ne[st]
+            lcnt_box[0] = 0
+            v3_esc_stmts(te, ast.na[bblk2], ast.nb[bblk2], lsyms, ldecls, lcnt_box)
+        i += 1
+
+    return te

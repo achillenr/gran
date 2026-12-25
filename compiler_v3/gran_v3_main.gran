@@ -6,7 +6,75 @@
 import "v3_backend_x64.gran"
 import "v3_pe.gran"
 import "v3_frontend.gran"
+import "v3_types_mono.gran"
 import "v3_rt.gran"
+
+fn v3_ty_name(te: V3TypeEnv, tid: int) -> string:
+    if tid == TY_UNK: return "unk"
+    if tid == TY_VOID: return "void"
+    if tid == TY_I64: return "i64"
+    if tid == TY_I32: return "i32"
+    if tid == TY_U8: return "u8"
+    if tid == TY_F64: return "f64"
+    if tid == TY_BOOL: return "bool"
+    if tid == TY_PTR: return "ptr"
+    if tid == TY_STR: return "str"
+    if tid == TY_BYTES: return "bytes"
+    if tid == TY_I64BUF: return "i64[]"
+    if tid == TY_F64BUF: return "f64[]"
+    if tid == TY_DYN: return "Dyn"
+    let k: int = te.ty_kind[tid]
+    if k == TYK_STRUCT: return v3_sym_to_str(te.ast.syms, te.st_name_sym[te.ty_a[tid]])
+    if k == TYK_OPTION: return "Option[" + v3_ty_name(te, te.ty_a[tid]) + "]"
+    if k == TYK_RESULT: return "Result[" + v3_ty_name(te, te.ty_a[tid]) + "," + v3_ty_name(te, te.ty_b[tid]) + "]"
+    if k == TYK_SLICE: return "Slice[" + v3_ty_name(te, te.ty_a[tid]) + "]"
+    if k == TYK_LIST: return "List[" + v3_ty_name(te, te.ty_a[tid]) + "]"
+    if k == TYK_DICT: return "Dict[" + v3_ty_name(te, te.ty_a[tid]) + "," + v3_ty_name(te, te.ty_b[tid]) + "]"
+    return "ty" + str(tid)
+
+fn v3_dump_analysis(te: V3TypeEnv) -> int:
+    let ast: V3Ast = te.ast
+    print("AST_NODES", ast.ncount, "SYMS", ast.syms.sym_count, "ERRS", ast.err_count + te.err_count)
+    let mut si: int = 0
+    while si < te.st_count:
+        let tid: int = te.st_ty_id[si]
+        let sname = v3_sym_to_str(ast.syms, te.st_name_sym[si])
+        print("STRUCT", sname, "size", te.ty_size[tid], "align", te.ty_align[tid], "soa", te.st_is_soa[si])
+        let fst: int = te.st_fstart[si]
+        let fcnt: int = te.st_fcount[si]
+        let mut fi: int = 0
+        while fi < fcnt:
+            print("  FIELD", v3_sym_to_str(ast.syms, te.sf_sym[fst + fi]), v3_ty_name(te, te.sf_ty[fst + fi]), "off", te.sf_off[fst + fi])
+            fi += 1
+        si += 1
+    let mut mi: int = 0
+    while mi < te.mono_count:
+        let fnd: int = te.fn_node[te.mono_fn_idx[mi]]
+        let fname = v3_sym_to_str(ast.syms, ast.na[fnd])
+        let mut sig = fname + "("
+        let pst: int = te.mono_pt_start[mi]
+        let pcnt: int = te.mono_pt_count[mi]
+        let mut pi: int = 0
+        while pi < pcnt:
+            if pi > 0: sig = sig + ","
+            sig = sig + v3_ty_name(te, te.mono_pt_pool[pst + pi])
+            pi += 1
+        sig = sig + ")->" + v3_ty_name(te, te.mono_ret_ty[mi])
+        print("MONO", sig)
+        mi += 1
+    let mut ti: int = 16
+    while ti < te.ty_count:
+        if te.ty_kind[ti] == TYK_OPTION:
+            print("OPTION", v3_ty_name(te, ti), "size", te.ty_size[ti], "niche", te.ty_b[ti])
+        ti += 1
+    let mut ni: int = 0
+    while ni < ast.ncount:
+        if ast.nk[ni] == ND_VAR_DECL:
+            let vty: int = te.node_ty[ni]
+            if vty >= 16 and te.ty_kind[vty] == TYK_STRUCT:
+                print("ESCAPE", v3_sym_to_str(ast.syms, ast.na[ni]), te.var_escapes[ni])
+        ni += 1
+    return 0
 
 fn v3_eval_const_int(ast: V3Ast, nd: int) -> int:
     let k: int = ast.nk[nd]
@@ -153,16 +221,20 @@ fn v3_compile_jalon0(src_bytes: bytes, out_path: string) -> bool:
 
 gran:
     if args.length() < 2:
-        print("Usage: gran_v3 <source.gran> [-o <out.exe>] [--release] [--avx2]")
+        print("Usage: gran_v3 <source.gran> [-o <out.exe>] [--release] [--avx2] [--dump-types]")
         return 1
     let mut in_file = ""
     let mut out_file = ""
+    let mut dump_types: bool = false
     let mut i: int = 1
     while i < args.length():
         let a = args[i]
         if a == "-o" and i + 1 < args.length():
             out_file = args[i + 1]
             i += 2
+        elif a == "--dump-types":
+            dump_types = true
+            i += 1
         elif a == "--release" or a == "--avx2":
             i += 1
         else:
@@ -177,6 +249,13 @@ gran:
         print("Erreur : fichier introuvable :", in_file)
         return 1
     let src_bytes: bytes = file_read_bytes(in_file)
+    if dump_types:
+        let lx: V3Lex = v3_tokenize(src_bytes)
+        let ast: V3Ast = v3_parse_program(lx)
+        let te: V3TypeEnv = v3_analyze_program(ast)
+        v3_dump_analysis(te)
+        if ast.err_count + te.err_count > 0: return 1
+        return 0
     if not v3_compile_jalon0(src_bytes, out_file):
         return 1
     return 0
