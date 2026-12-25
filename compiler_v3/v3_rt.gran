@@ -2073,3 +2073,365 @@ fn v3_emit_rt_file_io(text: ByteBuf, iat_patches, pdata_entries, rt_table) -> in
     x_ret(text)
     v3_add_pdata(pdata_entries, f_ex, text.len, pr_ex, 32, true, [])
     return f_w
+
+// ===================================================================
+// 8. CHAR/CONVERT (chr, str[i], str_to_i64, str_to_f64) & PAR_FOR WORK-STEALING & PGO
+// ===================================================================
+
+// v3_chr(rcx = code) -> rax = V3Str de 1 octet (Slab 32o, ~10 cycles!)
+fn v3_emit_rt_chr(text: ByteBuf, pdata_entries, rt_table) -> int:
+    let fn_start: int = text.len
+    rt_table["v3_chr"] = fn_start
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_b: int = text.len - fn_start
+    x_sub_ri(text, RSP, 40)
+    let pr: int = text.len - fn_start
+    x_mov_rr(text, RBX, RCX)
+    x_mov_ri64(text, RCX, 32)
+    let sa: int = rt_table["v3_slab_alloc"]
+    x_call_rel32(text, sa - (text.len + 5))
+    x_mov_mi32(text, RAX, 0, 0)
+    x_mov_mi32(text, RAX, 8, 1)
+    x_add_ri(text, RAX, 16)
+    x_mov_mb_r(text, RAX, 0, RBX)
+    x_mov_m8i(text, RAX, 1, 0)
+    x_lea_rm(text, RSP, RBP, -8)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, fn_start, text.len, pr, 40, true, [[p_b, RBX]])
+
+    // v3_str_get_ch(rcx = s, rdx = idx) -> rax = V3Str 1 char
+    let f2: int = text.len
+    rt_table["v3_str_get_ch"] = f2
+    x_movzx_mb_idx(text, RCX, RCX, RDX, 0, 0)
+    x_jmp_to(text, fn_start)
+    return fn_start
+
+// v3_str_to_i64(rcx = s) & v3_str_to_f64(rcx = s)
+fn v3_emit_rt_str_to_num(text: ByteBuf, rdata: ByteBuf, rdata_patches, rt_table) -> int:
+    let f_i: int = text.len
+    rt_table["v3_str_to_i64"] = f_i
+    x_xor_r32r32(text, RAX, RAX)
+    x_xor_r32r32(text, R8, R8)
+    x_mov_rm(text, R9, RCX, -8)
+    x_xor_r32r32(text, R10, R10)
+    x_cmp_rr(text, R10, R9)
+    let jge_id: int = x_jcc_ph(text, CC_GE)
+    x_movzx_mb_idx(text, RDX, RCX, R10, 0, 0)
+    x_cmp_ri(text, RDX, 45)
+    let jne_np: int = x_jcc_ph(text, CC_NE)
+    x_mov_ri64(text, R8, 1)
+    x_inc_r(text, R10)
+    x_patch_here(text, jne_np)
+    let lp_i: int = text.len
+    x_cmp_rr(text, R10, R9)
+    let jge_id2: int = x_jcc_ph(text, CC_GE)
+    x_movzx_mb_idx(text, RDX, RCX, R10, 0, 0)
+    x_sub_ri(text, RDX, 48)
+    x_cmp_ri(text, RDX, 9)
+    let ja_id3: int = x_jcc_ph(text, CC_A)
+    x_imul_rri(text, RAX, RAX, 10)
+    x_add_rr(text, RAX, RDX)
+    x_inc_r(text, R10)
+    x_jmp_to(text, lp_i)
+    x_patch_here(text, jge_id)
+    x_patch_here(text, jge_id2)
+    x_patch_here(text, ja_id3)
+    x_test_rr(text, R8, R8)
+    let jz_ip: int = x_jcc_ph(text, CC_E)
+    x_neg_r(text, RAX)
+    x_patch_here(text, jz_ip)
+    x_ret(text)
+
+    let k10: int = v3_rdata_add_f64(rdata, 10.0)
+    let k01: int = v3_rdata_add_f64(rdata, 0.1)
+    let f_f: int = text.len
+    rt_table["v3_str_to_f64"] = f_f
+    x_xorpd_rr(text, XMM0, XMM0)
+    v3_movsd_rdata(text, rdata_patches, XMM2, k10)
+    v3_movsd_rdata(text, rdata_patches, XMM3, k01)
+    x_xor_r32r32(text, R8, R8)
+    x_mov_rm(text, R9, RCX, -8)
+    x_xor_r32r32(text, R10, R10)
+    x_cmp_rr(text, R10, R9)
+    let jge_fd0: int = x_jcc_ph(text, CC_GE)
+    x_movzx_mb_idx(text, RDX, RCX, R10, 0, 0)
+    x_cmp_ri(text, RDX, 45)
+    let jne_fn: int = x_jcc_ph(text, CC_NE)
+    x_mov_ri64(text, R8, 1)
+    x_inc_r(text, R10)
+    x_patch_here(text, jne_fn)
+    let lp_fi: int = text.len
+    x_cmp_rr(text, R10, R9)
+    let jge_fd1: int = x_jcc_ph(text, CC_GE)
+    x_movzx_mb_idx(text, RDX, RCX, R10, 0, 0)
+    x_cmp_ri(text, RDX, 46)
+    let je_dot: int = x_jcc_ph(text, CC_E)
+    x_cmp_ri(text, RDX, 101)
+    let je_exp1: int = x_jcc_ph(text, CC_E)
+    x_cmp_ri(text, RDX, 69)
+    let je_exp2: int = x_jcc_ph(text, CC_E)
+    x_sub_ri(text, RDX, 48)
+    x_cmp_ri(text, RDX, 9)
+    let ja_fd2: int = x_jcc_ph(text, CC_A)
+    x_mulsd_rr(text, XMM0, XMM2)
+    x_cvtsi2sd_xr(text, XMM1, RDX)
+    x_addsd_rr(text, XMM0, XMM1)
+    x_inc_r(text, R10)
+    x_jmp_to(text, lp_fi)
+    x_patch_here(text, je_dot)
+    x_inc_r(text, R10)
+    x_movsd_rr(text, XMM4, XMM3)
+    let lp_ff: int = text.len
+    x_cmp_rr(text, R10, R9)
+    let jge_fd3: int = x_jcc_ph(text, CC_GE)
+    x_movzx_mb_idx(text, RDX, RCX, R10, 0, 0)
+    x_cmp_ri(text, RDX, 101)
+    let je_exp3: int = x_jcc_ph(text, CC_E)
+    x_cmp_ri(text, RDX, 69)
+    let je_exp4: int = x_jcc_ph(text, CC_E)
+    x_sub_ri(text, RDX, 48)
+    x_cmp_ri(text, RDX, 9)
+    let ja_fd4: int = x_jcc_ph(text, CC_A)
+    x_cvtsi2sd_xr(text, XMM1, RDX)
+    x_mulsd_rr(text, XMM1, XMM4)
+    x_addsd_rr(text, XMM0, XMM1)
+    x_mulsd_rr(text, XMM4, XMM3)
+    x_inc_r(text, R10)
+    x_jmp_to(text, lp_ff)
+    x_patch_here(text, je_exp1)
+    x_patch_here(text, je_exp2)
+    x_patch_here(text, je_exp3)
+    x_patch_here(text, je_exp4)
+    x_inc_r(text, R10)
+    x_xor_r32r32(text, R11, R11)
+    x_cmp_rr(text, R10, R9)
+    let jge_fd5: int = x_jcc_ph(text, CC_GE)
+    x_movzx_mb_idx(text, RDX, RCX, R10, 0, 0)
+    x_cmp_ri(text, RDX, 45)
+    let jne_en: int = x_jcc_ph(text, CC_NE)
+    x_mov_ri64(text, R11, 1)
+    x_inc_r(text, R10)
+    let jmp_el: int = x_jmp_ph(text)
+    x_patch_here(text, jne_en)
+    x_cmp_ri(text, RDX, 43)
+    let jne_ep: int = x_jcc_ph(text, CC_NE)
+    x_inc_r(text, R10)
+    x_patch_here(text, jne_ep)
+    x_patch_here(text, jmp_el)
+    x_xor_r32r32(text, RAX, RAX)
+    let lp_fe: int = text.len
+    x_cmp_rr(text, R10, R9)
+    let jge_fed: int = x_jcc_ph(text, CC_GE)
+    x_movzx_mb_idx(text, RDX, RCX, R10, 0, 0)
+    x_sub_ri(text, RDX, 48)
+    x_cmp_ri(text, RDX, 9)
+    let ja_fed2: int = x_jcc_ph(text, CC_A)
+    x_imul_rri(text, RAX, RAX, 10)
+    x_add_rr(text, RAX, RDX)
+    x_inc_r(text, R10)
+    x_jmp_to(text, lp_fe)
+    x_patch_here(text, jge_fed)
+    x_patch_here(text, ja_fed2)
+    let lp_ep: int = text.len
+    x_test_rr(text, RAX, RAX)
+    let jz_epd: int = x_jcc_ph(text, CC_E)
+    x_test_rr(text, R11, R11)
+    let jnz_ediv: int = x_jcc_ph(text, CC_NE)
+    x_mulsd_rr(text, XMM0, XMM2)
+    let jmp_edec: int = x_jmp_ph(text)
+    x_patch_here(text, jnz_ediv)
+    x_mulsd_rr(text, XMM0, XMM3)
+    x_patch_here(text, jmp_edec)
+    x_dec_r(text, RAX)
+    x_jmp_to(text, lp_ep)
+
+    x_patch_here(text, jge_fd0)
+    x_patch_here(text, jge_fd1)
+    x_patch_here(text, ja_fd2)
+    x_patch_here(text, jge_fd3)
+    x_patch_here(text, ja_fd4)
+    x_patch_here(text, jge_fd5)
+    x_patch_here(text, jz_epd)
+    x_test_rr(text, R8, R8)
+    let jz_fpos: int = x_jcc_ph(text, CC_E)
+    x_xorpd_rr(text, XMM1, XMM1)
+    x_subsd_rr(text, XMM1, XMM0)
+    x_movsd_rr(text, XMM0, XMM1)
+    x_patch_here(text, jz_fpos)
+    x_ret(text)
+    return f_i
+
+// ===================================================================
+// 9. PAR_FOR NATIF WIN32 WORK-STEALING (CreateThread + lock xadd !)
+// ===================================================================
+
+fn v3_emit_rt_par_for(text: ByteBuf, iat_patches, pdata_entries, rt_table) -> int:
+    let f_w: int = text.len
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_wb: int = text.len - f_w
+    x_push(text, R12)
+    let p_w12: int = text.len - f_w
+    x_push(text, R13)
+    let p_w13: int = text.len - f_w
+    x_push(text, R15)
+    let p_w15: int = text.len - f_w
+    x_sub_ri(text, RSP, 32)
+    let pr_w: int = text.len - f_w
+
+    x_mov_rr(text, RBX, RCX)
+    x_mov_rm(text, R12, RBX, 40)
+    x_mov_rm(text, R13, RBX, 48)
+    x_mov_rm(text, R15, RBX, 56)
+
+    let lp_steal: int = text.len
+    x_mov_rm(text, RAX, RBX, 16)
+    x_lock_xadd_mr(text, RBX, 0, RAX)
+    x_mov_rm(text, RDX, RBX, 8)
+    x_cmp_rr(text, RAX, RDX)
+    let jge_wdone: int = x_jcc_ph(text, CC_GE)
+    x_mov_rm(text, R8, RBX, 16)
+    x_lea_rm_idx(text, R9, RAX, R8, 0, 0)
+    x_cmp_rr(text, R9, RDX)
+    x_cmovcc_rr(text, CC_G, R9, RDX)
+    x_mov_rr(text, RCX, RAX)
+    x_mov_rr(text, RDX, R9)
+    x_mov_rm(text, R8, RBX, 32)
+    x_mov_rm(text, RAX, RBX, 24)
+    x_call_r(text, RAX)
+    x_jmp_to(text, lp_steal)
+
+    x_patch_here(text, jge_wdone)
+    x_xor_r32r32(text, RAX, RAX)
+    x_lea_rm(text, RSP, RBP, -32)
+    x_pop(text, R15)
+    x_pop(text, R13)
+    x_pop(text, R12)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, f_w, text.len, pr_w, 32, true, [[p_wb, RBX], [p_w12, R12], [p_w13, R13], [p_w15, R15]])
+
+    let f_p: int = text.len
+    rt_table["v3_par_for"] = f_p
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_pb: int = text.len - f_p
+    x_push(text, RSI)
+    let p_ps: int = text.len - f_p
+    x_push(text, RDI)
+    let p_pd: int = text.len - f_p
+    x_sub_ri(text, RSP, 200)
+    let pr_p: int = text.len - f_p
+
+    x_cmp_rr(text, RCX, RDX)
+    let jge_pdone: int = x_jcc_ph(text, CC_GE)
+
+    x_mov_rr(text, RAX, RDX)
+    x_sub_rr(text, RAX, RCX)
+    x_shr_ri(text, RAX, 6)
+    x_cmp_ri(text, RAX, 1)
+    let jge_ck: int = x_jcc_ph(text, CC_GE)
+    x_mov_ri64(text, RAX, 1)
+    x_patch_here(text, jge_ck)
+
+    x_lea_rm(text, RBX, RSP, 48)
+    x_mov_mr(text, RBX, 0, RCX)
+    x_mov_mr(text, RBX, 8, RDX)
+    x_mov_mr(text, RBX, 16, RAX)
+    x_mov_mr(text, RBX, 24, R8)
+    x_mov_mr(text, RBX, 32, R9)
+    x_mov_mr(text, RBX, 40, R12)
+    x_mov_mr(text, RBX, 48, R13)
+    x_mov_mr(text, RBX, 56, R15)
+
+    x_lea_rm(text, RDI, RSP, 112)
+    x_xor_r32r32(text, RSI, RSI)
+    let lp_spw: int = text.len
+    x_cmp_ri(text, RSI, 7)
+    let jge_spwd: int = x_jcc_ph(text, CC_GE)
+    x_xor_r32r32(text, RCX, RCX)
+    x_xor_r32r32(text, RDX, RDX)
+    let lp_w: int = x_lea_rip(text, R8, 0)
+    bb_patch_u32(text, lp_w + 3, f_w - (lp_w + 7))
+    x_mov_rr(text, R9, RBX)
+    x_mov_mi32(text, RSP, 32, 0)
+    x_mov_mi32(text, RSP, 40, 0)
+    v3_call_iat(text, iat_patches, "iat_createthread")
+    x_mov_mr_idx(text, RDI, RSI, 3, 0, RAX)
+    x_inc_r(text, RSI)
+    x_jmp_to(text, lp_spw)
+    x_patch_here(text, jge_spwd)
+
+    x_mov_rr(text, RCX, RBX)
+    x_call_rel32(text, f_w - (text.len + 5))
+
+    x_mov_ri64(text, RCX, 7)
+    x_mov_rr(text, RDX, RDI)
+    x_mov_ri64(text, R8, 1)
+    x_mov_ri64(text, R9, 4294967295)
+    v3_call_iat(text, iat_patches, "iat_waitmulti")
+
+    x_xor_r32r32(text, RSI, RSI)
+    let lp_cls: int = text.len
+    x_cmp_ri(text, RSI, 7)
+    let jge_clsd: int = x_jcc_ph(text, CC_GE)
+    x_mov_rm_idx(text, RCX, RDI, RSI, 3, 0)
+    v3_call_iat(text, iat_patches, "iat_closehandle")
+    x_inc_r(text, RSI)
+    x_jmp_to(text, lp_cls)
+    x_patch_here(text, jge_clsd)
+
+    x_patch_here(text, jge_pdone)
+    x_lea_rm(text, RSP, RBP, -24)
+    x_pop(text, RDI)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, f_p, text.len, pr_p, 200, true, [[p_pb, RBX], [p_ps, RSI], [p_pd, RDI]])
+    return f_p
+
+fn v3_emit_rt_pgo_dump(text: ByteBuf, rdata: ByteBuf, rdata_patches, iat_patches, pdata_entries, rt_table, mono_cnt: int) -> int:
+    rt_table["pgo_mono_cnt"] = mono_cnt
+    let ppath_off: int = v3_rdata_add_cstr(rdata, "gran_pgo.prof")
+    let fn_start: int = text.len
+    rt_table["v3_pgo_dump"] = fn_start
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_b: int = text.len - fn_start
+    x_sub_ri(text, RSP, 72)
+    let pr: int = text.len - fn_start
+    v3_lea_rdata(text, rdata_patches, RCX, ppath_off)
+    x_mov_ri64(text, RDX, 1073741824)
+    x_xor_r32r32(text, R8, R8)
+    x_xor_r32r32(text, R9, R9)
+    x_mov_mi32(text, RSP, 32, 2)
+    x_mov_mi32(text, RSP, 40, 128)
+    x_mov_mi32(text, RSP, 48, 0)
+    v3_call_iat(text, iat_patches, "iat_createfile")
+    x_mov_rr(text, RBX, RAX)
+    x_cmp_ri(text, RBX, -1)
+    let je_pe: int = x_jcc_ph(text, CC_E)
+    x_mov_rr(text, RCX, RBX)
+    x_mov_rm(text, RDX, R15, 96)
+    x_mov_ri64(text, R8, mono_cnt * 8)
+    x_lea_rm(text, R9, RSP, 56)
+    x_mov_mi32(text, RSP, 32, 0)
+    v3_call_iat(text, iat_patches, "iat_write")
+    x_mov_rr(text, RCX, RBX)
+    v3_call_iat(text, iat_patches, "iat_closehandle")
+    x_patch_here(text, je_pe)
+    x_lea_rm(text, RSP, RBP, -8)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, fn_start, text.len, pr, 72, true, [[p_b, RBX]])
+    return fn_start

@@ -1010,7 +1010,9 @@ fn p_parse_primary(p: V3Parser) -> int:
         while p_kind(p) != TK_RBRACK and p_kind(p) != TK_EOF:
             tmp[cnt] = p_parse_expr(p)
             cnt += 1
-            if p_kind(p) == TK_COMMA: p.cur = p.cur + 1
+            if p_kind(p) == TK_COMMA:
+                p.cur = p.cur + 1
+                if p_kind(p) == TK_RBRACK: break
             else: break
         if p_kind(p) == TK_RBRACK: p.cur = p.cur + 1
         let st: int = v3_ast_commit_list(p.ast, tmp, cnt)
@@ -1026,7 +1028,9 @@ fn p_parse_primary(p: V3Parser) -> int:
             tmp[cnt * 2] = ke
             tmp[cnt * 2 + 1] = ve
             cnt += 1
-            if p_kind(p) == TK_COMMA: p.cur = p.cur + 1
+            if p_kind(p) == TK_COMMA:
+                p.cur = p.cur + 1
+                if p_kind(p) == TK_RBRACE: break
             else: break
         if p_kind(p) == TK_RBRACE: p.cur = p.cur + 1
         let st: int = v3_ast_commit_list(p.ast, tmp, cnt * 2)

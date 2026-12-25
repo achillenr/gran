@@ -617,6 +617,24 @@ fn x_jmp_r(b: ByteBuf, reg: int) -> int:
     bb_u8(b, x_modrm(3, 4, reg))
     return 0
 
+fn x_call_r(b: ByteBuf, reg: int) -> int:
+    x_rex_rb(b, 0, 0, reg)
+    bb_u8(b, 255) // FF /2
+    bb_u8(b, x_modrm(3, 2, reg))
+    return 0
+
+fn x_lock_xadd_mr(b: ByteBuf, base: int, disp: int, reg: int) -> int:
+    bb_u8(b, 240) // LOCK prefix 0xF0
+    x_rex_rb(b, 1, reg, base)
+    bb_u8(b, 15)
+    bb_u8(b, 193) // 0F C1 /r
+    return x_mem(b, reg, base, disp)
+
+fn x_inc_m64(b: ByteBuf, base: int, disp: int) -> int:
+    x_rex_rb(b, 1, 0, base)
+    bb_u8(b, 255) // FF /0
+    return x_mem(b, 0, base, disp)
+
 fn x_rep_stosb(b: ByteBuf) -> int:
     bb_u8(b, 243)
     bb_u8(b, 170)
@@ -2105,14 +2123,23 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
     if not is_main:
         mono_offs[f.mono_id] = fn_start
 
-    // Detecter frameless leaf IPRA (0 push rbp, 0 sub rsp!)
-    let frameless: bool = (not is_main) and (f.has_calls == 0) and (ra.spill_bytes == 0) and (ra.n_cs_xm == 0)
+    // Detecter frameless leaf IPRA (0 push rbp, 0 sub rsp!) -- desactive si > 6 params (args pile!)
+    let frameless: bool = (not is_main) and (f.has_calls == 0) and (ra.spill_bytes == 0) and (ra.n_cs_xm == 0) and (f.param_count <= 6)
     let pushed_meta = []
     let xm_meta = []
     let mut frame_size: int = 0
     let mut spill_base: int = 0
     let mut alloc_end: int = 0
     let mut prolog_sz: int = 0
+    // Calculer l'espace max pour appels a > 6 arguments GP (IPRA ou Win64)
+    let mut max_call_extra: int = 0
+    let mut ci_ex: int = 0
+    while ci_ex < f.icount:
+        if f.op[ci_ex] == IR_CALL and f.b[ci_ex] > 4:
+            let ex_n: int = f.b[ci_ex] - 4
+            if ex_n > max_call_extra: max_call_extra = ex_n
+        ci_ex += 1
+    let shadow_sz: int = 32 + max_call_extra * 8
 
     if frameless:
         let mut gi: int = 0
@@ -2131,16 +2158,15 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
             pushed_meta.add([text.len - fn_start, ra.used_cs_gp[gi]])
             gi += 1
         spill_base = ra.n_cs_gp * 8
-        let shadow: int = 32
         let xm_bytes: int = ra.n_cs_xm * 16
-        frame_size = shadow + xm_bytes + ra.spill_bytes + 16
+        frame_size = shadow_sz + xm_bytes + ra.spill_bytes + 16
         let par: int = ((ra.n_cs_gp * 8) + frame_size) & 15
         if par != 0: frame_size += (16 - par)
         x_sub_ri(text, RSP, frame_size)
         alloc_end = text.len - fn_start
         let mut xi: int = 0
         while xi < ra.n_cs_xm:
-            let xoff: int = 32 + (xi * 16)
+            let xoff: int = shadow_sz + (xi * 16)
             x_movapd_mx(text, RSP, xoff, ra.used_cs_xm[xi])
             xm_meta.add([text.len - fn_start, ra.used_cs_xm[xi], xoff])
             xi += 1
@@ -2155,17 +2181,28 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
         x_mov_rr(text, R12, RAX)
         v3_call_iat(text, iat_patches, "iat_getheap")
         x_mov_rr(text, R13, RAX)
-        if rt_table["v3_slab_alloc"] != null or rt_table["v3_init_args"] != null:
+        if rt_table["v3_slab_alloc"] != null or rt_table["v3_init_args"] != null or rt_table["v3_pgo_dump"] != null:
             x_mov_rr(text, RCX, R13)
             x_mov_ri64(text, RDX, 8) // HEAP_ZERO_MEMORY
             x_mov_ri64(text, R8, 256)
             v3_call_iat(text, iat_patches, "iat_heapalloc")
             x_mov_rr(text, R15, RAX)
+        if rt_table["v3_pgo_dump"] != null:
+            let pgo_n: int = rt_table["pgo_mono_cnt"]
+            x_mov_rr(text, RCX, R13)
+            x_mov_ri64(text, RDX, 8)
+            x_mov_ri64(text, R8, (pgo_n + 2) * 8)
+            v3_call_iat(text, iat_patches, "iat_heapalloc")
+            x_mov_mr(text, R15, 96, RAX)
         if rt_table["v3_init_args"] != null:
             let ia_off: int = rt_table["v3_init_args"]
             x_call_rel32(text, ia_off - (text.len + 5))
+    elif rt_table["v3_pgo_dump"] != null and f.mono_id >= 0:
+        // Instrumentation PGO legere (--pgo-gen) : 2 instructions par entree de fonction !
+        x_mov_rm(text, RAX, R15, 96)
+        x_inc_m64(text, RAX, f.mono_id * 8)
 
-    // Recevoir les parametres IPRA (GP: RCX,RDX,R8,R9,R10,R11 ; XMM: XMM0..XMM5) sans cycle !
+    // Recevoir les parametres IPRA (GP 0..5: RCX..R11, GP >=6: [RBP+16+32+(gpi-6)*8] ; XMM: XMM0..XMM5) sans cycle !
     if f.param_count > 0:
         let in_gp: i64[] = i64_buf(6)
         in_gp[0] = RCX
@@ -2174,10 +2211,10 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
         in_gp[3] = R9
         in_gp[4] = R10
         in_gp[5] = R11
-        let p_src: i64[] = i64_buf(16)
-        let p_dst: i64[] = i64_buf(16)
-        let p_isx: i64[] = i64_buf(16)
-        let p_done: i64[] = i64_buf(16)
+        let p_src: i64[] = i64_buf(24)
+        let p_dst: i64[] = i64_buf(24)
+        let p_isx: i64[] = i64_buf(24)
+        let p_done: i64[] = i64_buf(24)
         let mut gp_i: int = 0
         let mut xm_i: int = 0
         let mut pi: int = 0
@@ -2188,27 +2225,34 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
                 p_isx[pi] = 1
                 xm_i += 1
             else:
-                p_src[pi] = in_gp[gp_i]
+                if gp_i < 6:
+                    p_src[pi] = in_gp[gp_i]
+                else:
+                    p_src[pi] = -(48 + (gp_i - 6) * 8) // stack [RBP + 48 + (gp_i-6)*8]
                 p_isx[pi] = 0
                 gp_i += 1
             p_dst[pi] = ra.loc[pv]
-            if p_dst[pi] == p_src[pi]: p_done[pi] = 1
+            if p_src[pi] >= 0 and p_dst[pi] == p_src[pi]: p_done[pi] = 1
             pi += 1
-        // Resoudre les moves sans clobber (d'abord ceux dont dst n'est pas un src non-lu)
-        let mut rem: int = f.param_count
+        let mut rem: int = 0
+        pi = 0
+        while pi < f.param_count:
+            if p_done[pi] == 0: rem += 1
+            pi += 1
+        // Resoudre les moves reg->reg sans clobber puis charger les params pile (>6)!
         let mut guard: int = 0
-        while rem > 0 and guard < 20:
+        while rem > 0 and guard < 32:
             guard += 1
             let mut moved: int = 0
             pi = 0
             while pi < f.param_count:
-                if p_done[pi] == 0:
+                if p_done[pi] == 0 and p_src[pi] >= 0:
                     let dreg: int = p_dst[pi]
                     let mut blocked: bool = false
                     if dreg >= 0:
                         let mut pj: int = 0
                         while pj < f.param_count:
-                            if pj != pi and p_done[pj] == 0 and p_isx[pj] == p_isx[pi] and p_src[pj] == dreg:
+                            if pj != pi and p_done[pj] == 0 and p_src[pj] >= 0 and p_isx[pj] == p_isx[pi] and p_src[pj] == dreg:
                                 blocked = true
                                 break
                             pj += 1
@@ -2220,18 +2264,31 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
                         moved = 1
                 pi += 1
             if moved == 0:
-                // Casser un cycle via scratch RAX ou XMM0 !
+                // D'abord verifier s'il reste un param reg en cycle
+                let mut broke: int = 0
                 pi = 0
                 while pi < f.param_count:
-                    if p_done[pi] == 0:
+                    if p_done[pi] == 0 and p_src[pi] >= 0:
                         if p_isx[pi] == 1:
                             x_movsd_rr(text, XMM1, p_src[pi])
                             p_src[pi] = XMM1
                         else:
                             x_mov_rr(text, RAX, p_src[pi])
                             p_src[pi] = RAX
+                        broke = 1
                         break
                     pi += 1
+                if broke == 0:
+                    // Plus de params reg -> charger les params pile (gpi >= 6) depuis [RBP + off]
+                    pi = 0
+                    while pi < f.param_count:
+                        if p_done[pi] == 0 and p_src[pi] < 0:
+                            x_mov_rm(text, RAX, RBP, -p_src[pi])
+                            x_store_v_gp(text, ra, f.param_vregs[pi], RAX, spill_base)
+                            p_done[pi] = 1
+                            rem -= 1
+                        pi += 1
+                    break
 
     // Table de labels + patches intra-fonction
     let lbl_offs: i64[] = i64_buf(f.label_count + 1)
@@ -3072,6 +3129,73 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
                         if gd_o < 0: gd_o = RAX
                         x_mov_rm(text, gd_o, ro_g, foff_i)
                         if ra.loc[d] < 0: x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_CHR:
+                    x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
+                    let ch_o: int = rt_table["v3_chr"]
+                    x_call_rel32(text, ch_o - (text.len + 5))
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_STR_GET_CH:
+                    v3_load_rt_gp(text, ra, f, a, 2, spill_base)
+                    let sg_o: int = rt_table["v3_str_get_ch"]
+                    x_call_rel32(text, sg_o - (text.len + 5))
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_STR_TO_I64:
+                    x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
+                    let s2i_o: int = rt_table["v3_str_to_i64"]
+                    x_call_rel32(text, s2i_o - (text.len + 5))
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_STR_TO_F64:
+                    x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
+                    let s2f_o: int = rt_table["v3_str_to_f64"]
+                    x_call_rel32(text, s2f_o - (text.len + 5))
+                    x_store_v_xm(text, ra, d, XMM0, spill_base)
+                elif cid == BI_ABS_I:
+                    // Branchless abs(x) : cqo; xor rax, rdx; sub rax, rdx !
+                    x_load_v_gp(text, ra, f.call_args[a], RAX, spill_base)
+                    x_cqo(text)
+                    x_xor_rr(text, RAX, RDX)
+                    x_sub_rr(text, RAX, RDX)
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_MIN_I or cid == BI_MAX_I:
+                    // Branchless min/max via cmovl/cmovg !
+                    x_load_v_gp(text, ra, f.call_args[a], RAX, spill_base)
+                    x_load_v_gp(text, ra, f.call_args[a + 1], R11, spill_base)
+                    x_cmp_rr(text, R11, RAX)
+                    if cid == BI_MIN_I: x_cmovcc_rr(text, CC_L, RAX, R11)
+                    else: x_cmovcc_rr(text, CC_G, RAX, R11)
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_PAR_FOR:
+                    // call_args: [0]=start, [1]=end, [2]=chunk_mono_id (const), [3..b-1]=captured vars!
+                    let n_caps: int = b - 3
+                    let cap_bytes: int = v3_align_up((n_caps + 1) * 8, 16)
+                    let tot_p: int = cap_bytes + 32
+                    x_sub_ri(text, RSP, tot_p)
+                    let mut ci_p: int = 0
+                    while ci_p < n_caps:
+                        let cv_p: int = f.call_args[a + 3 + ci_p]
+                        if ra.is_xmm[cv_p] == 1:
+                            x_load_v_xm(text, ra, cv_p, XMM0, spill_base)
+                            x_movsd_mx(text, RSP, 32 + ci_p * 8, XMM0)
+                        else:
+                            x_load_v_gp(text, ra, cv_p, RAX, spill_base)
+                            x_mov_mr(text, RSP, 32 + ci_p * 8, RAX)
+                        ci_p += 1
+                    // Charger RCX=start, RDX=end, R8=lea chunk_fn, R9=lea [rsp+32]
+                    let sv_p: int = f.call_args[a]
+                    let ev_p: int = f.call_args[a + 1]
+                    let mid_v: int = f.call_args[a + 2]
+                    let chunk_mid: int = v_cival[mid_v]
+                    // Sauver ev_p dans R11 d'abord si besoin
+                    x_load_v_gp(text, ra, ev_p, R11, spill_base)
+                    x_load_v_gp(text, ra, sv_p, RCX, spill_base)
+                    x_mov_rr(text, RDX, R11)
+                    // R8 = RIP-relative address of chunk_fn (patch via mono_patches avec tag neg!)
+                    let lp_fn: int = x_lea_rip(text, R8, 0)
+                    mono_patches.add([-(lp_fn + 3), chunk_mid])
+                    x_lea_rm(text, R9, RSP, 32)
+                    let pf_o: int = rt_table["v3_par_for"]
+                    x_call_rel32(text, pf_o - (text.len + 5))
+                    x_add_ri(text, RSP, tot_p)
                 elif cid == BI_OBJ_SET:
                     let ov_s: int = f.call_args[a]
                     let off_vs: int = f.call_args[a + 1]
@@ -3104,11 +3228,11 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
                 out_gp[3] = R9
                 out_gp[4] = R10
                 out_gp[5] = R11
-                let c_v: i64[] = i64_buf(16)
-                let c_src: i64[] = i64_buf(16)
-                let c_dst: i64[] = i64_buf(16)
-                let c_isx: i64[] = i64_buf(16)
-                let c_done: i64[] = i64_buf(16)
+                let c_v: i64[] = i64_buf(24)
+                let c_src: i64[] = i64_buf(24)
+                let c_dst: i64[] = i64_buf(24)
+                let c_isx: i64[] = i64_buf(24)
+                let c_done: i64[] = i64_buf(24)
                 let mut gpi: int = 0
                 let mut xmi: int = 0
                 let mut ai: int = 0
@@ -3132,7 +3256,8 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
                             xmi += 1
                         else:
                             c_isx[ai] = 0
-                            c_dst[ai] = out_gp[gpi]
+                            if gpi < 6: c_dst[ai] = out_gp[gpi]
+                            else: c_dst[ai] = -(32 + (gpi - 6) * 8) // stack [rsp + 32 + (gpi-6)*8]
                             gpi += 1
                     if c_src[ai] >= 0 and c_src[ai] == c_dst[ai]:
                         c_done[ai] = 1
@@ -3201,6 +3326,11 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
                 if ra.is_xmm[a] == 1: x_load_v_xm(text, ra, a, XMM0, spill_base)
                 else: x_load_v_gp(text, ra, a, RAX, spill_base)
             if is_main:
+                if rt_table["v3_pgo_dump"] != null:
+                    x_mov_rr(text, RBX, RAX)
+                    let pd_o: int = rt_table["v3_pgo_dump"]
+                    x_call_rel32(text, pd_o - (text.len + 5))
+                    x_mov_rr(text, RAX, RBX)
                 if a >= 0: x_mov_rr(text, RCX, RAX)
                 else: x_xor_r32r32(text, RCX, RCX)
                 v3_call_iat(text, iat_patches, "iat_exit")
@@ -3226,6 +3356,9 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
         epi += 1
 
     if is_main:
+        if rt_table["v3_pgo_dump"] != null:
+            let pd_o2: int = rt_table["v3_pgo_dump"]
+            x_call_rel32(text, pd_o2 - (text.len + 5))
         x_xor_r32r32(text, RCX, RCX)
         v3_call_iat(text, iat_patches, "iat_exit")
     elif frameless:
@@ -3237,7 +3370,7 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
     else:
         let mut xi: int = 0
         while xi < ra.n_cs_xm:
-            x_movapd_xm(text, ra.used_cs_xm[xi], RSP, 32 + (xi * 16))
+            x_movapd_xm(text, ra.used_cs_xm[xi], RSP, shadow_sz + (xi * 16))
             xi += 1
         if ra.n_cs_gp == 0:
             x_mov_rr(text, RSP, RBP)

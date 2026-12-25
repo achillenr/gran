@@ -82,6 +82,14 @@ struct V3TypeEnv {
     node_ty: i64[],
     // Escape Analysis par noeud ND_VAR_DECL (0=STACK/SROA, 1=HEAP)
     var_escapes: i64[],
+    // Constantes globales top-level (const RAX = 0, ...) & Enums
+    const_syms: i64[],
+    const_vals: i64[],
+    const_tys: i64[],
+    const_count: int,
+    enum_syms: i64[],
+    enum_nodes: i64[],
+    enum_count: int,
     err_count: int
 }
 
@@ -109,6 +117,8 @@ fn v3_te_new(ast: V3Ast) -> V3TypeEnv:
         i64_buf(2048), 0,
         i64_buf(ncnt),
         i64_buf(ncnt),
+        i64_buf(512), i64_buf(512), i64_buf(512), 0,
+        i64_buf(64), i64_buf(64), 0,
         0
     )
     // Enregistrer les 16 slots primitifs (0..15)
@@ -129,6 +139,29 @@ fn v3_te_new(ast: V3Ast) -> V3TypeEnv:
     v3_ty_add(te, TYK_PRIM, 0, 1, 0, 0)        // 14 reserved
     v3_ty_add(te, TYK_PRIM, 0, 1, 0, 0)        // 15 reserved
     return te
+
+fn v3_find_const_by_sym(te: V3TypeEnv, sym: int) -> int:
+    let mut i: int = 0
+    while i < te.const_count:
+        if te.const_syms[i] == sym: return i
+        i += 1
+    return -1
+
+fn v3_find_enum_val(te: V3TypeEnv, esym: int, msym: int) -> int:
+    let ast: V3Ast = te.ast
+    let mut i: int = 0
+    while i < te.enum_count:
+        if te.enum_syms[i] == esym:
+            let nd: int = te.enum_nodes[i]
+            let st: int = ast.nb[nd]
+            let cnt: int = ast.nc[nd]
+            let mut j: int = 0
+            while j < cnt:
+                if ast.list_pool[st + j * 2] == msym:
+                    return ast.list_pool[st + j * 2 + 1]
+                j += 1
+        i += 1
+    return -999999999
 
 fn v3_ty_make_option(te: V3TypeEnv, inner: int) -> int:
     let mut i: int = 16
@@ -281,6 +314,12 @@ fn v3_layout_struct(te: V3TypeEnv, sidx: int) -> int:
         let fty: int = te.sf_ty[fi]
         let mut fal: int = te.ty_align[fty]
         let mut fsz: int = te.ty_size[fty]
+        if fty >= 16 and te.ty_kind[fty] == TYK_STRUCT:
+            fal = 8
+            fsz = 8
+        elif fty == TY_STR:
+            fal = 8
+            fsz = 8
         if fal < 1: fal = 1
         if fsz < 1: fsz = 8
         off = v3_align_up(off, fal)
@@ -339,6 +378,8 @@ fn v3_infer_expr(te: V3TypeEnv, nd: int, var_syms: i64[], var_tys: i64[], vcnt: 
         let sym: int = ast.na[nd]
         if v3_sym_is(ast.syms, sym, "args"):
             ty = v3_ty_make_list(te, TY_STR)
+        elif v3_sym_is(ast.syms, sym, "None"):
+            ty = v3_ty_make_option(te, TY_I64)
         else:
             let mut i: int = vcnt - 1
             while i >= 0:
@@ -346,6 +387,9 @@ fn v3_infer_expr(te: V3TypeEnv, nd: int, var_syms: i64[], var_tys: i64[], vcnt: 
                     ty = var_tys[i]
                     break
                 i -= 1
+            if ty == TY_UNK:
+                let ci: int = v3_find_const_by_sym(te, sym)
+                if ci >= 0: ty = te.const_tys[ci]
     elif k == ND_UNOP:
         let op: int = ast.na[nd]
         let ot: int = v3_infer_expr(te, ast.nb[nd], var_syms, var_tys, vcnt)
@@ -366,7 +410,8 @@ fn v3_infer_expr(te: V3TypeEnv, nd: int, var_syms: i64[], var_tys: i64[], vcnt: 
     elif k == ND_INDEX:
         let tt: int = v3_infer_expr(te, ast.na[nd], var_syms, var_tys, vcnt)
         v3_infer_expr(te, ast.nb[nd], var_syms, var_tys, vcnt)
-        if tt == TY_BYTES or tt == TY_STR: ty = TY_I64
+        if tt == TY_BYTES: ty = TY_I64
+        elif tt == TY_STR: ty = TY_STR
         elif tt == TY_I64BUF: ty = TY_I64
         elif tt == TY_F64BUF: ty = TY_F64
         elif tt >= 16 and (te.ty_kind[tt] == TYK_SLICE or te.ty_kind[tt] == TYK_LIST): ty = te.ty_a[tt]
@@ -421,7 +466,7 @@ fn v3_infer_expr(te: V3TypeEnv, nd: int, var_syms: i64[], var_tys: i64[], vcnt: 
         if ast.nk[cal] == ND_IDENT:
             let csym: int = ast.na[cal]
             let st: V3SymTab = ast.syms
-            if v3_sym_is(st, csym, "int") or v3_sym_is(st, csym, "ord") or v3_sym_is(st, csym, "get_ticks") or v3_sym_is(st, csym, "file_write_bytes") or v3_sym_is(st, csym, "file_remove"):
+            if v3_sym_is(st, csym, "int") or v3_sym_is(st, csym, "ord") or v3_sym_is(st, csym, "abs") or v3_sym_is(st, csym, "min") or v3_sym_is(st, csym, "max") or v3_sym_is(st, csym, "get_ticks") or v3_sym_is(st, csym, "file_write_bytes") or v3_sym_is(st, csym, "file_remove"):
                 ty = TY_I64
             elif v3_sym_is(st, csym, "file_exists"):
                 ty = TY_BOOL
@@ -465,10 +510,19 @@ fn v3_infer_expr(te: V3TypeEnv, nd: int, var_syms: i64[], var_tys: i64[], vcnt: 
             else:
                 ty = v3_ty_add(te, TYK_LIST, 24, 8, TY_UNK, 0)
     elif k == ND_DICT_LIT:
+        let dcnt: int = ast.nb[nd]
+        let mut v_ty: int = TY_UNK
+        let mut di: int = 0
+        while di < dcnt:
+            v3_infer_expr(te, ast.list_pool[ast.na[nd] + di * 2], var_syms, var_tys, vcnt)
+            let vt: int = v3_infer_expr(te, ast.list_pool[ast.na[nd] + di * 2 + 1], var_syms, var_tys, vcnt)
+            if v_ty == TY_UNK and vt != TY_UNK: v_ty = vt
+            di += 1
         if te.node_ty[nd] >= 16 and te.ty_kind[te.node_ty[nd]] == TYK_DICT:
             ty = te.node_ty[nd]
+            if te.ty_b[ty] == TY_UNK and v_ty != TY_UNK: te.ty_b[ty] = v_ty
         else:
-            ty = v3_ty_add(te, TYK_DICT, 48, 8, TY_STR, TY_UNK)
+            ty = v3_ty_add(te, TYK_DICT, 48, 8, TY_STR, v_ty)
 
     te.node_ty[nd] = ty
     return ty
@@ -545,6 +599,41 @@ fn v3_infer_stmts(te: V3TypeEnv, start: int, cnt: int, var_syms: i64[], var_tys:
             let bblk: int = ast.nc[st]
             v3_infer_stmts(te, ast.na[bblk], ast.nb[bblk], var_syms, var_tys, vcnt_box, ret_box)
             vcnt_box[0] = sv3
+        elif k == ND_FOR_IN:
+            let it_ty: int = v3_infer_expr(te, ast.nc[st], var_syms, var_tys, vcnt_box[0])
+            let mut el_ty: int = TY_I64
+            if it_ty == TY_F64BUF: el_ty = TY_F64
+            elif it_ty >= 16 and te.ty_kind[it_ty] == TYK_LIST and te.ty_a[it_ty] != TY_UNK: el_ty = te.ty_a[it_ty]
+            let sv4: int = vcnt_box[0]
+            var_syms[sv4] = ast.na[st]
+            var_tys[sv4] = el_ty
+            vcnt_box[0] = sv4 + 1
+            let bblk4: int = ast.nd[st]
+            v3_infer_stmts(te, ast.na[bblk4], ast.nb[bblk4], var_syms, var_tys, vcnt_box, ret_box)
+            vcnt_box[0] = sv4
+        elif k == ND_MATCH:
+            let sty_m: int = v3_infer_expr(te, ast.na[st], var_syms, var_tys, vcnt_box[0])
+            let a_st: int = ast.nb[st]
+            let a_cnt: int = ast.nc[st]
+            let mut ai_m: int = 0
+            while ai_m < a_cnt:
+                let arm: int = ast.list_pool[a_st + ai_m]
+                let b_m: int = ast.nd[arm]
+                let sv_m: int = vcnt_box[0]
+                if ast.na[arm] == 2 and ast.nc[arm] >= 0:
+                    var_syms[sv_m] = ast.nc[arm]
+                    let mut p_ty: int = TY_I64
+                    if sty_m >= 16 and te.ty_kind[sty_m] == TYK_OPTION: p_ty = te.ty_a[sty_m]
+                    var_tys[sv_m] = p_ty
+                    vcnt_box[0] = sv_m + 1
+                if b_m >= 0 and ast.nk[b_m] == ND_BLOCK:
+                    v3_infer_stmts(te, ast.na[b_m], ast.nb[b_m], var_syms, var_tys, vcnt_box, ret_box)
+                vcnt_box[0] = sv_m
+                ai_m += 1
+        elif k == ND_DEFER:
+            let dblk: int = ast.na[st]
+            if dblk >= 0 and ast.nk[dblk] == ND_BLOCK:
+                v3_infer_stmts(te, ast.na[dblk], ast.nb[dblk], var_syms, var_tys, vcnt_box, ret_box)
         i += 1
     return 0
 
@@ -646,6 +735,30 @@ fn v3_analyze_program(ast: V3Ast) -> V3TypeEnv:
             te.ext_node[eidx] = st
             te.ext_ret_ty[eidx] = TY_I64
             te.ext_count = eidx + 1
+        elif k == ND_ENUM_DECL:
+            let eni: int = te.enum_count
+            te.enum_syms[eni] = ast.na[st]
+            te.enum_nodes[eni] = st
+            te.enum_count = eni + 1
+        elif k == ND_VAR_DECL:
+            let cid: int = te.const_count
+            let ind: int = ast.nd[st]
+            let mut cv: int = 0
+            let mut cty: int = TY_I64
+            if ind >= 0:
+                if ast.nk[ind] == ND_LIT_INT: cv = ast.na[ind]
+                elif ast.nk[ind] == ND_UNOP and ast.na[ind] == TK_MINUS and ast.nk[ast.nb[ind]] == ND_LIT_INT:
+                    cv = -ast.na[ast.nb[ind]]
+                elif ast.nk[ind] == ND_LIT_BOOL:
+                    cv = ast.na[ind]
+                    cty = TY_BOOL
+                elif ast.nk[ind] == ND_LIT_FLOAT:
+                    cv = ast.na[ind]
+                    cty = TY_F64
+            te.const_syms[cid] = ast.na[st]
+            te.const_vals[cid] = cv
+            te.const_tys[cid] = cty
+            te.const_count = cid + 1
         i += 1
 
     // 2. Resoudre types de champs de structs & calculer layouts sans padding !

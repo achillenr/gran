@@ -1,9 +1,8 @@
 // ===================================================================
 // COMPILER_V3/GRAN_V3_MAIN.GRAN
 // Driver CLI du compilateur natif Gran v3.0 (100% pur machine PE32+)
-// Pipeline complet : Lexer bytes -> AST plat -> Inference/Mono/Escape ->
-// Micro-IR RISC (SROA, Zero-Cost Loops, Range-Fold) -> Linear Scan + IPRA
-// -> x86-64/SSE2/AVX2 pur bytes -> PE32+ (.text, .rdata, .pdata, .idata, .reloc)
+// Supporte : imports recursifs, --release, --avx2, --pgo-gen, --pgo-use,
+// --dump-types, par for (Work-Stealing Win32), auto-hebergement complet !
 // ===================================================================
 
 import "v3_backend_x64.gran"
@@ -45,6 +44,60 @@ fn v3_str_node_to_str(ast: V3Ast, nd: int) -> string:
         s = s + chr(ast.str_pool.data[off + i])
         i += 1
     return s
+
+fn v3_dirname(path: string) -> string:
+    let n: int = path.length()
+    let mut last_sep: int = -1
+    let mut i: int = 0
+    while i < n:
+        let o: int = ord(path[i])
+        if o == 47 or o == 92:
+            last_sep = i
+        i += 1
+    if last_sep < 0: return ""
+    let mut out = ""
+    i = 0
+    while i <= last_sep:
+        out = out + path[i]
+        i += 1
+    return out
+
+// Charge recursivement un fichier et tous ses `import "..."` en un seul ByteBuf contigu (deduplique!)
+fn v3_load_with_imports(path: string, seen, out: ByteBuf) -> int:
+    if seen[path] == true: return 0
+    seen[path] = true
+    if not file_exists(path):
+        print("Erreur : fichier introuvable :", path)
+        return 1
+    let raw: bytes = file_read_bytes(path)
+    let n: int = raw.length()
+    let dir = v3_dirname(path)
+    // Scanner ligne par ligne pour `import "..."` en debut de ligne
+    let mut pos: int = 0
+    while pos < n:
+        let line_st: int = pos
+        while pos < n and raw[pos] != 10:
+            pos += 1
+        let line_end: int = pos
+        if pos < n: pos += 1
+        // Verifier si la ligne commence par `import "` (7 octets: 105 109 112 111 114 116 32 34)
+        let mut is_imp: bool = false
+        if line_end - line_st > 9:
+            if raw[line_st] == 105 and raw[line_st + 1] == 109 and raw[line_st + 2] == 112 and raw[line_st + 3] == 111 and raw[line_st + 4] == 114 and raw[line_st + 5] == 116 and raw[line_st + 6] == 32 and raw[line_st + 7] == 34:
+                is_imp = true
+        if is_imp:
+            let mut q: int = line_st + 8
+            let mut imp_rel = ""
+            while q < line_end and raw[q] != 34:
+                imp_rel = imp_rel + chr(raw[q])
+                q += 1
+            let imp_full = dir + imp_rel
+            let rc: int = v3_load_with_imports(imp_full, seen, out)
+            if rc != 0: return rc
+        else:
+            bb_write_bytes_slice(out, raw, line_st, pos - line_st)
+    bb_u8(out, 10)
+    return 0
 
 fn v3_dump_analysis(te: V3TypeEnv) -> int:
     let ast: V3Ast = te.ast
@@ -94,6 +147,7 @@ fn v3_scan_ir_rt_needs(f: V3IrFn, needs: i64[]) -> int:
     // 0:print_raw 1:print_i64 2:print_f64 3:buf_new 4:buf_fill
     // 5:slab 6:arena 7:str_eq 8:str_from_i 9:str_concat 10:str_concat_n
     // 11:str_replace 12:list 13:list_join 14:str_split 15:dict 16:args 17:file_io
+    // 18:chr 19:str_to_num 20:par_for
     let mut i: int = 0
     while i < f.icount:
         if f.op[i] == IR_CALL:
@@ -152,10 +206,17 @@ fn v3_scan_ir_rt_needs(f: V3IrFn, needs: i64[]) -> int:
                 elif cid == BI_FILE_WRITE or cid == BI_FILE_READ or cid == BI_FILE_REM or cid == BI_FILE_EX:
                     needs[3] = 1
                     needs[17] = 1
+                elif cid == BI_CHR or cid == BI_STR_GET_CH:
+                    needs[5] = 1
+                    needs[18] = 1
+                elif cid == BI_STR_TO_I64 or cid == BI_STR_TO_F64:
+                    needs[19] = 1
+                elif cid == BI_PAR_FOR:
+                    needs[20] = 1
         i += 1
     return 0
 
-fn v3_compile_program(src_bytes: bytes, out_path: string, release_mode: bool, avx2_mode: bool) -> bool:
+fn v3_compile_program(src_bytes: bytes, out_path: string, release_mode: bool, avx2_mode: bool, pgo_gen: bool, pgo_use_path: string) -> bool:
     let lx: V3Lex = v3_tokenize(src_bytes)
     let ast: V3Ast = v3_parse_program(lx)
     if ast.err_count > 0:
@@ -181,12 +242,13 @@ fn v3_compile_program(src_bytes: bytes, out_path: string, release_mode: bool, av
         ext_iat_keys.add(ekey)
         ei += 1
 
-    // 2. Abaissement AST -> Micro-IR RISC pour gran: puis toutes les instances mono atteignables
-    let main_ir: V3IrFn = v3_lower_main_fn(te)
+    // 2. Abaissement AST -> Micro-IR RISC pour gran:, toutes les instances mono, et chunks par for
+    let par_chunks = []
+    let main_ir: V3IrFn = v3_lower_main_fn(te, par_chunks)
     let mono_irs = []
     let mut mi: int = 0
     while mi < te.mono_count:
-        let mir: V3IrFn = v3_lower_mono_fn(te, mi)
+        let mir: V3IrFn = v3_lower_mono_fn(te, mi, par_chunks)
         mono_irs.add(mir)
         mi += 1
 
@@ -197,7 +259,12 @@ fn v3_compile_program(src_bytes: bytes, out_path: string, release_mode: bool, av
     while mi < mono_irs.length():
         v3_scan_ir_rt_needs(mono_irs[mi], needs)
         mi += 1
+    let mut ci_p: int = 0
+    while ci_p < par_chunks.length():
+        v3_scan_ir_rt_needs(par_chunks[ci_p], needs)
+        ci_p += 1
 
+    let total_fns: int = mono_irs.length() + par_chunks.length()
     let text: ByteBuf = bb_new(32768)
     let rdata: ByteBuf = bb_new(8192)
     let rdata_patches = []
@@ -205,13 +272,12 @@ fn v3_compile_program(src_bytes: bytes, out_path: string, release_mode: bool, av
     let iat_patches = []
     let rt_table = {}
     let mono_patches = []
-    let mono_offs: i64[] = i64_buf(te.mono_count + 4)
+    let mono_offs: i64[] = i64_buf(total_fns + 8)
     let mut m0: int = 0
-    while m0 < te.mono_count + 4:
+    while m0 < total_fns + 8:
         mono_offs[m0] = -1
         m0 += 1
 
-    // Saut initial vers entry point main
     let jmp_entry: int = x_jmp_ph(text)
 
     if needs[0] == 1:
@@ -254,43 +320,95 @@ fn v3_compile_program(src_bytes: bytes, out_path: string, release_mode: bool, av
         v3_emit_rt_init_args(text, iat_patches, pdata_entries, rt_table)
     if needs[17] == 1:
         v3_emit_rt_file_io(text, iat_patches, pdata_entries, rt_table)
+    if needs[18] == 1:
+        v3_emit_rt_chr(text, pdata_entries, rt_table)
+    if needs[19] == 1:
+        v3_emit_rt_str_to_num(text, rdata, rdata_patches, rt_table)
+    if needs[20] == 1:
+        v3_emit_rt_par_for(text, iat_patches, pdata_entries, rt_table)
+    if pgo_gen:
+        v3_emit_rt_pgo_dump(text, rdata, rdata_patches, iat_patches, pdata_entries, rt_table, mono_irs.length())
 
-    // 4. Emettre toutes les fonctions monomorphisees (IPRA + Linear Scan + x86-64)
+    // 4. Ordre d'emission PGO (--pgo-use : fonctions chaudes packees en tete de .text pour L1i!)
+    let emit_order: i64[] = i64_buf(mono_irs.length() + 1)
+    let pgo_counts: i64[] = i64_buf(mono_irs.length() + 1)
     mi = 0
     while mi < mono_irs.length():
-        v3_emit_ir_fn(te, mono_irs[mi], text, rdata, rdata_patches, iat_patches, pdata_entries, rt_table, mono_offs, mono_patches, ext_iat_keys)
+        emit_order[mi] = mi
+        mi += 1
+    if pgo_use_path != "" and file_exists(pgo_use_path):
+        let prof: bytes = file_read_bytes(pgo_use_path)
+        let p_n: int = prof.length() >> 3
+        mi = 0
+        while mi < mono_irs.length() and mi < p_n:
+            let bo: int = mi * 8
+            pgo_counts[mi] = prof[bo] | (prof[bo + 1] << 8) | (prof[bo + 2] << 16) | (prof[bo + 3] << 24)
+            mi += 1
+        // Tri decroissant par frequence d'execution (hot-first!)
+        let mut oi: int = 1
+        while oi < mono_irs.length():
+            let km: int = emit_order[oi]
+            let kc: int = pgo_counts[km]
+            let mut oj: int = oi - 1
+            while oj >= 0 and pgo_counts[emit_order[oj]] < kc:
+                emit_order[oj + 1] = emit_order[oj]
+                oj -= 1
+            emit_order[oj + 1] = km
+            oi += 1
+
+    mi = 0
+    while mi < mono_irs.length():
+        v3_emit_ir_fn(te, mono_irs[emit_order[mi]], text, rdata, rdata_patches, iat_patches, pdata_entries, rt_table, mono_offs, mono_patches, ext_iat_keys)
         mi += 1
 
-    // 5. Emettre le point d'entree Win64 `gran:`
+    // Emettre les chunks par for
+    ci_p = 0
+    while ci_p < par_chunks.length():
+        v3_emit_ir_fn(te, par_chunks[ci_p], text, rdata, rdata_patches, iat_patches, pdata_entries, rt_table, mono_offs, mono_patches, ext_iat_keys)
+        ci_p += 1
+
+    // 5. Point d'entree Win64 `gran:`
     x_patch_here(text, jmp_entry)
     v3_emit_ir_fn(te, main_ir, text, rdata, rdata_patches, iat_patches, pdata_entries, rt_table, mono_offs, mono_patches, ext_iat_keys)
 
-    // 6. Patcher tous les appels directs mono avant/mutuellement recursifs
+    // 6. Patcher tous les appels directs & lea RIP-relative (par for chunk_fn!)
     let mut mpi: int = 0
     while mpi < mono_patches.length():
         let mp = mono_patches[mpi]
         let cpos: int = mp[0]
         let cid: int = mp[1]
-        bb_patch_u32(text, cpos + 1, mono_offs[cid] - (cpos + 5))
+        if cpos < 0:
+            let dp: int = -cpos
+            bb_patch_u32(text, dp, mono_offs[cid] - (dp + 4))
+        else:
+            bb_patch_u32(text, cpos + 1, mono_offs[cid] - (cpos + 5))
         mpi += 1
 
     return v3_pe_build(out_path, text, rdata, rdata_patches, pdata_entries, iat_patches, extra_imports)
 
 gran:
     if args.length() < 2:
-        print("Usage: gran_v3 <source.gran> [-o <out.exe>] [--release] [--avx2] [--dump-types]")
+        print("Usage: gran_v3 <source.gran> [-o <out.exe>] [--release] [--avx2] [--pgo-gen] [--pgo-use <prof>] [--dump-types]")
         return 1
     let mut in_file = ""
     let mut out_file = ""
     let mut dump_types: bool = false
     let mut release_mode: bool = false
     let mut avx2_mode: bool = false
+    let mut pgo_gen: bool = false
+    let mut pgo_use = ""
     let mut i: int = 1
     while i < args.length():
         let a = args[i]
         if a == "-o" and i + 1 < args.length():
             out_file = args[i + 1]
             i += 2
+        elif a == "--pgo-use" and i + 1 < args.length():
+            pgo_use = args[i + 1]
+            i += 2
+        elif a == "--pgo-gen":
+            pgo_gen = true
+            i += 1
         elif a == "--dump-types":
             dump_types = true
             i += 1
@@ -311,7 +429,11 @@ gran:
     if not file_exists(in_file):
         print("Erreur : fichier introuvable :", in_file)
         return 1
-    let src_bytes: bytes = file_read_bytes(in_file)
+    let merged: ByteBuf = bb_new(65536)
+    let seen = {}
+    if v3_load_with_imports(in_file, seen, merged) != 0:
+        return 1
+    let src_bytes: bytes = bb_to_exact_bytes(merged)
     if dump_types:
         let lx: V3Lex = v3_tokenize(src_bytes)
         let ast: V3Ast = v3_parse_program(lx)
@@ -319,6 +441,6 @@ gran:
         v3_dump_analysis(te)
         if ast.err_count + te.err_count > 0: return 1
         return 0
-    if not v3_compile_program(src_bytes, out_file, release_mode, avx2_mode):
+    if not v3_compile_program(src_bytes, out_file, release_mode, avx2_mode, pgo_gen, pgo_use):
         return 1
     return 0
