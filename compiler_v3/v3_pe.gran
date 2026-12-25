@@ -90,6 +90,10 @@ fn v3_pe_build_idata(idata_rva: int, iat_patches, extra_imports) -> V3IdataRes:
     v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_createthread", "CreateThread")
     v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_waitobj", "WaitForSingleObject")
     v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_waitmulti", "WaitForMultipleObjects")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_srw_acq", "AcquireSRWLockExclusive")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_srw_rel", "ReleaseSRWLockExclusive")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_cv_sleep", "SleepConditionVariableSRW")
+    v3_pe_add_builtin(used, imp_dlls, imp_keys, imp_syms, seen, "iat_cv_wake", "WakeConditionVariable")
 
     let mut ei: int = 0
     while ei < extra_imports.length():

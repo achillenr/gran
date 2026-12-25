@@ -62,8 +62,28 @@ fn v3_dirname(path: string) -> string:
         i += 1
     return out
 
-// Charge recursivement un fichier et tous ses `import "..."` en un seul ByteBuf contigu (deduplique!)
-fn v3_load_with_imports(path: string, seen, out: ByteBuf) -> int:
+fn v3_rdata_add_str_lit(rdata: ByteBuf, s: string) -> int:
+    let n: int = s.length()
+    let b: bytes = bytes(n)
+    let mut i: int = 0
+    while i < n:
+        b[i] = ord(s[i])
+        i += 1
+    return v3_rdata_add_bytes(rdata, b, 0, n)
+
+fn v3_resolve_mod_path(dir: string, mod_rel: string) -> string:
+    let p1 = dir + mod_rel + ".gran"
+    if file_exists(p1): return p1
+    let p2 = "std/" + mod_rel + ".gran"
+    if file_exists(p2): return p2
+    let p3 = mod_rel + ".gran"
+    if file_exists(p3): return p3
+    let p4 = dir + "std/" + mod_rel + ".gran"
+    if file_exists(p4): return p4
+    return p1
+
+// Charge recursivement un fichier et ses `import "..."` / `import mod` / `from mod import ...` (anti-cycles + visibilite pub!)
+fn v3_load_with_imports(path: string, seen, out: ByteBuf, priv_names, is_root: bool) -> int:
     if seen[path] == true: return 0
     seen[path] = true
     if not file_exists(path):
@@ -72,7 +92,17 @@ fn v3_load_with_imports(path: string, seen, out: ByteBuf) -> int:
     let raw: bytes = file_read_bytes(path)
     let n: int = raw.length()
     let dir = v3_dirname(path)
-    // Scanner ligne par ligne pour `import "..."` en debut de ligne
+    // Si module importe, verifier s'il utilise le mot-cle `pub ` (visibilite stricte!)
+    let mut mod_uses_pub: bool = false
+    if not is_root:
+        let mut p_chk: int = 0
+        while p_chk < n:
+            if p_chk + 4 < n and raw[p_chk] == 112 and raw[p_chk + 1] == 117 and raw[p_chk + 2] == 98 and raw[p_chk + 3] == 32:
+                mod_uses_pub = true
+                break
+            while p_chk < n and raw[p_chk] != 10: p_chk += 1
+            if p_chk < n: p_chk += 1
+    // Scanner ligne par ligne pour `import "..."`, `import mod`, `from mod import ...`
     let mut pos: int = 0
     while pos < n:
         let line_st: int = pos
@@ -80,20 +110,56 @@ fn v3_load_with_imports(path: string, seen, out: ByteBuf) -> int:
             pos += 1
         let line_end: int = pos
         if pos < n: pos += 1
-        // Verifier si la ligne commence par `import "` (7 octets: 105 109 112 111 114 116 32 34)
-        let mut is_imp: bool = false
-        if line_end - line_st > 9:
-            if raw[line_st] == 105 and raw[line_st + 1] == 109 and raw[line_st + 2] == 112 and raw[line_st + 3] == 111 and raw[line_st + 4] == 114 and raw[line_st + 5] == 116 and raw[line_st + 6] == 32 and raw[line_st + 7] == 34:
-                is_imp = true
-        if is_imp:
+        let mut l_trim_end: int = line_end
+        if l_trim_end > line_st and raw[l_trim_end - 1] == 13: l_trim_end -= 1
+        let llen: int = l_trim_end - line_st
+
+        // Enregistrer les `fn name(` privees dans un module qui utilise `pub `
+        if mod_uses_pub and llen > 4 and raw[line_st] == 102 and raw[line_st + 1] == 110 and raw[line_st + 2] == 32:
+            let mut qf: int = line_st + 3
+            let mut fnm = ""
+            while qf < l_trim_end and raw[qf] != 40 and raw[qf] != 91 and raw[qf] != 32:
+                fnm = fnm + chr(raw[qf])
+                qf += 1
+            if fnm != "": priv_names.add(fnm)
+
+        // 1) `import "path.gran"`
+        if llen > 9 and raw[line_st] == 105 and raw[line_st + 1] == 109 and raw[line_st + 2] == 112 and raw[line_st + 3] == 111 and raw[line_st + 4] == 114 and raw[line_st + 5] == 116 and raw[line_st + 6] == 32 and raw[line_st + 7] == 34:
             let mut q: int = line_st + 8
             let mut imp_rel = ""
-            while q < line_end and raw[q] != 34:
+            while q < l_trim_end and raw[q] != 34:
                 imp_rel = imp_rel + chr(raw[q])
                 q += 1
             let imp_full = dir + imp_rel
-            let rc: int = v3_load_with_imports(imp_full, seen, out)
+            let rc: int = v3_load_with_imports(imp_full, seen, out, priv_names, false)
             if rc != 0: return rc
+        // 2) `import math` ou `import std.utf8`
+        elif llen > 7 and raw[line_st] == 105 and raw[line_st + 1] == 109 and raw[line_st + 2] == 112 and raw[line_st + 3] == 111 and raw[line_st + 4] == 114 and raw[line_st + 5] == 116 and raw[line_st + 6] == 32:
+            let mut q2: int = line_st + 7
+            let mut mod_p = ""
+            while q2 < l_trim_end and raw[q2] != 32:
+                let ch2: int = raw[q2]
+                if ch2 == 46: mod_p = mod_p + "/"
+                else: mod_p = mod_p + chr(ch2)
+                q2 += 1
+            let mp_full = v3_resolve_mod_path(dir, mod_p)
+            let rc2: int = v3_load_with_imports(mp_full, seen, out, priv_names, false)
+            if rc2 != 0: return rc2
+            // Conserver la ligne `import mod` dans l'AST pour enregistrer le namespace qualifie!
+            bb_write_bytes_slice(out, raw, line_st, pos - line_st)
+        // 3) `from math import lerp, clamp`
+        elif llen > 12 and raw[line_st] == 102 and raw[line_st + 1] == 114 and raw[line_st + 2] == 111 and raw[line_st + 3] == 109 and raw[line_st + 4] == 32:
+            let mut q3: int = line_st + 5
+            let mut mod_p3 = ""
+            while q3 < l_trim_end and raw[q3] != 32:
+                let ch3: int = raw[q3]
+                if ch3 == 46: mod_p3 = mod_p3 + "/"
+                else: mod_p3 = mod_p3 + chr(ch3)
+                q3 += 1
+            let mp_full3 = v3_resolve_mod_path(dir, mod_p3)
+            let rc3: int = v3_load_with_imports(mp_full3, seen, out, priv_names, false)
+            if rc3 != 0: return rc3
+            bb_write_bytes_slice(out, raw, line_st, pos - line_st)
         else:
             bb_write_bytes_slice(out, raw, line_st, pos - line_st)
     bb_u8(out, 10)
@@ -220,16 +286,47 @@ fn v3_scan_ir_rt_needs(f: V3IrFn, needs: i64[]) -> int:
                     needs[5] = 1
                     needs[9] = 1
                     needs[21] = 1
+                elif cid >= BI_ATOMIC_NEW and cid <= BI_CHAN_LEN:
+                    needs[22] = 1
+                elif cid == BI_PANIC:
+                    needs[0] = 1
+                    needs[1] = 1
+                    needs[23] = 1
         i += 1
     return 0
 
-fn v3_compile_program(src_bytes: bytes, out_path: string, release_mode: bool, avx2_mode: bool, pgo_gen: bool, pgo_use_path: string) -> bool:
+fn v3_compile_program(src_bytes: bytes, src_name: string, priv_names, out_path: string, release_mode: bool, avx2_mode: bool, debug_mode: bool, pgo_gen: bool, pgo_use_path: string) -> bool:
     let lx: V3Lex = v3_tokenize(src_bytes)
     let ast: V3Ast = v3_parse_program(lx)
+    ast.src_name = src_name
     if ast.err_count > 0:
         print("Erreur de parsing (", ast.err_count, ")")
         return false
     let te: V3TypeEnv = v3_analyze_program(ast)
+    // Injecter les symboles prives des modules importes et re-verifier acces module prive
+    let mut pvi: int = 0
+    while pvi < priv_names.length():
+        if te.priv_count < 500:
+            te.priv_syms[te.priv_count] = v3_sym_intern_str(ast.syms, priv_names[pvi])
+            te.priv_count = te.priv_count + 1
+        pvi += 1
+    if te.priv_count > 0:
+        let mut ni_p: int = 0
+        while ni_p < ast.ncount:
+            let nk_p: int = ast.nk[ni_p]
+            if nk_p == ND_METHOD_CALL and ast.nk[ast.na[ni_p]] == ND_IDENT and v3_is_module_sym(te, ast.na[ast.na[ni_p]]):
+                if v3_is_priv_sym(te, ast.nb[ni_p]):
+                    v3_report_diag(ast.src, ast.src_name, ast.nline[ni_p], ast.ncol[ni_p], 4, "cannot access private symbol '" + v3_sym_to_str(ast.syms, ast.nb[ni_p]) + "' of module '" + v3_sym_to_str(ast.syms, ast.na[ast.na[ni_p]]) + "'")
+                    te.err_count = te.err_count + 1
+            elif nk_p == ND_IMPORT and ast.na[ni_p] < 0 and ast.nd[ni_p] > 0:
+                let mut fi_p: int = 0
+                while fi_p < ast.nd[ni_p]:
+                    let isym_p: int = ast.list_pool[ast.nc[ni_p] + fi_p]
+                    if v3_is_priv_sym(te, isym_p):
+                        v3_report_diag(ast.src, ast.src_name, ast.nline[ni_p], ast.ncol[ni_p], 4, "cannot import private symbol '" + v3_sym_to_str(ast.syms, isym_p) + "'")
+                        te.err_count = te.err_count + 1
+                    fi_p += 1
+            ni_p += 1
     if te.err_count > 0:
         print("Erreur de typage (", te.err_count, ")")
         return false
@@ -259,18 +356,19 @@ fn v3_compile_program(src_bytes: bytes, out_path: string, release_mode: bool, av
         mono_irs.add(mir)
         mi += 1
 
-    // 2a. Inlining generaliste sur la Micro-IR (fonctions feuilles <= 56 insts) !
-    v3_ir_inline_calls(te, main_ir, mono_irs)
-    mi = 0
-    while mi < mono_irs.length():
-        let mir_in: V3IrFn = mono_irs[mi]
-        v3_ir_inline_calls(te, mir_in, mono_irs)
-        mi += 1
-    let mut ci_in: int = 0
-    while ci_in < par_chunks.length():
-        let pc_in: V3IrFn = par_chunks[ci_in]
-        v3_ir_inline_calls(te, pc_in, mono_irs)
-        ci_in += 1
+    // 2a. Inlining generaliste sur la Micro-IR (desactive en --debug pour stack traces exactes!)
+    if not debug_mode:
+        v3_ir_inline_calls(te, main_ir, mono_irs)
+        mi = 0
+        while mi < mono_irs.length():
+            let mir_in: V3IrFn = mono_irs[mi]
+            v3_ir_inline_calls(te, mir_in, mono_irs)
+            mi += 1
+        let mut ci_in: int = 0
+        while ci_in < par_chunks.length():
+            let pc_in: V3IrFn = par_chunks[ci_in]
+            v3_ir_inline_calls(te, pc_in, mono_irs)
+            ci_in += 1
 
     // 2b. Whole-Program LTO Tree-Shaking : BFS d'atteignabilite depuis gran: (+ par_chunks) !
     // Elimine toutes les fonctions mortes et instances mono TY_UNK non appelees.
@@ -316,7 +414,7 @@ fn v3_compile_program(src_bytes: bytes, out_path: string, release_mode: bool, av
             k_r += 1
 
     // 3. Tree-shaking strict du runtime a la demande (uniquement fonctions atteignables!)
-    let needs: i64[] = i64_buf(24)
+    let needs: i64[] = i64_buf(28)
     v3_scan_ir_rt_needs(main_ir, needs)
     mi = 0
     while mi < n_monos:
@@ -328,6 +426,10 @@ fn v3_compile_program(src_bytes: bytes, out_path: string, release_mode: bool, av
         let pc_sc: V3IrFn = par_chunks[ci_p]
         v3_scan_ir_rt_needs(pc_sc, needs)
         ci_p += 1
+    if debug_mode:
+        needs[0] = 1
+        needs[1] = 1
+        needs[23] = 1
 
     let total_fns: int = mono_irs.length() + par_chunks.length()
     let text: ByteBuf = bb_new(32768)
@@ -336,6 +438,8 @@ fn v3_compile_program(src_bytes: bytes, out_path: string, release_mode: bool, av
     let pdata_entries = []
     let iat_patches = []
     let rt_table = {}
+    if debug_mode:
+        rt_table["v3_debug_mode"] = 1
     let mono_patches = []
     let mono_offs: i64[] = i64_buf(total_fns + 8)
     let mut m0: int = 0
@@ -393,6 +497,10 @@ fn v3_compile_program(src_bytes: bytes, out_path: string, release_mode: bool, av
         v3_emit_rt_par_for(text, iat_patches, pdata_entries, rt_table)
     if needs[21] == 1:
         v3_emit_rt_drop_helpers(text, iat_patches, pdata_entries, rt_table)
+    if needs[22] == 1:
+        v3_emit_rt_sync(text, iat_patches, pdata_entries, rt_table)
+    if needs[23] == 1:
+        v3_emit_rt_panic(text, rdata, rdata_patches, iat_patches, pdata_entries, rt_table)
     if pgo_gen:
         v3_emit_rt_pgo_dump(text, rdata, rdata_patches, iat_patches, pdata_entries, rt_table, mono_irs.length())
 
@@ -423,11 +531,23 @@ fn v3_compile_program(src_bytes: bytes, out_path: string, release_mode: bool, av
             emit_order[oj + 1] = km
             oi += 1
 
+    let dbg_starts: i64[] = i64_buf(mono_irs.length() + 16)
+    let dbg_ends: i64[] = i64_buf(mono_irs.length() + 16)
+    let dbg_names: i64[] = i64_buf(mono_irs.length() + 16)
+    let mut dbg_cnt: int = 0
+
     mi = 0
     while mi < mono_irs.length():
         let em_id: int = emit_order[mi]
         if reachable[em_id] == 1:
+            let dfs: int = text.len
             v3_emit_ir_fn(te, mono_irs[em_id], text, rdata, rdata_patches, iat_patches, pdata_entries, rt_table, mono_offs, mono_patches, ext_iat_keys)
+            if needs[23] == 1:
+                let fnd_d: int = te.fn_node[te.mono_fn_idx[em_id]]
+                dbg_starts[dbg_cnt] = dfs
+                dbg_ends[dbg_cnt] = text.len
+                dbg_names[dbg_cnt] = v3_rdata_add_str_lit(rdata, v3_sym_to_str(ast.syms, ast.na[fnd_d]))
+                dbg_cnt += 1
         mi += 1
 
     // Emettre les chunks par for
@@ -439,7 +559,28 @@ fn v3_compile_program(src_bytes: bytes, out_path: string, release_mode: bool, av
 
     // 5. Point d'entree Win64 `gran:`
     x_patch_here(text, jmp_entry)
+    let main_dfs: int = text.len
     v3_emit_ir_fn(te, main_ir, text, rdata, rdata_patches, iat_patches, pdata_entries, rt_table, mono_offs, mono_patches, ext_iat_keys)
+    if needs[23] == 1:
+        dbg_starts[dbg_cnt] = main_dfs
+        dbg_ends[dbg_cnt] = text.len
+        dbg_names[dbg_cnt] = v3_rdata_add_str_lit(rdata, "gran:main")
+        dbg_cnt += 1
+        // Ecrire la table des symboles .rdata [start, end, name_off] terminee par [0,0,0]
+        bb_pad_to(rdata, v3_align_up(rdata.len, 8))
+        let sym_tbl_off: int = rdata.len
+        let mut dsi: int = 0
+        while dsi < dbg_cnt:
+            bb_u64(rdata, dbg_starts[dsi], 0)
+            bb_u64(rdata, dbg_ends[dsi], 0)
+            bb_u64(rdata, dbg_names[dsi], 0)
+            dsi += 1
+        bb_u64(rdata, 0, 0)
+        bb_u64(rdata, 0, 0)
+        bb_u64(rdata, 0, 0)
+        let rpi: int = rt_table["dbg_sym_rpatch_idx"]
+        let rp_old: V3RdataPatch = rdata_patches[rpi]
+        rp_old.r_off = sym_tbl_off
 
     // 6. Patcher tous les appels directs & lea RIP-relative (par for chunk_fn!)
     let mut mpi: int = 0
@@ -458,12 +599,13 @@ fn v3_compile_program(src_bytes: bytes, out_path: string, release_mode: bool, av
 
 gran:
     if args.length() < 2:
-        print("Usage: gran_v3 <source.gran> [-o <out.exe>] [--release] [--avx2] [--pgo-gen] [--pgo-use <prof>] [--dump-types]")
+        print("Usage: gran_v3 <source.gran> [-o <out.exe>] [--release] [--debug] [--avx2] [--pgo-gen] [--pgo-use <prof>] [--dump-types]")
         return 1
     let mut in_file = ""
     let mut out_file = ""
     let mut dump_types: bool = false
     let mut release_mode: bool = false
+    let mut debug_mode: bool = false
     let mut avx2_mode: bool = false
     let mut pgo_gen: bool = false
     let mut pgo_use = ""
@@ -485,6 +627,9 @@ gran:
         elif a == "--release":
             release_mode = true
             i += 1
+        elif a == "--debug":
+            debug_mode = true
+            i += 1
         elif a == "--avx2":
             avx2_mode = true
             i += 1
@@ -501,16 +646,18 @@ gran:
         return 1
     let merged: ByteBuf = bb_new(65536)
     let seen = {}
-    if v3_load_with_imports(in_file, seen, merged) != 0:
+    let priv_names = []
+    if v3_load_with_imports(in_file, seen, merged, priv_names, true) != 0:
         return 1
     let src_bytes: bytes = bb_to_exact_bytes(merged)
     if dump_types:
         let lx: V3Lex = v3_tokenize(src_bytes)
         let ast: V3Ast = v3_parse_program(lx)
+        ast.src_name = in_file
         let te: V3TypeEnv = v3_analyze_program(ast)
         v3_dump_analysis(te)
         if ast.err_count + te.err_count > 0: return 1
         return 0
-    if not v3_compile_program(src_bytes, out_file, release_mode, avx2_mode, pgo_gen, pgo_use):
+    if not v3_compile_program(src_bytes, in_file, priv_names, out_file, release_mode, avx2_mode, debug_mode, pgo_gen, pgo_use):
         return 1
     return 0

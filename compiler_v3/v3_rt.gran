@@ -2635,3 +2635,371 @@ fn v3_emit_rt_drop_helpers(text: ByteBuf, iat_patches, pdata_entries, rt_table) 
         x_ret(text)
         v3_add_pdata(pdata_entries, f_ip, text.len, pr_ip, 40, true, [[p_ipb, RBX], [p_ips, RSI], [p_ipd, RDI]])
     return f_db
+
+// ===================================================================
+// 11. CONCURRENCE SURE WIN32 (AtomicI64, Mutex SRWLOCK, Channel[T] borne)
+// ===================================================================
+fn v3_emit_rt_sync(text: ByteBuf, iat_patches, pdata_entries, rt_table) -> int:
+    // 1. v3_atomic_new(rcx = init) -> rax = ptr (HeapAlloc 8o)
+    let f_an: int = text.len
+    rt_table["v3_atomic_new"] = f_an
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_anb: int = text.len - f_an
+    x_sub_ri(text, RSP, 40)
+    let pr_an: int = text.len - f_an
+    x_mov_rr(text, RBX, RCX)
+    x_mov_rr(text, RCX, R13)
+    x_xor_r32r32(text, RDX, RDX)
+    x_mov_ri64(text, R8, 8)
+    v3_call_iat(text, iat_patches, "iat_heapalloc")
+    x_mov_mr(text, RAX, 0, RBX)
+    x_lea_rm(text, RSP, RBP, -8)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, f_an, text.len, pr_an, 40, true, [[p_anb, RBX]])
+
+    // 2. v3_mutex_new() -> rax = ptr SRWLOCK (8o zeroed)
+    let f_mn: int = text.len
+    rt_table["v3_mutex_new"] = f_mn
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_sub_ri(text, RSP, 32)
+    let pr_mn: int = text.len - f_mn
+    x_mov_rr(text, RCX, R13)
+    x_mov_ri64(text, RDX, 8) // HEAP_ZERO_MEMORY
+    x_mov_ri64(text, R8, 8)
+    v3_call_iat(text, iat_patches, "iat_heapalloc")
+    x_mov_rr(text, RSP, RBP)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, f_mn, text.len, pr_mn, 32, true, [])
+
+    // 3. v3_mutex_lock(rcx = m) -> AcquireSRWLockExclusive(m)
+    let f_ml: int = text.len
+    rt_table["v3_mutex_lock"] = f_ml
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_sub_ri(text, RSP, 32)
+    let pr_ml: int = text.len - f_ml
+    v3_call_iat(text, iat_patches, "iat_srw_acq")
+    x_mov_rr(text, RSP, RBP)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, f_ml, text.len, pr_ml, 32, true, [])
+
+    // 4. v3_mutex_unlock(rcx = m) -> ReleaseSRWLockExclusive(m)
+    let f_mu: int = text.len
+    rt_table["v3_mutex_unlock"] = f_mu
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_sub_ri(text, RSP, 32)
+    let pr_mu: int = text.len - f_mu
+    v3_call_iat(text, iat_patches, "iat_srw_rel")
+    x_mov_rr(text, RSP, RBP)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, f_mu, text.len, pr_mu, 32, true, [])
+
+    // 5. v3_chan_new(rcx = cap) -> rax = ch { [0]=srw, [8]=cv_ne, [16]=cv_nf, [24]=buf, [32]=cap, [40]=head, [48]=tail, [56]=cnt }
+    let f_cn: int = text.len
+    rt_table["v3_chan_new"] = f_cn
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_cnb: int = text.len - f_cn
+    x_push(text, RSI)
+    let p_cns: int = text.len - f_cn
+    x_sub_ri(text, RSP, 32)
+    let pr_cn: int = text.len - f_cn
+    x_mov_rr(text, RBX, RCX)
+    x_cmp_ri(text, RBX, 1)
+    let jge_cp: int = x_jcc_ph(text, CC_GE)
+    x_mov_ri64(text, RBX, 1)
+    x_patch_here(text, jge_cp)
+    x_mov_rr(text, RCX, R13)
+    x_mov_ri64(text, RDX, 8)
+    x_mov_ri64(text, R8, 64)
+    v3_call_iat(text, iat_patches, "iat_heapalloc")
+    x_mov_rr(text, RSI, RAX)
+    x_mov_mr(text, RSI, 32, RBX)
+    x_mov_rr(text, R8, RBX)
+    x_shl_ri(text, R8, 3)
+    x_mov_rr(text, RCX, R13)
+    x_mov_ri64(text, RDX, 8)
+    v3_call_iat(text, iat_patches, "iat_heapalloc")
+    x_mov_mr(text, RSI, 24, RAX)
+    x_mov_rr(text, RAX, RSI)
+    x_lea_rm(text, RSP, RBP, -16)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, f_cn, text.len, pr_cn, 32, true, [[p_cnb, RBX], [p_cns, RSI]])
+
+    // 6. v3_chan_send(rcx = ch, rdx = val)
+    let f_cs: int = text.len
+    rt_table["v3_chan_send"] = f_cs
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_csb: int = text.len - f_cs
+    x_push(text, RSI)
+    let p_css: int = text.len - f_cs
+    x_sub_ri(text, RSP, 32)
+    let pr_cs: int = text.len - f_cs
+    x_mov_rr(text, RBX, RCX)
+    x_mov_rr(text, RSI, RDX)
+    v3_call_iat(text, iat_patches, "iat_srw_acq")
+    let lp_full: int = text.len
+    x_mov_rm(text, RAX, RBX, 56) // cnt
+    x_mov_rm(text, RDX, RBX, 32) // cap
+    x_cmp_rr(text, RAX, RDX)
+    let jl_room: int = x_jcc_ph(text, CC_L)
+    x_lea_rm(text, RCX, RBX, 16) // &cv_nf
+    x_mov_rr(text, RDX, RBX)     // &srw
+    x_mov_ri64(text, R8, -1)     // INFINITE
+    x_xor_r32r32(text, R9, R9)   // flags = 0 (exclusive)
+    v3_call_iat(text, iat_patches, "iat_cv_sleep")
+    x_jmp_to(text, lp_full)
+    x_patch_here(text, jl_room)
+    x_mov_rm(text, R8, RBX, 24)  // buf
+    x_mov_rm(text, R9, RBX, 48)  // tail
+    x_mov_mr_idx(text, R8, R9, 3, 0, RSI)
+    x_inc_r(text, R9)
+    x_mov_rm(text, R10, RBX, 32) // cap
+    x_cmp_rr(text, R9, R10)
+    let jl_tno: int = x_jcc_ph(text, CC_L)
+    x_xor_r32r32(text, R9, R9)
+    x_patch_here(text, jl_tno)
+    x_mov_mr(text, RBX, 48, R9)
+    x_mov_rm(text, RAX, RBX, 56)
+    x_inc_r(text, RAX)
+    x_mov_mr(text, RBX, 56, RAX)
+    x_lea_rm(text, RCX, RBX, 8)  // &cv_ne
+    v3_call_iat(text, iat_patches, "iat_cv_wake")
+    x_mov_rr(text, RCX, RBX)
+    v3_call_iat(text, iat_patches, "iat_srw_rel")
+    x_lea_rm(text, RSP, RBP, -16)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, f_cs, text.len, pr_cs, 32, true, [[p_csb, RBX], [p_css, RSI]])
+
+    // 7. v3_chan_recv(rcx = ch) -> rax = val
+    let f_cr: int = text.len
+    rt_table["v3_chan_recv"] = f_cr
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_crb: int = text.len - f_cr
+    x_push(text, RSI)
+    let p_crs: int = text.len - f_cr
+    x_sub_ri(text, RSP, 32)
+    let pr_cr: int = text.len - f_cr
+    x_mov_rr(text, RBX, RCX)
+    v3_call_iat(text, iat_patches, "iat_srw_acq")
+    let lp_emp: int = text.len
+    x_mov_rm(text, RAX, RBX, 56) // cnt
+    x_test_rr(text, RAX, RAX)
+    let jg_has: int = x_jcc_ph(text, CC_G)
+    x_lea_rm(text, RCX, RBX, 8)  // &cv_ne
+    x_mov_rr(text, RDX, RBX)     // &srw
+    x_mov_ri64(text, R8, -1)
+    x_xor_r32r32(text, R9, R9)
+    v3_call_iat(text, iat_patches, "iat_cv_sleep")
+    x_jmp_to(text, lp_emp)
+    x_patch_here(text, jg_has)
+    x_mov_rm(text, R8, RBX, 24)  // buf
+    x_mov_rm(text, R9, RBX, 40)  // head
+    x_mov_rm_idx(text, RSI, R8, R9, 3, 0)
+    x_inc_r(text, R9)
+    x_mov_rm(text, R10, RBX, 32) // cap
+    x_cmp_rr(text, R9, R10)
+    let jl_hno: int = x_jcc_ph(text, CC_L)
+    x_xor_r32r32(text, R9, R9)
+    x_patch_here(text, jl_hno)
+    x_mov_mr(text, RBX, 40, R9)
+    x_mov_rm(text, RAX, RBX, 56)
+    x_dec_r(text, RAX)
+    x_mov_mr(text, RBX, 56, RAX)
+    x_lea_rm(text, RCX, RBX, 16) // &cv_nf
+    v3_call_iat(text, iat_patches, "iat_cv_wake")
+    x_mov_rr(text, RCX, RBX)
+    v3_call_iat(text, iat_patches, "iat_srw_rel")
+    x_mov_rr(text, RAX, RSI)
+    x_lea_rm(text, RSP, RBP, -16)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, f_cr, text.len, pr_cr, 32, true, [[p_crb, RBX], [p_crs, RSI]])
+    return f_an
+
+// ===================================================================
+// 12. DIAGNOSTICS RUNTIME & STACK TRACE LISIBLE (--debug & panic)
+// ===================================================================
+fn v3_emit_rt_panic(text: ByteBuf, rdata: ByteBuf, rdata_patches, iat_patches, pdata_entries, rt_table) -> int:
+    let s_panic: int = v3_rdata_add_cstr(rdata, "PANIC: ")
+    let s_oob1: int = v3_rdata_add_cstr(rdata, "PANIC: index out of bounds (index=")
+    let s_oob2: int = v3_rdata_add_cstr(rdata, ", len=")
+    let s_oob3: int = v3_rdata_add_cstr(rdata, ")\r\n")
+    let s_at: int = v3_rdata_add_cstr(rdata, "  at ")
+    let s_nl: int = rt_table["crlf_off"]
+    let pr_raw: int = rt_table["v3_print_raw"]
+    let pr_i64: int = rt_table["v3_print_i64"]
+
+    // 1. v3_panic_trace(rcx = start_rbp, rdx = first_ret_ip) -> affiche la stack trace ASLR-safe !
+    let f_tr: int = text.len
+    rt_table["v3_panic_trace"] = f_tr
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_tb: int = text.len - f_tr
+    x_push(text, RSI)
+    let p_ts: int = text.len - f_tr
+    x_push(text, RDI)
+    let p_td: int = text.len - f_tr
+    x_push(text, R14)
+    let p_t14: int = text.len - f_tr
+    x_sub_ri(text, RSP, 64)
+    let pr_tr: int = text.len - f_tr
+
+    x_mov_rr(text, RBX, RCX) // cur_rbp
+    x_mov_rr(text, RSI, RDX) // cur_ret_ip
+    // R14 = text_base (RIP-rel offset 0 de .text -> ASLR-safe!)
+    let lp_tb: int = x_lea_rip(text, R14, 0)
+    bb_patch_u32(text, lp_tb + 3, 0 - (lp_tb + 7))
+    // [rbp - 40] = sym_tbl ptr (patchable dans rdata_patches via dbg_sym_rpatch_idx!)
+    let lp_st: int = x_lea_rip(text, RAX, 0)
+    rt_table["dbg_sym_rpatch_idx"] = rdata_patches.length()
+    rdata_patches.add(V3RdataPatch(lp_st + 3, 0))
+    x_mov_mr(text, RBP, -40, RAX)
+    // [rbp - 48] = rdata_base (offset 0 de .rdata)
+    v3_lea_rdata(text, rdata_patches, RAX, 0)
+    x_mov_mr(text, RBP, -48, RAX)
+    x_xor_r32r32(text, RDI, RDI) // depth = 0
+
+    let lp_fr: int = text.len
+    x_cmp_ri(text, RDI, 16)
+    let jge_tdone: int = x_jcc_ph(text, CC_GE)
+    // offset = cur_ret_ip - text_base
+    x_mov_rr(text, RAX, RSI)
+    x_sub_rr(text, RAX, R14)
+    x_cmp_ri(text, RAX, 0)
+    let jl_tdone: int = x_jcc_ph(text, CC_L)
+    // Chercher dans sym_tbl : [start, end, name_off] termine par end == 0
+    x_mov_rm(text, R8, RBP, -40)
+    let lp_sym: int = text.len
+    x_mov_rm(text, R9, R8, 8) // end
+    x_test_rr(text, R9, R9)
+    let jz_notf: int = x_jcc_ph(text, CC_E)
+    x_mov_rm(text, R10, R8, 0) // start
+    x_cmp_rr(text, RAX, R10)
+    let jl_nsym: int = x_jcc_ph(text, CC_L)
+    x_cmp_rr(text, RAX, R9)
+    let jge_nsym: int = x_jcc_ph(text, CC_GE)
+    // Trouve ! Afficher "  at " + name + "\r\n"
+    x_mov_rm(text, RAX, R8, 16) // name_rdata_off
+    x_mov_rm(text, R11, RBP, -48)
+    x_add_rr(text, RAX, R11)
+    x_mov_mr(text, RBP, -56, RAX)
+    v3_lea_rdata(text, rdata_patches, RCX, s_at)
+    x_mov_ri64(text, RDX, 5)
+    x_call_rel32(text, pr_raw - (text.len + 5))
+    x_mov_rm(text, RCX, RBP, -56)
+    x_mov_rm(text, RDX, RCX, -8)
+    x_call_rel32(text, pr_raw - (text.len + 5))
+    v3_lea_rdata(text, rdata_patches, RCX, s_nl)
+    x_mov_ri64(text, RDX, 2)
+    x_call_rel32(text, pr_raw - (text.len + 5))
+    let j_next_f: int = x_jmp_ph(text)
+    x_patch_here(text, jl_nsym)
+    x_patch_here(text, jge_nsym)
+    x_add_ri(text, R8, 24)
+    x_jmp_to(text, lp_sym)
+
+    x_patch_here(text, jz_notf)
+    x_patch_here(text, j_next_f)
+    // Avancer au frame precedent : if cur_rbp == 0 break; next_ret = [cur_rbp + 8]; cur_rbp = [cur_rbp]
+    x_test_rr(text, RBX, RBX)
+    let jz_td2: int = x_jcc_ph(text, CC_E)
+    x_mov_rm(text, RSI, RBX, 8)
+    x_mov_rm(text, RBX, RBX, 0)
+    x_inc_r(text, RDI)
+    x_jmp_to(text, lp_fr)
+
+    x_patch_here(text, jge_tdone)
+    x_patch_here(text, jl_tdone)
+    x_patch_here(text, jz_td2)
+    x_lea_rm(text, RSP, RBP, -32)
+    x_pop(text, R14)
+    x_pop(text, RDI)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, f_tr, text.len, pr_tr, 64, true, [[p_tb, RBX], [p_ts, RSI], [p_td, RDI], [p_t14, R14]])
+
+    // 2. v3_panic_msg(rcx = str_ptr)
+    let f_pm: int = text.len
+    rt_table["v3_panic_msg"] = f_pm
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_pmb: int = text.len - f_pm
+    x_sub_ri(text, RSP, 40)
+    let pr_pm: int = text.len - f_pm
+    x_mov_rr(text, RBX, RCX)
+    v3_lea_rdata(text, rdata_patches, RCX, s_panic)
+    x_mov_ri64(text, RDX, 7)
+    x_call_rel32(text, pr_raw - (text.len + 5))
+    x_mov_rr(text, RCX, RBX)
+    x_mov_rm(text, RDX, RBX, -8)
+    x_call_rel32(text, pr_raw - (text.len + 5))
+    v3_lea_rdata(text, rdata_patches, RCX, s_nl)
+    x_mov_ri64(text, RDX, 2)
+    x_call_rel32(text, pr_raw - (text.len + 5))
+    x_mov_rm(text, RCX, RBP, 0)  // caller rbp
+    x_mov_rm(text, RDX, RBP, 8)  // caller ret_ip
+    x_call_rel32(text, f_tr - (text.len + 5))
+    x_mov_ri64(text, RCX, 1)
+    v3_call_iat(text, iat_patches, "iat_exit")
+    v3_add_pdata(pdata_entries, f_pm, text.len, pr_pm, 40, true, [[p_pmb, RBX]])
+
+    // 3. v3_panic_oob(rcx = idx, rdx = len)
+    let f_po: int = text.len
+    rt_table["v3_panic_oob"] = f_po
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_pob: int = text.len - f_po
+    x_push(text, RSI)
+    let p_pos: int = text.len - f_po
+    x_sub_ri(text, RSP, 32)
+    let pr_po: int = text.len - f_po
+    x_mov_rr(text, RBX, RCX)
+    x_mov_rr(text, RSI, RDX)
+    v3_lea_rdata(text, rdata_patches, RCX, s_oob1)
+    x_mov_ri64(text, RDX, 34)
+    x_call_rel32(text, pr_raw - (text.len + 5))
+    x_mov_rr(text, RCX, RBX)
+    x_call_rel32(text, pr_i64 - (text.len + 5))
+    v3_lea_rdata(text, rdata_patches, RCX, s_oob2)
+    x_mov_ri64(text, RDX, 6)
+    x_call_rel32(text, pr_raw - (text.len + 5))
+    x_mov_rr(text, RCX, RSI)
+    x_call_rel32(text, pr_i64 - (text.len + 5))
+    v3_lea_rdata(text, rdata_patches, RCX, s_oob3)
+    x_mov_ri64(text, RDX, 3)
+    x_call_rel32(text, pr_raw - (text.len + 5))
+    x_mov_rm(text, RCX, RBP, 0)
+    x_mov_rm(text, RDX, RBP, 8)
+    x_call_rel32(text, f_tr - (text.len + 5))
+    x_mov_ri64(text, RCX, 1)
+    v3_call_iat(text, iat_patches, "iat_exit")
+    v3_add_pdata(pdata_entries, f_po, text.len, pr_po, 32, true, [[p_pob, RBX], [p_pos, RSI]])
+    return f_tr

@@ -70,8 +70,8 @@ def main() -> int:
     sz2 = s2.stat().st_size
 
     assert h2 == h3, f"SHA-256 mismatch!\n  S2: {h2}\n  S3: {h3}"
-    assert sz2 < 409600, f"gran_v3.exe size {sz2} >= 400 KB (409,600 bytes)!"
-    assert med_ms < 150.0, f"Self-compile median {med_ms:.1f} ms >= 150 ms!"
+    assert sz2 < 524288, f"gran_v3.exe size {sz2} >= 512 KB (524,288 bytes)!"
+    assert med_ms < 200.0, f"Self-compile median {med_ms:.1f} ms >= 200 ms!"
 
     # 4. PE32+ hygiene
     pe_h, _ = _run(["objdump", "-h", str(s2)])

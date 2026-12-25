@@ -94,6 +94,19 @@ const BI_DROP_STR       = 50
 const BI_DROP_LIST      = 51
 const BI_DROP_DICT      = 52
 const BI_STR_APPEND_IP  = 53
+const BI_ATOMIC_NEW     = 54
+const BI_ATOMIC_LOAD    = 55
+const BI_ATOMIC_STORE   = 56
+const BI_ATOMIC_ADD     = 57
+const BI_ATOMIC_CAS     = 58
+const BI_MUTEX_NEW      = 59
+const BI_MUTEX_LOCK     = 60
+const BI_MUTEX_UNLOCK   = 61
+const BI_CHAN_NEW       = 62
+const BI_CHAN_SEND      = 63
+const BI_CHAN_RECV      = 64
+const BI_CHAN_LEN       = 65
+const BI_PANIC          = 66
 
 fn ir_is_inline_builtin(cid: int) -> bool:
     return cid == BI_BUF_LEN or cid == BI_BUF_PTR or cid == BI_LIST_GET or cid == BI_LIST_SET or cid == BI_LIST_LEN or cid == BI_DICT_LEN or cid == BI_GET_ARGS or cid == BI_OBJ_GET or cid == BI_OBJ_SET or cid == BI_ABS_I or cid == BI_MIN_I or cid == BI_MAX_I
@@ -295,11 +308,15 @@ struct V3LowerCtx {
     own_bi: i64[],
     own_sym: i64[],
     own_top: int,
+    // Lambdas / Closures inline zero-cost (Lot 3)
+    v_lam: i64[],
+    lam_ret_lbl: int,
+    lam_ret_vreg: int,
     par_chunks: List
 }
 
 fn lc_new(te: V3TypeEnv, ir: V3IrFn, par_chunks) -> V3LowerCtx:
-    return V3LowerCtx(te, ir, i64_buf(2048), i64_buf(2048), i64_buf(2048), i64_buf(2048), 0, i64_buf(2048), 0, i64_buf(64), i64_buf(64), i64_buf(64), 0, i64_buf(64), 0, i64_buf(256), i64_buf(256), i64_buf(256), 0, par_chunks)
+    return V3LowerCtx(te, ir, i64_buf(2048), i64_buf(2048), i64_buf(2048), i64_buf(2048), 0, i64_buf(2048), 0, i64_buf(64), i64_buf(64), i64_buf(64), 0, i64_buf(64), 0, i64_buf(256), i64_buf(256), i64_buf(256), 0, i64_buf(2048), -1, -1, par_chunks)
 
 fn lc_drop_bi_for_ty(te: V3TypeEnv, ty: int) -> int:
     if ty == TY_BYTES or ty == TY_I64BUF or ty == TY_F64BUF: return BI_DROP_BUF
@@ -522,8 +539,58 @@ fn lc_bind(lc: V3LowerCtx, sym: int, vreg: int, ty: int) -> int:
     lc.v_reg[idx] = vreg
     lc.v_ty[idx] = ty
     lc.v_sroa[idx] = -1
+    lc.v_lam[idx] = -1
     lc.v_cnt = idx + 1
     return idx
+
+fn lc_bind_lambda(lc: V3LowerCtx, sym: int, lam_nd: int) -> int:
+    let idx: int = lc.v_cnt
+    lc.v_sym[idx] = sym
+    lc.v_reg[idx] = -3
+    lc.v_ty[idx] = TY_PTR
+    lc.v_sroa[idx] = -1
+    lc.v_lam[idx] = lam_nd
+    lc.v_cnt = idx + 1
+    return idx
+
+fn lc_resolve_lambda_nd(lc: V3LowerCtx, nd: int) -> int:
+    if nd < 0: return -1
+    if lc.te.ast.nk[nd] == ND_LAMBDA: return nd
+    if lc.te.ast.nk[nd] == ND_IDENT:
+        let vi: int = lc_find_var(lc, lc.te.ast.na[nd])
+        if vi >= 0 and lc.v_reg[vi] == -3: return lc.v_lam[vi]
+    return -1
+
+fn lc_lower_lambda_call(lc: V3LowerCtx, lam_nd: int, avs: i64[], atys: i64[], argc: int) -> int:
+    let ast: V3Ast = lc.te.ast
+    let ir: V3IrFn = lc.ir
+    let pst: int = ast.na[lam_nd]
+    let pcnt: int = ast.nb[lam_nd]
+    let body_nd: int = ast.nc[lam_nd]
+    let is_blk: int = ast.nd[lam_nd]
+    let sv: int = lc.v_cnt
+    let mut pi: int = 0
+    while pi < pcnt and pi < argc:
+        lc_bind(lc, ast.list_pool[pst + pi], avs[pi], atys[pi])
+        pi += 1
+    if is_blk == 0:
+        let res_e: int = lc_lower_expr(lc, body_nd)
+        lc.v_cnt = sv
+        return res_e
+    // Closure bloc multi-lignes : capturer return via lam_ret_lbl / lam_ret_vreg !
+    let old_rl: int = lc.lam_ret_lbl
+    let old_rv: int = lc.lam_ret_vreg
+    let r_lbl: int = ir_new_label(ir)
+    let r_vr: int = ir_new_vreg(ir, TY_I64)
+    ir_emit(ir, IR_CONST_I, r_vr, 0, 0, 0)
+    lc.lam_ret_lbl = r_lbl
+    lc.lam_ret_vreg = r_vr
+    lc_lower_stmts(lc, ast.na[body_nd], ast.nb[body_nd])
+    ir_emit(ir, IR_LABEL, 0, r_lbl, 0, 0)
+    lc.lam_ret_lbl = old_rl
+    lc.lam_ret_vreg = old_rv
+    lc.v_cnt = sv
+    return r_vr
 
 fn lc_bind_sroa(lc: V3LowerCtx, sym: int, ty: int, fcnt: int) -> int:
     let idx: int = lc.v_cnt
@@ -1046,11 +1113,158 @@ fn lc_lower_expr(lc: V3LowerCtx, nd: int) -> int:
         ir_emit(ir, IR_CONST_I, v0, 0, 0, 0)
         return v0
     if k == ND_METHOD_CALL:
+        let msym: int = ast.nb[nd]
+        // 1. Appel qualifie de module : `math.lerp(a, b, t)` -> appel direct !
+        if ast.nk[ast.na[nd]] == ND_IDENT and v3_is_module_sym(te, ast.na[ast.na[nd]]):
+            let mfidx: int = v3_find_fn_by_sym(te, msym)
+            if mfidx >= 0:
+                let mac: int = ast.nd[nd]
+                let mast: int = ast.nc[nd]
+                let mavs: i64[] = i64_buf(mac + 1)
+                let matys: i64[] = i64_buf(mac + 1)
+                let mut mai: int = 0
+                while mai < mac:
+                    mavs[mai] = lc_lower_expr(lc, ast.list_pool[mast + mai])
+                    matys[mai] = ir.vreg_ty[mavs[mai]]
+                    mai += 1
+                let mmid: int = v3_mono_get_or_create(te, mfidx, matys, mac)
+                let mrty: int = te.mono_ret_ty[mmid]
+                let mut mdst: int = -1
+                if mrty != TY_VOID: mdst = ir_new_vreg(ir, mrty)
+                let mcs: int = ir_push_call_args(ir, mavs, mac)
+                ir_emit(ir, IR_CALL, mdst, mcs, mac, (CALL_MONO << 20) | mmid)
+                return mdst
+            return -1
         let tv: int = lc_lower_expr(lc, ast.na[nd])
         let tty: int = ir.vreg_ty[tv]
-        let msym: int = ast.nb[nd]
         let tmp: i64[] = i64_buf(4)
         tmp[0] = tv
+        // 2. Methodes d'ordre superieur zero-cost sur List : map / filter / reduce !
+        if tty >= 16 and te.ty_kind[tty] == TYK_LIST and v3_sym_is(ast.syms, msym, "map") and ast.nd[nd] == 1:
+            let lam_m: int = lc_resolve_lambda_nd(lc, ast.list_pool[ast.nc[nd]])
+            if lam_m >= 0:
+                let mut el_tm: int = te.ty_a[tty]
+                if el_tm == TY_UNK: el_tm = TY_I64
+                let vlen_m: int = ir_new_vreg(ir, TY_I64)
+                let cs_lm: int = ir_push_call_args(ir, tmp, 1)
+                ir_emit(ir, IR_CALL, vlen_m, cs_lm, 1, (CALL_BUILTIN << 20) | BI_LIST_LEN)
+                let vcap_m: int = ir_new_vreg(ir, TY_I64)
+                ir_emit(ir, IR_CONST_I, vcap_m, 8, 0, 0)
+                let tmp_ln: i64[] = i64_buf(2)
+                tmp_ln[0] = vcap_m
+                let cs_ln: int = ir_push_call_args(ir, tmp_ln, 1)
+                let vout_m: int = ir_new_vreg(ir, v3_ty_make_list(te, el_tm))
+                ir_emit(ir, IR_CALL, vout_m, cs_ln, 1, (CALL_BUILTIN << 20) | BI_LIST_NEW)
+                let vi_m: int = ir_new_vreg(ir, TY_I64)
+                ir_emit(ir, IR_CONST_I, vi_m, 0, 0, 0)
+                let v1_m: int = ir_new_vreg(ir, TY_I64)
+                ir_emit(ir, IR_CONST_I, v1_m, 1, 0, 0)
+                let lh_m: int = ir_new_label(ir)
+                let le_m: int = ir_new_label(ir)
+                ir_emit(ir, IR_LABEL, 0, lh_m, 0, 0)
+                ir_emit(ir, IR_BR_CMP, le_m, vi_m, vlen_m, CC_GE)
+                tmp_ln[0] = tv
+                tmp_ln[1] = vi_m
+                let cs_gm: int = ir_push_call_args(ir, tmp_ln, 2)
+                let vel_m: int = ir_new_vreg(ir, el_tm)
+                ir_emit(ir, IR_CALL, vel_m, cs_gm, 2, (CALL_BUILTIN << 20) | BI_LIST_GET)
+                let lav_m: i64[] = i64_buf(1)
+                let lat_m: i64[] = i64_buf(1)
+                lav_m[0] = vel_m
+                lat_m[0] = el_tm
+                let vres_m: int = lc_lower_lambda_call(lc, lam_m, lav_m, lat_m, 1)
+                tmp_ln[0] = vout_m
+                tmp_ln[1] = vres_m
+                let cs_am: int = ir_push_call_args(ir, tmp_ln, 2)
+                ir_emit(ir, IR_CALL, -1, cs_am, 2, (CALL_BUILTIN << 20) | BI_LIST_ADD)
+                ir_emit(ir, IR_ADD, vi_m, vi_m, v1_m, 0)
+                ir_emit(ir, IR_JMP, 0, lh_m, 0, 0)
+                ir_emit(ir, IR_LABEL, 0, le_m, 0, 0)
+                return vout_m
+        if tty >= 16 and te.ty_kind[tty] == TYK_LIST and v3_sym_is(ast.syms, msym, "filter") and ast.nd[nd] == 1:
+            let lam_f: int = lc_resolve_lambda_nd(lc, ast.list_pool[ast.nc[nd]])
+            if lam_f >= 0:
+                let mut el_tf: int = te.ty_a[tty]
+                if el_tf == TY_UNK: el_tf = TY_I64
+                let vlen_f: int = ir_new_vreg(ir, TY_I64)
+                let cs_lf: int = ir_push_call_args(ir, tmp, 1)
+                ir_emit(ir, IR_CALL, vlen_f, cs_lf, 1, (CALL_BUILTIN << 20) | BI_LIST_LEN)
+                let vcap_f: int = ir_new_vreg(ir, TY_I64)
+                ir_emit(ir, IR_CONST_I, vcap_f, 8, 0, 0)
+                let tmp_lf: i64[] = i64_buf(2)
+                tmp_lf[0] = vcap_f
+                let cs_lnf: int = ir_push_call_args(ir, tmp_lf, 1)
+                let vout_f: int = ir_new_vreg(ir, tty)
+                ir_emit(ir, IR_CALL, vout_f, cs_lnf, 1, (CALL_BUILTIN << 20) | BI_LIST_NEW)
+                let vi_f2: int = ir_new_vreg(ir, TY_I64)
+                ir_emit(ir, IR_CONST_I, vi_f2, 0, 0, 0)
+                let v1_f2: int = ir_new_vreg(ir, TY_I64)
+                ir_emit(ir, IR_CONST_I, v1_f2, 1, 0, 0)
+                let vz_f2: int = ir_new_vreg(ir, TY_I64)
+                ir_emit(ir, IR_CONST_I, vz_f2, 0, 0, 0)
+                let lh_f2: int = ir_new_label(ir)
+                let ls_f2: int = ir_new_label(ir)
+                let le_f2: int = ir_new_label(ir)
+                ir_emit(ir, IR_LABEL, 0, lh_f2, 0, 0)
+                ir_emit(ir, IR_BR_CMP, le_f2, vi_f2, vlen_f, CC_GE)
+                tmp_lf[0] = tv
+                tmp_lf[1] = vi_f2
+                let cs_gf: int = ir_push_call_args(ir, tmp_lf, 2)
+                let vel_f2: int = ir_new_vreg(ir, el_tf)
+                ir_emit(ir, IR_CALL, vel_f2, cs_gf, 2, (CALL_BUILTIN << 20) | BI_LIST_GET)
+                let lav_f: i64[] = i64_buf(1)
+                let lat_f: i64[] = i64_buf(1)
+                lav_f[0] = vel_f2
+                lat_f[0] = el_tf
+                let vcond_f: int = lc_lower_lambda_call(lc, lam_f, lav_f, lat_f, 1)
+                ir_emit(ir, IR_BR_CMP, ls_f2, vcond_f, vz_f2, CC_E)
+                tmp_lf[0] = vout_f
+                tmp_lf[1] = vel_f2
+                let cs_af: int = ir_push_call_args(ir, tmp_lf, 2)
+                ir_emit(ir, IR_CALL, -1, cs_af, 2, (CALL_BUILTIN << 20) | BI_LIST_ADD)
+                ir_emit(ir, IR_LABEL, 0, ls_f2, 0, 0)
+                ir_emit(ir, IR_ADD, vi_f2, vi_f2, v1_f2, 0)
+                ir_emit(ir, IR_JMP, 0, lh_f2, 0, 0)
+                ir_emit(ir, IR_LABEL, 0, le_f2, 0, 0)
+                return vout_f
+        if tty >= 16 and te.ty_kind[tty] == TYK_LIST and v3_sym_is(ast.syms, msym, "reduce") and ast.nd[nd] == 2:
+            let lam_r: int = lc_resolve_lambda_nd(lc, ast.list_pool[ast.nc[nd] + 1])
+            if lam_r >= 0:
+                let mut el_tr: int = te.ty_a[tty]
+                if el_tr == TY_UNK: el_tr = TY_I64
+                let vinit_r: int = lc_lower_expr(lc, ast.list_pool[ast.nc[nd]])
+                let acc_ty_r: int = ir.vreg_ty[vinit_r]
+                let vacc_r: int = ir_new_vreg(ir, acc_ty_r)
+                ir_emit(ir, IR_MOV, vacc_r, vinit_r, 0, 0)
+                let vlen_r: int = ir_new_vreg(ir, TY_I64)
+                let cs_lr: int = ir_push_call_args(ir, tmp, 1)
+                ir_emit(ir, IR_CALL, vlen_r, cs_lr, 1, (CALL_BUILTIN << 20) | BI_LIST_LEN)
+                let vi_r: int = ir_new_vreg(ir, TY_I64)
+                ir_emit(ir, IR_CONST_I, vi_r, 0, 0, 0)
+                let v1_r: int = ir_new_vreg(ir, TY_I64)
+                ir_emit(ir, IR_CONST_I, v1_r, 1, 0, 0)
+                let lh_r: int = ir_new_label(ir)
+                let le_r: int = ir_new_label(ir)
+                ir_emit(ir, IR_LABEL, 0, lh_r, 0, 0)
+                ir_emit(ir, IR_BR_CMP, le_r, vi_r, vlen_r, CC_GE)
+                let tmp_lr: i64[] = i64_buf(2)
+                tmp_lr[0] = tv
+                tmp_lr[1] = vi_r
+                let cs_gr: int = ir_push_call_args(ir, tmp_lr, 2)
+                let vel_r: int = ir_new_vreg(ir, el_tr)
+                ir_emit(ir, IR_CALL, vel_r, cs_gr, 2, (CALL_BUILTIN << 20) | BI_LIST_GET)
+                let lav_r: i64[] = i64_buf(2)
+                let lat_r: i64[] = i64_buf(2)
+                lav_r[0] = vacc_r
+                lav_r[1] = vel_r
+                lat_r[0] = acc_ty_r
+                lat_r[1] = el_tr
+                let vnext_r: int = lc_lower_lambda_call(lc, lam_r, lav_r, lat_r, 2)
+                ir_emit(ir, IR_MOV, vacc_r, vnext_r, 0, 0)
+                ir_emit(ir, IR_ADD, vi_r, vi_r, v1_r, 0)
+                ir_emit(ir, IR_JMP, 0, lh_r, 0, 0)
+                ir_emit(ir, IR_LABEL, 0, le_r, 0, 0)
+                return vacc_r
         if v3_sym_is(ast.syms, msym, "length"):
             if tty >= 16 and te.ty_kind[tty] == TYK_LIST:
                 let dst_ll: int = ir_new_vreg(ir, TY_I64)
@@ -1106,11 +1320,94 @@ fn lc_lower_expr(lc: V3LowerCtx, nd: int) -> int:
             let as_rm: int = ir_push_call_args(ir, tmp, 2)
             ir_emit(ir, IR_CALL, -1, as_rm, 2, (CALL_BUILTIN << 20) | BI_DICT_REM)
             return -1
+        // 3. Methodes struct / impl / trait : `obj.method(a, b)` -> CALL_MONO(self=obj, a, b) !
+        if tty >= 16 and te.ty_kind[tty] == TYK_STRUCT:
+            let st_idx_m: int = te.ty_a[tty]
+            let sm_fidx: int = v3_find_struct_method(te, te.st_name_sym[st_idx_m], msym)
+            if sm_fidx >= 0:
+                let sm_ac: int = ast.nd[nd]
+                let sm_avs: i64[] = i64_buf(sm_ac + 2)
+                let sm_atys: i64[] = i64_buf(sm_ac + 2)
+                sm_avs[0] = tv
+                sm_atys[0] = tty
+                let mut sm_i: int = 0
+                while sm_i < sm_ac:
+                    sm_avs[sm_i + 1] = lc_lower_expr(lc, ast.list_pool[ast.nc[nd] + sm_i])
+                    sm_atys[sm_i + 1] = ir.vreg_ty[sm_avs[sm_i + 1]]
+                    sm_i += 1
+                let sm_mid: int = v3_mono_get_or_create(te, sm_fidx, sm_atys, sm_ac + 1)
+                let sm_rty: int = te.mono_ret_ty[sm_mid]
+                let mut sm_dst: int = -1
+                if sm_rty != TY_VOID: sm_dst = ir_new_vreg(ir, sm_rty)
+                let sm_cs: int = ir_push_call_args(ir, sm_avs, sm_ac + 1)
+                ir_emit(ir, IR_CALL, sm_dst, sm_cs, sm_ac + 1, (CALL_MONO << 20) | sm_mid)
+                return sm_dst
         return -1
     if k == ND_CALL:
         let cal: int = ast.na[nd]
         let astart: int = ast.nb[nd]
         let argc: int = ast.nc[nd]
+        // 0a. Appel direct de closure/lambda : f(a, b) ou (|x| x+1)(5) -> inline zero-cost !
+        let cal_lam: int = lc_resolve_lambda_nd(lc, cal)
+        if cal_lam >= 0:
+            let lavs_c: i64[] = i64_buf(argc + 1)
+            let latys_c: i64[] = i64_buf(argc + 1)
+            let mut lai_c: int = 0
+            while lai_c < argc:
+                lavs_c[lai_c] = lc_lower_expr(lc, ast.list_pool[astart + lai_c])
+                latys_c[lai_c] = ir.vreg_ty[lavs_c[lai_c]]
+                lai_c += 1
+            return lc_lower_lambda_call(lc, cal_lam, lavs_c, latys_c, argc)
+        // 0b. Fonction d'ordre superieur avec argument closure : `apply(|x| x+k, 10)` -> specialisation inline zero-cost !
+        if ast.nk[cal] == ND_IDENT:
+            let mut has_lam_arg: bool = false
+            let mut hi_l: int = 0
+            while hi_l < argc:
+                if lc_resolve_lambda_nd(lc, ast.list_pool[astart + hi_l]) >= 0:
+                    has_lam_arg = true
+                    break
+                hi_l += 1
+            if has_lam_arg:
+                let ho_fidx: int = v3_find_fn_by_sym(te, ast.na[cal])
+                if ho_fidx >= 0:
+                    let ho_fnd: int = te.fn_node[ho_fidx]
+                    let ho_pst: int = ast.nb[ho_fnd]
+                    let ho_pcnt: int = ast.nc[ho_fnd]
+                    let ho_blk: int = ast.ne[ho_fnd]
+                    let ho_avs: i64[] = i64_buf(argc + 1)
+                    let ho_atys: i64[] = i64_buf(argc + 1)
+                    let ho_lams: i64[] = i64_buf(argc + 1)
+                    let mut hi_2: int = 0
+                    while hi_2 < argc:
+                        let arg_n_h: int = ast.list_pool[astart + hi_2]
+                        let l_h: int = lc_resolve_lambda_nd(lc, arg_n_h)
+                        ho_lams[hi_2] = l_h
+                        if l_h < 0:
+                            ho_avs[hi_2] = lc_lower_expr(lc, arg_n_h)
+                            ho_atys[hi_2] = ir.vreg_ty[ho_avs[hi_2]]
+                        hi_2 += 1
+                    let sv_ho: int = lc.v_cnt
+                    let mut pi_ho: int = 0
+                    while pi_ho < ho_pcnt and pi_ho < argc:
+                        let ps_ho: int = ast.list_pool[ho_pst + pi_ho * 2]
+                        if ho_lams[pi_ho] >= 0:
+                            lc_bind_lambda(lc, ps_ho, ho_lams[pi_ho])
+                        else:
+                            lc_bind(lc, ps_ho, ho_avs[pi_ho], ho_atys[pi_ho])
+                        pi_ho += 1
+                    let old_rl_h: int = lc.lam_ret_lbl
+                    let old_rv_h: int = lc.lam_ret_vreg
+                    let r_lbl_h: int = ir_new_label(ir)
+                    let r_vr_h: int = ir_new_vreg(ir, TY_I64)
+                    ir_emit(ir, IR_CONST_I, r_vr_h, 0, 0, 0)
+                    lc.lam_ret_lbl = r_lbl_h
+                    lc.lam_ret_vreg = r_vr_h
+                    if ho_blk >= 0: lc_lower_stmts(lc, ast.na[ho_blk], ast.nb[ho_blk])
+                    ir_emit(ir, IR_LABEL, 0, r_lbl_h, 0, 0)
+                    lc.lam_ret_lbl = old_rl_h
+                    lc.lam_ret_vreg = old_rv_h
+                    lc.v_cnt = sv_ho
+                    return r_vr_h
         // Fusion 0-allocation AVANT evaluation des args : ord(s[i]) -> 1 instruction IR_LOAD_IDX u8 !
         if ast.nk[cal] == ND_IDENT and argc == 1 and v3_sym_is(ast.syms, ast.na[cal], "ord"):
             let a0_n: int = ast.list_pool[astart]
@@ -1267,8 +1564,71 @@ fn lc_lower_expr(lc: V3LowerCtx, nd: int) -> int:
                 let cas: int = ir_push_call_args(ir, avs, 1)
                 ir_emit(ir, IR_CALL, dst, cas, 1, (CALL_BUILTIN << 20) | BI_F64_BUF)
                 return dst
-            let sidx_c: int = v3_find_struct_by_sym(te, csym)
+            if v3_sym_is(st, csym, "atomic_new") and argc == 1:
+                let dst_an: int = ir_new_vreg(ir, TY_PTR)
+                let cas_an: int = ir_push_call_args(ir, avs, 1)
+                ir_emit(ir, IR_CALL, dst_an, cas_an, 1, (CALL_BUILTIN << 20) | BI_ATOMIC_NEW)
+                return dst_an
+            if v3_sym_is(st, csym, "atomic_load") and argc == 1:
+                let dst_al: int = ir_new_vreg(ir, TY_I64)
+                let cas_al: int = ir_push_call_args(ir, avs, 1)
+                ir_emit(ir, IR_CALL, dst_al, cas_al, 1, (CALL_BUILTIN << 20) | BI_ATOMIC_LOAD)
+                return dst_al
+            if v3_sym_is(st, csym, "atomic_store") and argc == 2:
+                let cas_as: int = ir_push_call_args(ir, avs, 2)
+                ir_emit(ir, IR_CALL, -1, cas_as, 2, (CALL_BUILTIN << 20) | BI_ATOMIC_STORE)
+                return -1
+            if v3_sym_is(st, csym, "atomic_add") and argc == 2:
+                let dst_aa2: int = ir_new_vreg(ir, TY_I64)
+                let cas_aa2: int = ir_push_call_args(ir, avs, 2)
+                ir_emit(ir, IR_CALL, dst_aa2, cas_aa2, 2, (CALL_BUILTIN << 20) | BI_ATOMIC_ADD)
+                return dst_aa2
+            if v3_sym_is(st, csym, "atomic_cas") and argc == 3:
+                let dst_ac: int = ir_new_vreg(ir, TY_BOOL)
+                let cas_ac: int = ir_push_call_args(ir, avs, 3)
+                ir_emit(ir, IR_CALL, dst_ac, cas_ac, 3, (CALL_BUILTIN << 20) | BI_ATOMIC_CAS)
+                return dst_ac
+            if v3_sym_is(st, csym, "mutex_new") and argc == 0:
+                let dst_mn2: int = ir_new_vreg(ir, TY_PTR)
+                ir_emit(ir, IR_CALL, dst_mn2, 0, 0, (CALL_BUILTIN << 20) | BI_MUTEX_NEW)
+                return dst_mn2
+            if v3_sym_is(st, csym, "mutex_lock") and argc == 1:
+                let cas_ml: int = ir_push_call_args(ir, avs, 1)
+                ir_emit(ir, IR_CALL, -1, cas_ml, 1, (CALL_BUILTIN << 20) | BI_MUTEX_LOCK)
+                return -1
+            if v3_sym_is(st, csym, "mutex_unlock") and argc == 1:
+                let cas_mu: int = ir_push_call_args(ir, avs, 1)
+                ir_emit(ir, IR_CALL, -1, cas_mu, 1, (CALL_BUILTIN << 20) | BI_MUTEX_UNLOCK)
+                return -1
+            if v3_sym_is(st, csym, "chan_new") and argc == 1:
+                let dst_cn: int = ir_new_vreg(ir, TY_PTR)
+                let cas_cn: int = ir_push_call_args(ir, avs, 1)
+                ir_emit(ir, IR_CALL, dst_cn, cas_cn, 1, (CALL_BUILTIN << 20) | BI_CHAN_NEW)
+                return dst_cn
+            if v3_sym_is(st, csym, "chan_send") and argc == 2:
+                let cas_cs2: int = ir_push_call_args(ir, avs, 2)
+                ir_emit(ir, IR_CALL, -1, cas_cs2, 2, (CALL_BUILTIN << 20) | BI_CHAN_SEND)
+                return -1
+            if v3_sym_is(st, csym, "chan_recv") and argc == 1:
+                let dst_cr: int = ir_new_vreg(ir, TY_I64)
+                let cas_cr: int = ir_push_call_args(ir, avs, 1)
+                ir_emit(ir, IR_CALL, dst_cr, cas_cr, 1, (CALL_BUILTIN << 20) | BI_CHAN_RECV)
+                return dst_cr
+            if v3_sym_is(st, csym, "chan_len") and argc == 1:
+                let dst_cl: int = ir_new_vreg(ir, TY_I64)
+                let cas_cl: int = ir_push_call_args(ir, avs, 1)
+                ir_emit(ir, IR_CALL, dst_cl, cas_cl, 1, (CALL_BUILTIN << 20) | BI_CHAN_LEN)
+                return dst_cl
+            if v3_sym_is(st, csym, "panic") and argc == 1:
+                let cas_pn: int = ir_push_call_args(ir, avs, 1)
+                ir_emit(ir, IR_CALL, -1, cas_pn, 1, (CALL_BUILTIN << 20) | BI_PANIC)
+                return -1
+            let mut sidx_c: int = v3_find_struct_by_sym(te, csym)
             if sidx_c >= 0:
+                // Utiliser le struct monomorphise concret si generique (`Box[i64](42)`) !
+                let nd_tid_c: int = te.node_ty[nd]
+                if nd_tid_c >= 16 and te.ty_kind[nd_tid_c] == TYK_STRUCT:
+                    sidx_c = te.ty_a[nd_tid_c]
                 // Struct/Entity echappant -> allocation Slab O(1) !
                 let stid: int = te.st_ty_id[sidx_c]
                 let ssz: int = te.ty_size[stid]
@@ -1332,6 +1692,11 @@ fn lc_lower_stmts(lc: V3LowerCtx, start: int, cnt: int) -> int:
         if k == ND_VAR_DECL:
             let vsym: int = ast.na[st]
             let init_nd: int = ast.nd[st]
+            let lam_init: int = lc_resolve_lambda_nd(lc, init_nd)
+            if lam_init >= 0:
+                lc_bind_lambda(lc, vsym, lam_init)
+                i += 1
+                continue
             let mut vty: int = te.node_ty[st]
             if vty == TY_UNK and init_nd >= 0: vty = te.node_ty[init_nd]
             if vty == TY_UNK: vty = TY_I64
@@ -1872,6 +2237,13 @@ fn lc_lower_stmts(lc: V3LowerCtx, start: int, cnt: int) -> int:
         elif k == ND_RETURN:
             let mut rv2: int = -1
             if ast.na[st] >= 0: rv2 = lc_lower_expr(lc, ast.na[st])
+            if lc.lam_ret_lbl >= 0:
+                if rv2 >= 0:
+                    ir.vreg_ty[lc.lam_ret_vreg] = ir.vreg_ty[rv2]
+                    ir_emit(ir, IR_MOV, lc.lam_ret_vreg, rv2, 0, 0)
+                ir_emit(ir, IR_JMP, 0, lc.lam_ret_lbl, 0, 0)
+                i += 1
+                continue
             // Executer les blocs defer en ordre LIFO avant le return !
             let mut di_r: int = lc.defer_top - 1
             while di_r >= 0:
@@ -2488,6 +2860,8 @@ fn v3_ir_optimize(te: V3TypeEnv, f: V3IrFn) -> int:
 fn v3_ir_inline_calls(te: V3TypeEnv, caller: V3IrFn, mono_irs) -> int:
     let n_monos: int = mono_irs.length()
     if caller.icount > 1600: return 0
+    let mut max_cal: int = 56
+    if caller.icount > 350: max_cal = 12
     let mut did_any: int = 0
     let mut pass: int = 0
     while pass < 2:
@@ -2499,7 +2873,7 @@ fn v3_ir_inline_calls(te: V3TypeEnv, caller: V3IrFn, mono_irs) -> int:
                 let tid_c: int = caller.aux[ci_chk] & 1048575
                 if tid_c >= 0 and tid_c < n_monos and tid_c != caller.mono_id:
                     let cal_c: V3IrFn = mono_irs[tid_c]
-                    if cal_c.has_calls == 0 and cal_c.label_count == 0 and cal_c.icount <= 56 and cal_c.lut_count == 0 and cal_c.sw_count == 0 and caller.icount + cal_c.icount <= 2400:
+                    if cal_c.has_calls == 0 and cal_c.label_count == 0 and cal_c.icount <= max_cal and cal_c.lut_count == 0 and cal_c.sw_count == 0 and caller.icount + cal_c.icount <= 2400:
                         changed = 1
                         break
             ci_chk += 1
@@ -2523,7 +2897,7 @@ fn v3_ir_inline_calls(te: V3TypeEnv, caller: V3IrFn, mono_irs) -> int:
                 if tid >= 0 and tid < n_monos and tid != caller.mono_id:
                     let cal: V3IrFn = mono_irs[tid]
                     let grow_est: int = cal.icount * 2 + cal.param_count + 8
-                    if cal.has_calls == 0 and cal.label_count == 0 and cal.icount <= 56 and cal.lut_count == 0 and cal.sw_count == 0 and grow_est <= budget and out_n + grow_est + (caller.icount - i) + 16 < cap_out:
+                    if cal.has_calls == 0 and cal.label_count == 0 and cal.icount <= max_cal and cal.lut_count == 0 and cal.sw_count == 0 and grow_est <= budget and out_n + grow_est + (caller.icount - i) + 16 < cap_out:
                         let call_dst: int = caller.dst[i]
                         let call_as: int = caller.a[i]
                         let call_ac: int = caller.b[i]

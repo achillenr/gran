@@ -93,6 +93,9 @@ const KW_PAR      = 82
 const KW_SOA      = 83
 const KW_STEP     = 84
 const KW_WITH     = 85
+const KW_FROM     = 86
+const KW_PUB      = 87
+const KW_AS       = 88
 
 // --- AST Node kinds (plats en arene `i64[]`) ---
 const ND_PROGRAM      = 1  // a=list_start, b=list_len
@@ -139,6 +142,7 @@ const ND_MATCH        = 41 // a=subj_nd, b=arms_start, c=arm_count, d=is_expr (0
 const ND_MATCH_ARM    = 42 // a=pat_kind (0=wild,1=lit,2=var,3=enum), b=pat_a, c=pat_b, d=body_or_expr_nd
 const ND_TYPE         = 43 // a=base_sym, b=sub_ty1 (-1), c=sub_ty2 (-1), d=is_slice_or_arr (0=plain,1=arr[])
 const ND_RANGE_META   = 44 // a=start_nd, b=end_nd, c=step_nd (-1), d=is_par
+const ND_LAMBDA       = 45 // a=params_start, b=param_count, c=body_nd, d=is_block (0|1)
 
 // --- Table d'interning symboles (O(1), 0 allocation par identifiant!) ---
 struct V3SymTab {
@@ -159,6 +163,7 @@ struct V3Lex {
     tk_pos: i64[],
     tk_len: i64[],
     tk_line: i64[],
+    tk_col: i64[],
     tk_count: int,
     tk_cap: int,
     err_count: int
@@ -166,6 +171,7 @@ struct V3Lex {
 
 struct V3Ast {
     src: bytes,
+    src_name: string,
     syms: V3SymTab,
     nk: i64[],
     na: i64[],
@@ -174,6 +180,10 @@ struct V3Ast {
     nd: i64[],
     ne: i64[],
     nline: i64[],
+    ncol: i64[],
+    g_start: i64[],
+    g_count: i64[],
+    is_pub: i64[],
     ncount: int,
     ncap: int,
     list_pool: i64[],
@@ -341,8 +351,10 @@ fn v3_match_keyword(src: bytes, pos: int, n: int) -> int:
         if n == 2 and src[pos + 1] == 110: return KW_FN
         if v3_bytes_eq_lit(src, pos, n, "for"): return KW_FOR
         if v3_bytes_eq_lit(src, pos, n, "false"): return KW_FALSE
+        if v3_bytes_eq_lit(src, pos, n, "from"): return KW_FROM
     elif c0 == 112:
         if v3_bytes_eq_lit(src, pos, n, "print"): return KW_PRINT
+        if v3_bytes_eq_lit(src, pos, n, "pub"): return KW_PUB
     elif c0 == 108:
         if v3_bytes_eq_lit(src, pos, n, "let"): return KW_LET
     elif c0 == 109:
@@ -380,6 +392,7 @@ fn v3_match_keyword(src: bytes, pos: int, n: int) -> int:
         if v3_bytes_eq_lit(src, pos, n, "not"): return KW_NOT
     elif c0 == 97:
         if v3_bytes_eq_lit(src, pos, n, "and"): return KW_AND
+        if n == 2 and src[pos + 1] == 115: return KW_AS
     elif c0 == 111:
         if n == 2 and src[pos + 1] == 114: return KW_OR
     elif c0 == 115:
@@ -390,17 +403,59 @@ fn v3_match_keyword(src: bytes, pos: int, n: int) -> int:
         if v3_bytes_eq_lit(src, pos, n, "defer"): return KW_DEFER
     return TK_IDENT
 
-fn v3_lex_push(lx: V3Lex, kind: int, pos: int, n: int, ln: int) -> int:
+fn v3_report_diag(src: bytes, fname: string, ln: int, col: int, span: int, msg: string) -> int:
+    let mut fn_lbl: string = fname
+    if fn_lbl == "": fn_lbl = "<input>"
+    let mut c_use: int = col
+    if c_use < 1: c_use = 1
+    let mut sp_use: int = span
+    if sp_use < 1: sp_use = 1
+    print("error: " + msg)
+    print("  --> " + fn_lbl + ":" + str(ln) + ":" + str(c_use))
+    // Extraire la ligne source `ln`
+    let slen: int = src.length()
+    let mut cur_ln: int = 1
+    let mut p: int = 0
+    while p < slen and cur_ln < ln:
+        if src[p] == 10: cur_ln += 1
+        p += 1
+    let mut line_str: string = ""
+    while p < slen and src[p] != 10 and src[p] != 13:
+        line_str = line_str + chr(src[p])
+        p += 1
+    let ln_s: string = str(ln)
+    let mut pad: string = ""
+    let mut pi: int = 0
+    while pi < ln_s.length():
+        pad = pad + " "
+        pi += 1
+    print(pad + " |")
+    print(ln_s + " | " + line_str)
+    let mut carets: string = ""
+    let mut ci: int = 1
+    while ci < c_use:
+        carets = carets + " "
+        ci += 1
+    let mut si: int = 0
+    while si < sp_use:
+        carets = carets + "^"
+        si += 1
+    print(pad + " | " + carets)
+    return 0
+
+fn v3_lex_push_col(lx: V3Lex, kind: int, pos: int, n: int, ln: int, col: int) -> int:
     if lx.tk_count >= lx.tk_cap:
         let ncap: int = lx.tk_cap * 2
         let nk: i64[] = i64_buf(ncap)
         let np: i64[] = i64_buf(ncap)
         let nl: i64[] = i64_buf(ncap)
         let nln: i64[] = i64_buf(ncap)
+        let nco: i64[] = i64_buf(ncap)
         let ok: i64[] = lx.tk_kind
         let op: i64[] = lx.tk_pos
         let ol: i64[] = lx.tk_len
         let oln: i64[] = lx.tk_line
+        let oco: i64[] = lx.tk_col
         let cnt: int = lx.tk_count
         let mut i: int = 0
         while i < cnt:
@@ -408,25 +463,31 @@ fn v3_lex_push(lx: V3Lex, kind: int, pos: int, n: int, ln: int) -> int:
             np[i] = op[i]
             nl[i] = ol[i]
             nln[i] = oln[i]
+            nco[i] = oco[i]
             i += 1
         lx.tk_kind = nk
         lx.tk_pos = np
         lx.tk_len = nl
         lx.tk_line = nln
+        lx.tk_col = nco
         lx.tk_cap = ncap
     let idx: int = lx.tk_count
     lx.tk_kind[idx] = kind
     lx.tk_pos[idx] = pos
     lx.tk_len[idx] = n
     lx.tk_line[idx] = ln
+    lx.tk_col[idx] = col
     lx.tk_count = idx + 1
     return idx
+
+fn v3_lex_push(lx: V3Lex, kind: int, pos: int, n: int, ln: int) -> int:
+    return v3_lex_push_col(lx, kind, pos, n, ln, 1)
 
 fn v3_tokenize(src: bytes) -> V3Lex:
     let slen: int = src.length()
     let mut cap: int = (slen >> 1) + 64
     if cap < 256: cap = 256
-    let lx: V3Lex = V3Lex(src, slen, i64_buf(cap), i64_buf(cap), i64_buf(cap), i64_buf(cap), 0, cap, 0)
+    let lx: V3Lex = V3Lex(src, slen, i64_buf(cap), i64_buf(cap), i64_buf(cap), i64_buf(cap), i64_buf(cap), 0, cap, 0)
 
     let ind_stack: i64[] = i64_buf(128)
     ind_stack[0] = 0
@@ -434,6 +495,7 @@ fn v3_tokenize(src: bytes) -> V3Lex:
     let mut paren_depth: int = 0
     let mut pos: int = 0
     let mut line: int = 1
+    let mut line_start: int = 0
     let mut at_bol: int = 1
 
     if slen >= 3 and src[0] == 239 and src[1] == 187 and src[2] == 191:
@@ -460,6 +522,7 @@ fn v3_tokenize(src: bytes) -> V3Lex:
             if c_chk == 10:
                 line += 1
                 pos += 1
+                line_start = pos
                 continue
             if c_chk == 47 and pos + 1 < slen and src[pos + 1] == 47:
                 while pos < slen and src[pos] != 10: pos += 1
@@ -486,6 +549,7 @@ fn v3_tokenize(src: bytes) -> V3Lex:
                     v3_lex_push(lx, TK_NEWLINE, pos, 1, line)
             line += 1
             pos += 1
+            line_start = pos
             at_bol = 1
             continue
         if c == 47 and pos + 1 < slen and src[pos + 1] == 47:
@@ -502,9 +566,9 @@ fn v3_tokenize(src: bytes) -> V3Lex:
                     pos += 1
             if pos < slen: pos += 1
             else:
-                print("Erreur [Ligne " + str(line) + "] : Chaine non terminee")
+                v3_report_diag(src, "", line, st - line_start + 1, 1, "unterminated string literal")
                 lx.err_count = lx.err_count + 1
-            v3_lex_push(lx, TK_STR, st, pos - st, line)
+            v3_lex_push_col(lx, TK_STR, st, pos - st, line, st - line_start + 1)
             continue
         if v3_is_digit(c):
             let st: int = pos
@@ -525,15 +589,15 @@ fn v3_tokenize(src: bytes) -> V3Lex:
                     pos += 1
                     if pos < slen and (src[pos] == 43 or src[pos] == 45): pos += 1
                     while pos < slen and v3_is_digit(src[pos]): pos += 1
-            if is_fl == 1: v3_lex_push(lx, TK_FLOAT, st, pos - st, line)
-            else: v3_lex_push(lx, TK_INT, st, pos - st, line)
+            if is_fl == 1: v3_lex_push_col(lx, TK_FLOAT, st, pos - st, line, st - line_start + 1)
+            else: v3_lex_push_col(lx, TK_INT, st, pos - st, line, st - line_start + 1)
             continue
         if v3_is_alpha(c):
             let st: int = pos
             pos += 1
             while pos < slen and v3_is_alnum(src[pos]): pos += 1
             let n: int = pos - st
-            v3_lex_push(lx, v3_match_keyword(src, st, n), st, n, line)
+            v3_lex_push_col(lx, v3_match_keyword(src, st, n), st, n, line, st - line_start + 1)
             continue
 
         let mut c2: int = 0
@@ -697,7 +761,7 @@ fn v3_tokenize(src: bytes) -> V3Lex:
 // --- Constructeur AST plat en arene ---
 fn v3_ast_new(src: bytes) -> V3Ast:
     let cap: int = 512
-    return V3Ast(src, v3_sym_new(), i64_buf(cap), i64_buf(cap), i64_buf(cap), i64_buf(cap), i64_buf(cap), i64_buf(cap), i64_buf(cap), 0, cap, i64_buf(cap), 0, cap, bb_new(512), f64_buf(128), 0, 128, 0)
+    return V3Ast(src, "", v3_sym_new(), i64_buf(cap), i64_buf(cap), i64_buf(cap), i64_buf(cap), i64_buf(cap), i64_buf(cap), i64_buf(cap), i64_buf(cap), i64_buf(cap), i64_buf(cap), i64_buf(cap), 0, cap, i64_buf(cap), 0, cap, bb_new(512), f64_buf(128), 0, 128, 0)
 
 fn v3_ast_node5(ast: V3Ast, k: int, a: int, b: int, c: int, d: int, e: int, ln: int) -> int:
     if ast.ncount >= ast.ncap:
@@ -709,6 +773,10 @@ fn v3_ast_node5(ast: V3Ast, k: int, a: int, b: int, c: int, d: int, e: int, ln: 
         let nd2: i64[] = i64_buf(ncap)
         let ne2: i64[] = i64_buf(ncap)
         let nl2: i64[] = i64_buf(ncap)
+        let nco2: i64[] = i64_buf(ncap)
+        let gs2: i64[] = i64_buf(ncap)
+        let gc2: i64[] = i64_buf(ncap)
+        let ip2: i64[] = i64_buf(ncap)
         let n: int = ast.ncount
         let mut i: int = 0
         while i < n:
@@ -719,6 +787,10 @@ fn v3_ast_node5(ast: V3Ast, k: int, a: int, b: int, c: int, d: int, e: int, ln: 
             nd2[i] = ast.nd[i]
             ne2[i] = ast.ne[i]
             nl2[i] = ast.nline[i]
+            nco2[i] = ast.ncol[i]
+            gs2[i] = ast.g_start[i]
+            gc2[i] = ast.g_count[i]
+            ip2[i] = ast.is_pub[i]
             i += 1
         ast.nk = nk2
         ast.na = na2
@@ -727,6 +799,10 @@ fn v3_ast_node5(ast: V3Ast, k: int, a: int, b: int, c: int, d: int, e: int, ln: 
         ast.nd = nd2
         ast.ne = ne2
         ast.nline = nl2
+        ast.ncol = nco2
+        ast.g_start = gs2
+        ast.g_count = gc2
+        ast.is_pub = ip2
         ast.ncap = ncap
     let id: int = ast.ncount
     ast.nk[id] = k
@@ -736,6 +812,10 @@ fn v3_ast_node5(ast: V3Ast, k: int, a: int, b: int, c: int, d: int, e: int, ln: 
     ast.nd[id] = d
     ast.ne[id] = e
     ast.nline[id] = ln
+    ast.ncol[id] = 1
+    ast.g_start[id] = 0
+    ast.g_count[id] = 0
+    ast.is_pub[id] = 0
     ast.ncount = id + 1
     return id
 
@@ -832,8 +912,50 @@ struct V3Parser { lx: V3Lex, ast: V3Ast, cur: int }
 
 fn p_kind(p: V3Parser) -> int: return p.lx.tk_kind[p.cur]
 fn p_line(p: V3Parser) -> int: return p.lx.tk_line[p.cur]
+fn p_col(p: V3Parser) -> int:  return p.lx.tk_col[p.cur]
 fn p_pos(p: V3Parser) -> int:  return p.lx.tk_pos[p.cur]
 fn p_len(p: V3Parser) -> int:  return p.lx.tk_len[p.cur]
+
+// Parse `[T, U: Trait]` -> packed (g_start << 16) | g_count (paires tp_sym, bound_sym)
+fn p_parse_generic_params(p: V3Parser) -> int:
+    if p_kind(p) != TK_LBRACK: return 0
+    p.cur = p.cur + 1
+    let gtmp: i64[] = i64_buf(32)
+    let mut gcnt: int = 0
+    while p_kind(p) != TK_RBRACK and p_kind(p) != TK_EOF:
+        let tp: int = p_intern_cur(p)
+        let mut bnd: int = -1
+        if p_kind(p) == TK_COLON:
+            p.cur = p.cur + 1
+            bnd = p_intern_cur(p)
+        gtmp[gcnt * 2] = tp
+        gtmp[gcnt * 2 + 1] = bnd
+        gcnt += 1
+        if p_kind(p) == TK_COMMA: p.cur = p.cur + 1
+        else: break
+    if p_kind(p) == TK_RBRACK: p.cur = p.cur + 1
+    let gs: int = v3_ast_commit_list(p.ast, gtmp, gcnt * 2)
+    return (gs << 16) | gcnt
+
+// Regarde si `[Type, ...](` est un appel generique explicite (ex: Box[i64](42))
+fn p_looks_like_generic_call(p: V3Parser) -> bool:
+    if p_kind(p) != TK_LBRACK: return false
+    let mut depth: int = 0
+    let mut idx: int = p.cur
+    let lim: int = p.lx.tk_count
+    while idx < lim:
+        let tk: int = p.lx.tk_kind[idx]
+        if tk == TK_LBRACK: depth += 1
+        elif tk == TK_RBRACK:
+            depth -= 1
+            if depth == 0:
+                if idx + 1 < lim and p.lx.tk_kind[idx + 1] == TK_LPAREN:
+                    return true
+                return false
+        elif tk == TK_NEWLINE or tk == TK_EOF or tk == TK_COLON or tk == TK_DOTDOT:
+            return false
+        idx += 1
+    return false
 
 fn p_peek_kind(p: V3Parser, delta: int) -> int:
     let idx: int = p.cur + delta
@@ -993,9 +1115,35 @@ fn p_parse_primary(p: V3Parser) -> int:
         return v3_ast_node(p.ast, ND_LIT_NULL, 0, 0, 0, 0, ln)
     if k == KW_MATCH:
         return p_parse_match_common(p, 1)
+    if k == TK_PIPE:
+        // Closure / Lambda : |x, y| expr  ou  || expr  ou  |x|:\n ...
+        p.cur = p.cur + 1
+        let lptmp: i64[] = i64_buf(32)
+        let mut lpcnt: int = 0
+        while p_kind(p) != TK_PIPE and p_kind(p) != TK_EOF:
+            if p_kind(p) == TK_IDENT:
+                lptmp[lpcnt] = p_intern_cur(p)
+                if p_kind(p) == TK_COLON:
+                    p.cur = p.cur + 1
+                    p_parse_type(p)
+                lpcnt += 1
+            if p_kind(p) == TK_COMMA: p.cur = p.cur + 1
+            else: break
+        if p_kind(p) == TK_PIPE: p.cur = p.cur + 1
+        let lpst: int = v3_ast_commit_list(p.ast, lptmp, lpcnt)
+        if p_kind(p) == TK_COLON:
+            p.cur = p.cur + 1
+            p_skip_nl(p)
+            let lblk: int = p_parse_block(p)
+            return v3_ast_node(p.ast, ND_LAMBDA, lpst, lpcnt, lblk, 1, ln)
+        let lexp: int = p_parse_expr(p)
+        return v3_ast_node(p.ast, ND_LAMBDA, lpst, lpcnt, lexp, 0, ln)
     if k == TK_IDENT:
+        let col_id: int = p_col(p)
         let sid: int = p_intern_cur(p)
-        return v3_ast_node(p.ast, ND_IDENT, sid, 0, 0, 0, ln)
+        let id_nd: int = v3_ast_node(p.ast, ND_IDENT, sid, 0, 0, 0, ln)
+        p.ast.ncol[id_nd] = col_id
+        return id_nd
     if k == TK_LPAREN:
         p.cur = p.cur + 1
         let inner: int = p_parse_expr(p)
@@ -1033,6 +1181,9 @@ fn p_parse_primary(p: V3Parser) -> int:
         if p_kind(p) == TK_RBRACE: p.cur = p.cur + 1
         let st: int = v3_ast_commit_list(p.ast, tmp, cnt * 2)
         return v3_ast_node(p.ast, ND_DICT_LIT, st, cnt, 0, 0, ln)
+    if k != TK_EOF and k != TK_NEWLINE and k != TK_DEDENT:
+        v3_report_diag(p.lx.src, p.ast.src_name, ln, p_col(p), n, "unexpected token in expression")
+        p.ast.err_count = p.ast.err_count + 1
     p.cur = p.cur + 1
     return v3_ast_node(p.ast, ND_LIT_NULL, 0, 0, 0, 0, ln)
 
@@ -1042,11 +1193,32 @@ fn p_parse_postfix(p: V3Parser) -> int:
         let k: int = p_kind(p)
         let ln: int = p_line(p)
         if k == TK_LPAREN:
+            let ccol: int = p_col(p)
             p.cur = p.cur + 1
             let packed: int = p_parse_call_args(p)
             let astart: int = packed >> 20
             let argc: int = packed & 1048575
             node = v3_ast_node(p.ast, ND_CALL, node, astart, argc, 0, ln)
+            p.ast.ncol[node] = ccol
+        elif k == TK_LBRACK and p.ast.nk[node] == ND_IDENT and p_looks_like_generic_call(p):
+            // Appel generique explicite : Box[i64](42) ou id[f64](3.14)
+            let ccol_g: int = p_col(p)
+            p.cur = p.cur + 1 // '['
+            let gtmp_c: i64[] = i64_buf(16)
+            let mut gcnt_c: int = 0
+            while p_kind(p) != TK_RBRACK and p_kind(p) != TK_EOF:
+                gtmp_c[gcnt_c] = p_parse_type(p)
+                gcnt_c += 1
+                if p_kind(p) == TK_COMMA: p.cur = p.cur + 1
+                else: break
+            if p_kind(p) == TK_RBRACK: p.cur = p.cur + 1
+            let gstart_c: int = v3_ast_commit_list(p.ast, gtmp_c, gcnt_c)
+            if p_kind(p) == TK_LPAREN: p.cur = p.cur + 1
+            let packed_g: int = p_parse_call_args(p)
+            node = v3_ast_node(p.ast, ND_CALL, node, packed_g >> 20, packed_g & 1048575, 0, ln)
+            p.ast.g_start[node] = gstart_c
+            p.ast.g_count[node] = gcnt_c
+            p.ast.ncol[node] = ccol_g
         elif k == TK_DOT:
             p.cur = p.cur + 1
             let msym: int = p_intern_cur(p)
@@ -1188,8 +1360,10 @@ fn p_parse_block(p: V3Parser) -> int:
 
 fn p_parse_fn_decl(p: V3Parser) -> int:
     let ln: int = p_line(p)
+    let col_fn: int = p_col(p)
     p.cur = p.cur + 1 // 'fn'
     let name_sym: int = p_intern_cur(p)
+    let gpack: int = p_parse_generic_params(p)
     if p_kind(p) == TK_LPAREN: p.cur = p.cur + 1
     let ptmp: i64[] = i64_buf(64)
     let mut pcnt: int = 0
@@ -1221,12 +1395,18 @@ fn p_parse_fn_decl(p: V3Parser) -> int:
         if p_kind(p) == TK_INDENT:
             body_nd = p_parse_block(p)
     let pstart: int = v3_ast_commit_list(p.ast, ptmp, pcnt * 2)
-    return v3_ast_node5(p.ast, ND_FN_DECL, name_sym, pstart, pcnt, ret_ty, body_nd, ln)
+    let fnd: int = v3_ast_node5(p.ast, ND_FN_DECL, name_sym, pstart, pcnt, ret_ty, body_nd, ln)
+    p.ast.g_start[fnd] = gpack >> 16
+    p.ast.g_count[fnd] = gpack & 65535
+    p.ast.ncol[fnd] = col_fn
+    return fnd
 
 fn p_parse_struct_or_entity(p: V3Parser, is_entity: int, is_soa: int) -> int:
     let ln: int = p_line(p)
+    let col_st: int = p_col(p)
     p.cur = p.cur + 1 // 'struct' ou 'entity'
     let name_sym: int = p_intern_cur(p)
+    let gpack_s: int = p_parse_generic_params(p)
     let ftmp: i64[] = i64_buf(256)
     let mut fcnt: int = 0
     let mtmp: i64[] = i64_buf(64)
@@ -1287,7 +1467,11 @@ fn p_parse_struct_or_entity(p: V3Parser, is_entity: int, is_soa: int) -> int:
         let ms: int = v3_ast_commit_list(p.ast, mtmp, mcnt)
         mblk = v3_ast_node(p.ast, ND_BLOCK, ms, mcnt, 0, 0, ln)
     let flags: int = is_entity | (is_soa << 1)
-    return v3_ast_node5(p.ast, ND_STRUCT_DECL, name_sym, fstart, fcnt, flags, mblk, ln)
+    let snd: int = v3_ast_node5(p.ast, ND_STRUCT_DECL, name_sym, fstart, fcnt, flags, mblk, ln)
+    p.ast.g_start[snd] = gpack_s >> 16
+    p.ast.g_count[snd] = gpack_s & 65535
+    p.ast.ncol[snd] = col_st
+    return snd
 
 fn p_parse_if_chain(p: V3Parser) -> int:
     let ln: int = p_line(p)
@@ -1337,6 +1521,26 @@ fn p_parse_for(p: V3Parser, is_par: int) -> int:
 fn p_parse_stmt(p: V3Parser) -> int:
     let k: int = p_kind(p)
     let ln: int = p_line(p)
+    if k == KW_PUB:
+        p.cur = p.cur + 1
+        let inner_pub: int = p_parse_stmt(p)
+        p.ast.is_pub[inner_pub] = 1
+        return inner_pub
+    if k == KW_FROM:
+        // from math import lerp, clamp
+        p.cur = p.cur + 1
+        let msym_f: int = p_intern_cur(p)
+        if p_kind(p) == KW_IMPORT: p.cur = p.cur + 1
+        let itmp_f: i64[] = i64_buf(32)
+        let mut icnt_f: int = 0
+        while p_kind(p) != TK_NEWLINE and p_kind(p) != TK_EOF:
+            itmp_f[icnt_f] = p_intern_cur(p)
+            icnt_f += 1
+            if p_kind(p) == TK_COMMA: p.cur = p.cur + 1
+            else: break
+        p_skip_nl(p)
+        let ist_f: int = v3_ast_commit_list(p.ast, itmp_f, icnt_f)
+        return v3_ast_node(p.ast, ND_IMPORT, -1, msym_f, ist_f, icnt_f, ln)
     if k == KW_FN:
         return p_parse_fn_decl(p)
     if k == KW_SOA:
@@ -1442,9 +1646,21 @@ fn p_parse_stmt(p: V3Parser) -> int:
         return v3_ast_node5(p.ast, ND_EXTERN_DECL, fn_sym, dll_nd, sym_nd, epst, emeta, ln)
     if k == KW_IMPORT:
         p.cur = p.cur + 1
-        let imp_str: int = p_parse_primary(p)
+        if p_kind(p) == TK_STR:
+            let imp_str: int = p_parse_primary(p)
+            p_skip_nl(p)
+            return v3_ast_node(p.ast, ND_IMPORT, imp_str, -1, 0, 0, ln)
+        // import math  (ou import std.utf8)
+        let mut msym_i: int = p_intern_cur(p)
+        while p_kind(p) == TK_DOT:
+            p.cur = p.cur + 1
+            msym_i = p_intern_cur(p)
+        let mut alias_i: int = msym_i
+        if p_kind(p) == KW_AS:
+            p.cur = p.cur + 1
+            alias_i = p_intern_cur(p)
         p_skip_nl(p)
-        return v3_ast_node(p.ast, ND_IMPORT, imp_str, 0, 0, 0, ln)
+        return v3_ast_node(p.ast, ND_IMPORT, -1, alias_i, 0, 0, ln)
     if k == KW_COMPTIME or k == KW_LET or k == KW_VAR or k == KW_CONST:
         let mut flags: int = 0
         if k == KW_COMPTIME:
