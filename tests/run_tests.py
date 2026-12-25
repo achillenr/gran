@@ -335,6 +335,7 @@ def main() -> int:
                 "tests/test_v3_lot2_raii.py",
                 "tests/test_v3_lot3_lang.py",
                 "tests/test_v3_lot4_std.py",
+                "tests/test_v3_lot5_elf_lsp.py",
             ]
             for v3t in v3_tests:
                 tp = ROOT / v3t

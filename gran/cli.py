@@ -77,12 +77,14 @@ def compile_source_to_exe(
     source_path: Optional[str] = None,
     release: bool = False,
     avx2: bool = False,
+    debug: bool = False,
+    target: Optional[str] = None,
     use_v3: bool = False,
     pgo_gen: bool = False,
     pgo_use: Optional[str] = None,
     dump_types: bool = False,
 ) -> str:
-    """Compile un code source Gran en exécutable PE32+ x86-64 pur machine (v3 ou v2.4)."""
+    """Compile un code source Gran en exécutable natif x86-64 pur machine (PE32+ ou Linux ELF64)."""
     direct_compiler = _find_direct_compiler(use_v3=use_v3)
 
     temp_src = None
@@ -98,6 +100,10 @@ def compile_source_to_exe(
         cmd = [str(direct_compiler), src_file, "-o", output_exe_path]
         if release:
             cmd.append("--release")
+        if debug:
+            cmd.append("--debug")
+        if target:
+            cmd.extend(["--target", target])
         if avx2:
             cmd.append("--avx2")
         if pgo_gen:
@@ -127,23 +133,28 @@ def cmd_compile(args):
         print(f"Erreur : Le fichier '{input_path}' n'existe pas.", file=sys.stderr)
         sys.exit(1)
 
-    output_exe = Path(args.output) if args.output else input_path.with_suffix(".exe")
+    target = getattr(args, "target", None)
+    default_ext = ".elf" if target == "linux-x64" else ".exe"
+    output_exe = Path(args.output) if args.output else input_path.with_suffix(default_ext)
 
     try:
-        use_v3 = getattr(args, "v3", False)
+        use_v3 = getattr(args, "v3", False) or (target == "linux-x64") or getattr(args, "debug", False)
         exe_path = compile_source_to_exe(
             None,
             str(output_exe),
             source_path=str(input_path.resolve()),
             release=getattr(args, "release", False),
             avx2=getattr(args, "avx2", False),
+            debug=getattr(args, "debug", False),
+            target=target,
             use_v3=use_v3,
             pgo_gen=getattr(args, "pgo_gen", False),
             pgo_use=getattr(args, "pgo_use", None),
             dump_types=getattr(args, "dump_types", False),
         )
         ver_lbl = "Gran v3.0" if use_v3 else "Gran"
-        print(f"[OK] Binaire exécutable PE32+ généré directement (100% {ver_lbl} pur machine) : {exe_path}")
+        fmt_lbl = "ELF64 Linux" if target == "linux-x64" else "PE32+"
+        print(f"[OK] Binaire exécutable {fmt_lbl} généré directement (100% {ver_lbl} pur machine) : {exe_path}")
     except CompilerError as e:
         print(f"Erreur : {e}", file=sys.stderr)
         sys.exit(1)
@@ -289,6 +300,16 @@ def cmd_repl(args):
                     pass
 
 
+def cmd_lsp(args):
+    from gran.lsp_server import run_lsp_stdio
+    try:
+        compiler = _find_direct_compiler(use_v3=True)
+    except CompilerError as e:
+        print(f"Erreur : {e}", file=sys.stderr)
+        sys.exit(1)
+    sys.exit(run_lsp_stdio(compiler))
+
+
 def cmd_bootstrap(args):
     from gran.bootstrap import bootstrap_compilers, bootstrap_v3
     repo_root = Path(__file__).resolve().parent.parent
@@ -336,10 +357,12 @@ def main():
     run_parser.add_argument("extra_args", nargs=argparse.REMAINDER, help="Arguments à passer au programme")
     run_parser.set_defaults(func=cmd_run)
 
-    compile_parser = subparsers.add_parser("compile", help="Compiler un fichier .gran en exécutable Windows (.exe)")
+    compile_parser = subparsers.add_parser("compile", help="Compiler un fichier .gran en exécutable natif (Windows PE32+ ou Linux ELF64)")
     compile_parser.add_argument("input_file", help="Chemin du fichier source .gran")
-    compile_parser.add_argument("-o", "--output", help="Chemin du fichier .exe de sortie")
+    compile_parser.add_argument("-o", "--output", help="Chemin du fichier binaire de sortie")
     compile_parser.add_argument("--v3", action="store_true", help="Utiliser le compilateur natif Gran v3.0 (Micro-IR/AVX2)")
+    compile_parser.add_argument("--target", choices=["win64", "linux-x64"], default=None, help="Cible binaire (win64 PE32+ ou linux-x64 ELF64)")
+    compile_parser.add_argument("--debug", action="store_true", help="Activer bounds-checks stricts + stack trace lisible (v3)")
     compile_parser.add_argument("--release", action="store_true", help="Activer les optimisations agressives (--release)")
     compile_parser.add_argument("--avx2", action="store_true", help="Activer la vectorisation AVX2/FMA3")
     compile_parser.add_argument("--pgo-gen", action="store_true", help="Générer un binaire instrumenté PGO (v3)")
@@ -349,6 +372,9 @@ def main():
 
     repl_parser = subparsers.add_parser("repl", help="Lancer la boucle interactive REPL Gran")
     repl_parser.set_defaults(func=cmd_repl)
+
+    lsp_parser = subparsers.add_parser("lsp", help="Lancer le serveur Language Server Protocol (JSON-RPC stdin/stdout)")
+    lsp_parser.set_defaults(func=cmd_lsp)
 
     parsed_args = parser.parse_args()
     parsed_args.func(parsed_args)

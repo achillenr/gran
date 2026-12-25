@@ -2681,6 +2681,7 @@ fn v3_try_emit_u8_stencil_loop(f: V3IrFn, start_i: int, ra: V3RegAlloc, spill_ba
 // --- Emission complete d'une fonction Micro-IR -> x86-64 (IPRA + Linear Scan + Isel) ---
 fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_patches, iat_patches, pdata_entries, rt_table, mono_offs: i64[], mono_patches, ext_iat_keys) -> int:
     let debug_mode: bool = (rt_table["v3_debug_mode"] == 1)
+    let linux_mode: bool = (rt_table["v3_target_linux"] == 1)
     if not debug_mode:
         if v3_try_emit_binary_rec_ipra(te, f, text, pdata_entries, mono_offs):
             return 0
@@ -2768,31 +2769,39 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
             xi += 1
         prolog_sz = text.len - fn_start
 
-    // Init Win32 dans main : UTF-8 console, hStdOut (R12), hHeap (R13), rt_ctx Slab/Args (R15)
+    // Init Win32 ou Linux syscalls dans main
     if is_main:
-        x_mov_ri64(text, RCX, 65001)
-        v3_call_iat(text, iat_patches, "iat_setconcp")
-        x_mov_ri64(text, RCX, -11)
-        v3_call_iat(text, iat_patches, "iat_std")
-        x_mov_rr(text, R12, RAX)
-        v3_call_iat(text, iat_patches, "iat_getheap")
-        x_mov_rr(text, R13, RAX)
-        if rt_table["v3_slab_alloc"] != null or rt_table["v3_init_args"] != null or rt_table["v3_pgo_dump"] != null:
-            x_mov_rr(text, RCX, R13)
-            x_mov_ri64(text, RDX, 8) // HEAP_ZERO_MEMORY
-            x_mov_ri64(text, R8, 256)
-            v3_call_iat(text, iat_patches, "iat_heapalloc")
-            x_mov_rr(text, R15, RAX)
-        if rt_table["v3_pgo_dump"] != null:
-            let pgo_n: int = rt_table["pgo_mono_cnt"]
-            x_mov_rr(text, RCX, R13)
-            x_mov_ri64(text, RDX, 8)
-            x_mov_ri64(text, R8, (pgo_n + 2) * 8)
-            v3_call_iat(text, iat_patches, "iat_heapalloc")
-            x_mov_mr(text, R15, 96, RAX)
-        if rt_table["v3_init_args"] != null:
-            let ia_off: int = rt_table["v3_init_args"]
-            x_call_rel32(text, ia_off - (text.len + 5))
+        if linux_mode:
+            x_mov_ri64(text, R12, 1) // stdout fd = 1
+            if rt_table["v3_slab_alloc"] != null:
+                x_mov_ri64(text, RCX, 4096)
+                let lmm_o: int = rt_table["v3_linux_mmap"]
+                x_call_rel32(text, lmm_o - (text.len + 5))
+                x_mov_rr(text, R15, RAX)
+        else:
+            x_mov_ri64(text, RCX, 65001)
+            v3_call_iat(text, iat_patches, "iat_setconcp")
+            x_mov_ri64(text, RCX, -11)
+            v3_call_iat(text, iat_patches, "iat_std")
+            x_mov_rr(text, R12, RAX)
+            v3_call_iat(text, iat_patches, "iat_getheap")
+            x_mov_rr(text, R13, RAX)
+            if rt_table["v3_slab_alloc"] != null or rt_table["v3_init_args"] != null or rt_table["v3_pgo_dump"] != null:
+                x_mov_rr(text, RCX, R13)
+                x_mov_ri64(text, RDX, 8) // HEAP_ZERO_MEMORY
+                x_mov_ri64(text, R8, 256)
+                v3_call_iat(text, iat_patches, "iat_heapalloc")
+                x_mov_rr(text, R15, RAX)
+            if rt_table["v3_pgo_dump"] != null:
+                let pgo_n: int = rt_table["pgo_mono_cnt"]
+                x_mov_rr(text, RCX, R13)
+                x_mov_ri64(text, RDX, 8)
+                x_mov_ri64(text, R8, (pgo_n + 2) * 8)
+                v3_call_iat(text, iat_patches, "iat_heapalloc")
+                x_mov_mr(text, R15, 96, RAX)
+            if rt_table["v3_init_args"] != null:
+                let ia_off: int = rt_table["v3_init_args"]
+                x_call_rel32(text, ia_off - (text.len + 5))
     elif rt_table["v3_pgo_dump"] != null and f.mono_id >= 0:
         // Instrumentation PGO legere (--pgo-gen) : 2 instructions par entree de fonction !
         x_mov_rm(text, RAX, R15, 96)
@@ -3607,7 +3616,8 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
                     x_call_rel32(text, pf_off - (text.len + 5))
                 elif cid == BI_PRINT_NL:
                     v3_lea_rdata(text, rdata_patches, RCX, crlf_off)
-                    x_mov_ri64(text, RDX, 2)
+                    if linux_mode: x_mov_ri64(text, RDX, 1)
+                    else: x_mov_ri64(text, RDX, 2)
                     let pr2: int = rt_table["v3_print_raw"]
                     x_call_rel32(text, pr2 - (text.len + 5))
                 elif cid == BI_PRINT_SP:
@@ -4020,15 +4030,22 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
                             gv_o = R11
                         x_mov_mr(text, ro_s, foff_s, gv_o)
             else:
-                // CALL_MONO (IPRA: 6 GP + 6 XMM) ou CALL_EXTERN (Win64 ABI positionnel: 4 regs)
-                // Resolution de parallel-move sans cycle ni clobber (critique pour qs_sort(arr, i, hi)!)
+                // CALL_MONO (IPRA: 6 GP + 6 XMM) ou CALL_EXTERN (Win64 ou System V AMD64 sous Linux!)
                 let out_gp: i64[] = i64_buf(6)
-                out_gp[0] = RCX
-                out_gp[1] = RDX
-                out_gp[2] = R8
-                out_gp[3] = R9
-                out_gp[4] = R10
-                out_gp[5] = R11
+                if ckind == CALL_EXTERN and linux_mode:
+                    out_gp[0] = RDI
+                    out_gp[1] = RSI
+                    out_gp[2] = RDX
+                    out_gp[3] = RCX
+                    out_gp[4] = R8
+                    out_gp[5] = R9
+                else:
+                    out_gp[0] = RCX
+                    out_gp[1] = RDX
+                    out_gp[2] = R8
+                    out_gp[3] = R9
+                    out_gp[4] = R10
+                    out_gp[5] = R11
                 let c_v: i64[] = i64_buf(24)
                 let c_src: i64[] = i64_buf(24)
                 let c_dst: i64[] = i64_buf(24)
@@ -4128,14 +4145,20 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
                 if ra.is_xmm[a] == 1: x_load_v_xm(text, ra, a, XMM0, spill_base)
                 else: x_load_v_gp(text, ra, a, RAX, spill_base)
             if is_main:
-                if rt_table["v3_pgo_dump"] != null:
-                    x_mov_rr(text, RBX, RAX)
-                    let pd_o: int = rt_table["v3_pgo_dump"]
-                    x_call_rel32(text, pd_o - (text.len + 5))
-                    x_mov_rr(text, RAX, RBX)
-                if a >= 0: x_mov_rr(text, RCX, RAX)
-                else: x_xor_r32r32(text, RCX, RCX)
-                v3_call_iat(text, iat_patches, "iat_exit")
+                if linux_mode:
+                    if a >= 0: x_mov_rr(text, RDI, RAX)
+                    else: x_xor_r32r32(text, RDI, RDI)
+                    x_mov_ri64(text, RAX, 231) // SYS_exit_group
+                    x_syscall(text)
+                else:
+                    if rt_table["v3_pgo_dump"] != null:
+                        x_mov_rr(text, RBX, RAX)
+                        let pd_o: int = rt_table["v3_pgo_dump"]
+                        x_call_rel32(text, pd_o - (text.len + 5))
+                        x_mov_rr(text, RAX, RBX)
+                    if a >= 0: x_mov_rr(text, RCX, RAX)
+                    else: x_xor_r32r32(text, RCX, RCX)
+                    v3_call_iat(text, iat_patches, "iat_exit")
             else:
                 if i + 1 < f.icount:
                     epilogue_patches[n_epatch] = x_jmp_ph(text)
@@ -4158,11 +4181,16 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
         epi += 1
 
     if is_main:
-        if rt_table["v3_pgo_dump"] != null:
-            let pd_o2: int = rt_table["v3_pgo_dump"]
-            x_call_rel32(text, pd_o2 - (text.len + 5))
-        x_xor_r32r32(text, RCX, RCX)
-        v3_call_iat(text, iat_patches, "iat_exit")
+        if linux_mode:
+            x_xor_r32r32(text, RDI, RDI)
+            x_mov_ri64(text, RAX, 231) // SYS_exit_group(0)
+            x_syscall(text)
+        else:
+            if rt_table["v3_pgo_dump"] != null:
+                let pd_o2: int = rt_table["v3_pgo_dump"]
+                x_call_rel32(text, pd_o2 - (text.len + 5))
+            x_xor_r32r32(text, RCX, RCX)
+            v3_call_iat(text, iat_patches, "iat_exit")
     elif frameless:
         let mut gi: int = ra.n_cs_gp - 1
         while gi >= 0:

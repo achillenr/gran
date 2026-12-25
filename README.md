@@ -9,7 +9,11 @@ Langage de programmation compilé et **véritablement auto-hébergé** (*Stage-2
 - **Micro-IR RISC + Optimiseur & Vectorisation AVX2/FMA3/SSE2** : 24 opcodes RISC, propagation de constantes `i64`/`f64`, DCE multi-passes, LICM, tables LUT 256 octets, *Jump Tables*, divisions magiques, *Zero-Cost Loops* (`for i in a..b`), *noalias* par défaut permettant l'auto-vectorisation **AVX2+FMA3** (`cpuid`-gardé avec fallback SSE2), *Loop Interchange `i-k-j`*, déroulage de récursion et *Whole-Program LTO Tree-Shaking*.
 - **Backend x86-64 IPRA + Linear Scan** : convention d'appel interne libre (0 *shadow space*, 0 `push rbp` sur feuilles, jusqu'à 16 paramètres en registres), allocateur *Linear Scan* sur 14 GP + 16 XMM/YMM, et **PGO intégré** (`--pgo-gen` / `--pgo-use`) avec layout *hot-first*.
 - **Runtime v3 « plus rapide que la libc »** : allocateur **Slab/Free-List 8 classes** + **Arènes** (*Bump Allocator* O(1)), ***SwissTable* SIMD SSE2** pour `dict` (sonde 16 slots/instruction), chaînes `V3Str` (`hash32` caché + SSE2 `pcmpeqb` sur `==`, `replace`, `split`, `join`, `concat_n`), et parallélisme natif **`par for`** (8 threads Win32 *Work-Stealing* sans verrou via `lock xadd`).
-- **Auto-hébergement PE32+ ultra-rapide (`Stage-2 == Stage-3`)** : 5 sections (`.text`, `.rdata`, `.pdata` SEH Win64, `.idata` FFI dynamique, `.reloc` ASLR `0x140000000`), **`gran_v3.exe` = 301 Ko**, auto-compilation en **94 ms**, **`hello.exe` = 3,5 Ko**.
+- **Gestion mémoire sans fuites (RAII/`Drop` déterministe + Move/Borrow + FBIP)** : libération automatique en fin de bloc, `return`, `break`, `continue` et réassignation ; réutilisation *in-place* (FBIP) des chaînes Slab ; prouvé empiriquement à **`DELTA_KB = 0`** sur > 1,6 Go d'allocations cumulées.
+- **Complétude langage, concurrence sûre & DX** : closures/lambdas `|x, y| expr` avec capture lexicale et `.map`/`.filter`/`.reduce` *zero-cost*, génériques explicites (`struct Box[T]`, `fn f[T: Trait]`) + vérification statique des `trait`/`impl`, modules (`import mod`, `from mod import ...`, visibilité `pub`), primitives de concurrence Win32 sans LibC (`AtomicI64` `lock xadd`/`cmpxchg`, `Mutex` `SRWLOCK`, `Channel[T]` borné), diagnostics multi-erreurs `fichier:ligne:col` soulignés (`^^^`), et mode `--debug` (*bounds-checks* stricts + *stack trace* lisible ASLR-safe).
+- **Bibliothèque standard native (`std/`)** : `std/utf8.gran` (RFC 3629), `std/json.gran` (parseur/sérialiseur en arène plate), `std/net.gran` (TCP/UDP `ws2_32.dll` + HTTP/1.1), `std/cli.gran` et `std/time.gran`.
+- **Portabilité Linux ELF64 & LSP** : cross-compilation native `--target linux-x64` (`v3_elf.gran`, binaire statique ELF64 à syscalls directs sans LibC) et serveur JSON-RPC 2.0 `gran lsp` (diagnostics en direct, *hover* sur types inférés, *go-to-definition*).
+- **Auto-hébergement PE32+ ultra-rapide (`Stage-2 == Stage-3`)** : 5 sections (`.text`, `.rdata`, `.pdata` SEH Win64, `.idata` FFI dynamique, `.reloc` ASLR `0x140000000`), **`gran_v3.exe` = 426 Ko**, auto-compilation en **~147 ms**, **`hello.exe` = 3,5 Ko**.
 
 ## Benchmarks (Windows x86-64, médiane de 5 runs, checksums 100 % identiques à C `-O2`)
 
@@ -39,22 +43,22 @@ Langage de programmation compilé et **véritablement auto-hébergé** (*Stage-2
 
 12 algorithmes réels couvrant tout le langage (récursion backtracking, tri + recherche binaire, graphes Dijkstra, stencil 2D `bytes`, solveur linéaire LU `f64`, raytracer 3D, ChaCha20 + CRC32, arbre BST tas échappant, VM bytecode `enum`/`match`, parsing CSV + `dict`, listes dynamiques, FSM binaire `match`/`defer`), **checksums 100 % identiques sur les 7 langages** (médiane de 5 runs, timer interne haute résolution, 3 warmups JIT pour Java 25 et Node 24) :
 
-| Benchmark | **Gran v3.0** | C (`gcc 15 -O3`) | C (`clang 18 -O3`) | Rust (`1.100 -O3`) | Java 25 (JIT) | Node 24 (V8) | Python 3.11 | **Gran / GCC** |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `csv_parse_agg` | **2.84 ms** | 3.90 ms | 4.72 ms | 4.44 ms | 5.89 ms | 5.88 ms | 19.9 ms | **0.73×** |
-| `list_pipeline` | **1.59 ms** | 1.68 ms | 1.56 ms | 1.59 ms | 1.84 ms | 4.45 ms | 31.8 ms | **0.95×** |
-| `heapsort_bsearch` | **29.46 ms** | 26.70 ms | 26.16 ms | 27.89 ms | 29.63 ms | 37.11 ms | 959.2 ms | **1.10×** |
-| `bst_heap` (40k tas) | **14.80 ms** | 12.73 ms | 15.72 ms | 16.31 ms | 15.43 ms | 16.70 ms | 126.4 ms | **1.16×** |
-| `nqueens` (N=12) | **49.34 ms** | 34.91 ms | 40.20 ms | 37.82 ms | 42.14 ms | 59.53 ms | 694.0 ms | **1.41×** |
-| `raytrace` (3D) | **2.87 ms** | 1.91 ms | 2.03 ms | 2.03 ms | 1.83 ms | 2.82 ms | 163.0 ms | **1.50×** |
-| `bytecode_vm` | **7.90 ms** | 4.42 ms | 3.20 ms | 2.98 ms | 3.02 ms | 16.35 ms | 296.8 ms | **1.79×** |
-| `protocol_fsm` | **2.14 ms** | 1.20 ms | 1.30 ms | 1.59 ms | 0.83 ms | 2.16 ms | 89.0 ms | **1.79×** |
-| `dijkstra_grid` | **1.31 ms** | 0.68 ms | 0.93 ms | 0.99 ms | 1.83 ms | 2.21 ms | 44.4 ms | **1.92×** |
-| `lu_solve` (N=200) | **2.00 ms** | 0.86 ms | 0.54 ms | 0.64 ms | 1.27 ms | 2.98 ms | 143.5 ms | **2.31×** |
-| `chacha20_crc32` | **21.85 ms** | 7.17 ms | 6.71 ms | 6.99 ms | 8.61 ms | 12.53 ms | 2120.4 ms | **3.05×** |
-| `game_of_life` | **51.46 ms** | 3.27 ms | 13.97 ms | 35.73 ms | 19.71 ms | 33.65 ms | 2370.1 ms | **15.75×** |
-| **Moy. géométrique** | **1.00×** | **1.81×** | **1.60×** | **1.43×** | **1.35×** | **0.78×** *(Gran plus rapide)* | **~45×** | — |
-| **Taille binaire** | **26.0 KB** | 79.1 KB | 159.5 KB | 202.5 KB | — | — | — | **3.0×–7.8× plus petit** |
+| Benchmark | **Gran v3.0** | C (`gcc 15 -O3`) | C (`clang 18 -O3`) | Rust (`1.100 -O3`) | Java 25 (JIT) | Node 24 (V8) | **Gran / GCC** |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `csv_parse_agg` | **1.98 ms** | 3.83 ms | 4.22 ms | 4.42 ms | 5.60 ms | 5.89 ms | **0.52×** |
+| `game_of_life` | **2.11 ms** | 3.21 ms | 13.87 ms | 35.21 ms | 20.59 ms | 30.44 ms | **0.66×** |
+| `bytecode_vm` | **4.30 ms** | 4.50 ms | 3.33 ms | 3.02 ms | 2.99 ms | 16.44 ms | **0.95×** |
+| `lu_solve` (N=200) | **0.79 ms** | 0.82 ms | 0.55 ms | 0.64 ms | 1.29 ms | 2.99 ms | **0.97×** |
+| `list_pipeline` | **1.64 ms** | 1.53 ms | 1.61 ms | 1.60 ms | 2.18 ms | 4.28 ms | **1.08×** |
+| `heapsort_bsearch` | **31.09 ms** | 27.18 ms | 26.07 ms | 27.73 ms | 28.05 ms | 36.19 ms | **1.14×** |
+| `bst_heap` (40k tas) | **14.99 ms** | 12.94 ms | 16.68 ms | 17.36 ms | 16.55 ms | 16.93 ms | **1.16×** |
+| `raytrace` (3D) | **2.60 ms** | 1.89 ms | 2.11 ms | 2.02 ms | 1.87 ms | 2.89 ms | **1.37×** |
+| `nqueens` (N=12) | **47.15 ms** | 33.99 ms | 38.25 ms | 37.48 ms | 43.05 ms | 58.12 ms | **1.39×** |
+| `protocol_fsm` | **1.87 ms** | 1.27 ms | 1.11 ms | 1.40 ms | 0.92 ms | 2.23 ms | **1.47×** |
+| `dijkstra_grid` | **1.18 ms** | 0.65 ms | 0.92 ms | 0.95 ms | 1.83 ms | 2.26 ms | **1.84×** |
+| `chacha20_crc32` | **14.79 ms** | 7.13 ms | 6.69 ms | 6.94 ms | 7.27 ms | 12.67 ms | **2.07×** |
+| **Moy. géométrique (Gran vs)** | **1.00×** | **1.14×** | **1.00×** | **0.90×** *(Gran + rapide)* | **0.82×** | **0.49×** | — |
+| **Taille binaire** | **28.0 KB** | 79.1 KB | 159.5 KB | 202.5 KB | — | — | **2.8×–7.2× plus petit** |
 
 ## Exemple
 

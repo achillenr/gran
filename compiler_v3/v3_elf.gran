@@ -1,0 +1,377 @@
+// ===================================================================
+// COMPILER_V3/V3_ELF.GRAN
+// Generateur binaire natif Linux ELF64 x86-64 (0 LibC, syscalls directs!)
+// - En-tete ELF64 (64o) + 2 segments PT_LOAD (RX .text @ 0x401000, R .rdata)
+// - Table des sections (.text, .rdata, .shstrtab) pour readelf / objdump
+// - Shims syscalls Linux x86-64 directs : write(1), read(0), openat(257),
+//   close(3), mmap(9), munmap(11), clock_gettime(228), exit_group(231)
+// ===================================================================
+
+fn x_syscall(b: ByteBuf) -> int:
+    bb_u8(b, 15) // 0x0F
+    bb_u8(b, 5)  // 0x05
+    return 0
+
+// --- Runtime Linux x86-64 pur syscalls (0 LibC, 0 libc.so, binaire statique autonome!) ---
+fn v3_emit_linux_rt_print_raw(text: ByteBuf, rdata: ByteBuf, rt_table) -> int:
+    rt_table["crlf_off"] = v3_rdata_add_cstr(rdata, "\n")
+    rt_table["sp_off"] = v3_rdata_add_cstr(rdata, " ")
+    // v3_print_raw(rcx = buf, rdx = len) -> syscall write(1, buf, len)
+    let fn_start: int = text.len
+    rt_table["v3_print_raw"] = fn_start
+    x_push(text, RDI)
+    x_push(text, RSI)
+    x_mov_rr(text, RSI, RCX)    // buf
+    // rdx = len (deja en RDX!)
+    x_mov_ri64(text, RDI, 1)    // fd = stdout (1)
+    x_mov_ri64(text, RAX, 1)    // SYS_write = 1
+    x_syscall(text)
+    x_pop(text, RSI)
+    x_pop(text, RDI)
+    x_ret(text)
+    return fn_start
+
+fn v3_emit_linux_rt_mmap(text: ByteBuf, rt_table) -> int:
+    // v3_linux_mmap(rcx = size) -> rax = ptr (SYS_mmap = 9, PROT_RW=3, MAP_PRIV_ANON=0x22)
+    let f_mm: int = text.len
+    rt_table["v3_linux_mmap"] = f_mm
+    x_push(text, RDI)
+    x_push(text, RSI)
+    x_mov_rr(text, RSI, RCX)     // length
+    x_xor_r32r32(text, RDI, RDI) // addr = NULL
+    x_mov_ri64(text, RDX, 3)     // PROT_READ | PROT_WRITE
+    x_mov_ri64(text, R10, 34)    // MAP_PRIVATE | MAP_ANONYMOUS (0x22)
+    x_mov_ri64(text, R8, -1)     // fd = -1
+    x_xor_r32r32(text, R9, R9)   // offset = 0
+    x_mov_ri64(text, RAX, 9)     // SYS_mmap = 9
+    x_syscall(text)
+    x_pop(text, RSI)
+    x_pop(text, RDI)
+    x_ret(text)
+
+    // v3_linux_munmap(rcx = ptr, rdx = size) -> SYS_munmap = 11
+    let f_mu: int = text.len
+    rt_table["v3_linux_munmap"] = f_mu
+    x_push(text, RDI)
+    x_push(text, RSI)
+    x_mov_rr(text, RDI, RCX)
+    x_mov_rr(text, RSI, RDX)
+    x_mov_ri64(text, RAX, 11)    // SYS_munmap = 11
+    x_syscall(text)
+    x_pop(text, RSI)
+    x_pop(text, RDI)
+    x_ret(text)
+    return f_mm
+
+fn v3_emit_linux_rt_buf_new(text: ByteBuf, rt_table) -> int:
+    // v3_buf_new(rcx = count, rdx = elem_size) -> rax = data_ptr ([rax-8] = count)
+    let mm: int = rt_table["v3_linux_mmap"]
+    let fn_start: int = text.len
+    rt_table["v3_buf_new"] = fn_start
+    x_push(text, RBX)
+    x_mov_rr(text, RBX, RCX)
+    x_imul_rr(text, RCX, RDX)
+    x_add_ri(text, RCX, 16)
+    x_call_rel32(text, mm - (text.len + 5))
+    x_mov_mr(text, RAX, 8, RBX)
+    x_add_ri(text, RAX, 16)
+    x_pop(text, RBX)
+    x_ret(text)
+    return fn_start
+
+fn v3_emit_linux_rt_slab(text: ByteBuf, rt_table) -> int:
+    // Allocateur Slab 8 classes Linux (refill via SYS_mmap 64 Ko, 0 LibC!)
+    let mm: int = rt_table["v3_linux_mmap"]
+    let f_sa: int = text.len
+    rt_table["v3_slab_alloc"] = f_sa
+    x_cmp_ri(text, RCX, 512)
+    let ja_big: int = x_jcc_ph(text, CC_A)
+    x_mov_ri64(text, R8, 7)
+    x_mov_ri64(text, R9, 520)
+    x_cmp_ri(text, RCX, 256)
+    let ja_go: int = x_jcc_ph(text, CC_A)
+    x_mov_ri64(text, R8, 6)
+    x_mov_ri64(text, R9, 264)
+    x_cmp_ri(text, RCX, 128)
+    let ja_go2: int = x_jcc_ph(text, CC_A)
+    x_mov_ri64(text, R8, 3)
+    x_mov_ri64(text, R9, 72)
+    x_patch_here(text, ja_go)
+    x_patch_here(text, ja_go2)
+    // Free-list fast-path
+    x_mov_rm_idx(text, RAX, R15, R8, 3, 0)
+    x_test_rr(text, RAX, RAX)
+    let jz_bp: int = x_jcc_ph(text, CC_E)
+    x_mov_rm(text, RDX, RAX, 0)
+    x_mov_mr_idx(text, R15, R8, 3, 0, RDX)
+    x_ret(text)
+    // Bump fast-path
+    x_patch_here(text, jz_bp)
+    x_mov_rm(text, RAX, R15, 64)
+    x_lea_rm_idx(text, RDX, RAX, R9, 0, 0)
+    x_cmp_mr_via_reg(text, RDX, R15, 72)
+    let ja_rf: int = x_jcc_ph(text, CC_A)
+    x_mov_mr(text, R15, 64, RDX)
+    x_mov_mr(text, RAX, 0, R8)
+    x_add_ri(text, RAX, 8)
+    x_ret(text)
+    // Cold refill 64 Ko via SYS_mmap
+    x_patch_here(text, ja_rf)
+    x_push(text, RBX)
+    x_push(text, RSI)
+    x_mov_rr(text, RBX, R8)
+    x_mov_rr(text, RSI, R9)
+    x_mov_ri64(text, RCX, 65536)
+    x_call_rel32(text, mm - (text.len + 5))
+    x_lea_rm(text, RDX, RAX, 65536)
+    x_mov_mr(text, R15, 72, RDX)
+    x_lea_rm_idx(text, RDX, RAX, RSI, 0, 0)
+    x_mov_mr(text, R15, 64, RDX)
+    x_mov_mr(text, RAX, 0, RBX)
+    x_add_ri(text, RAX, 8)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_ret(text)
+    // Big > 512o via SYS_mmap
+    x_patch_here(text, ja_big)
+    x_add_ri(text, RCX, 8)
+    x_call_rel32(text, mm - (text.len + 5))
+    x_mov_mi32(text, RAX, 0, 8)
+    x_add_ri(text, RAX, 8)
+    x_ret(text)
+
+    // v3_slab_free(rcx = ptr)
+    let f_sf: int = text.len
+    rt_table["v3_slab_free"] = f_sf
+    x_test_rr(text, RCX, RCX)
+    let jz_d: int = x_jcc_ph(text, CC_E)
+    x_mov_rm(text, RDX, RCX, -8)
+    x_cmp_ri(text, RDX, 8)
+    let jae_d: int = x_jcc_ph(text, CC_AE)
+    x_mov_rm_idx(text, RAX, R15, RDX, 3, 0)
+    x_mov_mr(text, RCX, 0, RAX)
+    x_mov_mr_idx(text, R15, RDX, 3, 0, RCX)
+    x_patch_here(text, jz_d)
+    x_patch_here(text, jae_d)
+    x_ret(text)
+    return f_sa
+
+fn v3_emit_linux_rt_clock(text: ByteBuf, rt_table) -> int:
+    // v3_linux_clock_ms() -> rax = monotonic ms (SYS_clock_gettime = 228, CLOCK_MONOTONIC = 1)
+    let fn_start: int = text.len
+    rt_table["v3_linux_clock_ms"] = fn_start
+    x_push(text, RDI)
+    x_push(text, RSI)
+    x_sub_ri(text, RSP, 32)
+    x_mov_ri64(text, RDI, 1)    // CLOCK_MONOTONIC
+    x_mov_rr(text, RSI, RSP)    // struct timespec { tv_sec, tv_nsec }
+    x_mov_ri64(text, RAX, 228)  // SYS_clock_gettime = 228
+    x_syscall(text)
+    x_mov_rm(text, RAX, RSP, 0) // tv_sec
+    x_imul_rri(text, RAX, RAX, 1000)
+    x_mov_rm(text, R8, RSP, 8)  // tv_nsec
+    x_mov_rr(text, R9, RAX)
+    x_mov_rr(text, RAX, R8)
+    x_xor_r32r32(text, RDX, RDX)
+    x_mov_ri64(text, RCX, 1000000)
+    x_div_r(text, RCX)
+    x_add_rr(text, RAX, R9)
+    x_add_ri(text, RSP, 32)
+    x_pop(text, RSI)
+    x_pop(text, RDI)
+    x_ret(text)
+    return fn_start
+
+fn v3_emit_linux_rt_file_io(text: ByteBuf, rt_table) -> int:
+    // v3_file_write_bytes(rcx=path, rdx=buf) -> SYS_openat(257) + SYS_write(1) + SYS_close(3)
+    let f_fw: int = text.len
+    rt_table["v3_file_write_bytes"] = f_fw
+    x_push(text, RBX)
+    x_push(text, RDI)
+    x_push(text, RSI)
+    x_mov_rr(text, RBX, RDX)
+    x_mov_ri64(text, RDI, -100) // AT_FDCWD
+    x_mov_rr(text, RSI, RCX)    // pathname
+    x_mov_ri64(text, RDX, 577)  // O_WRONLY|O_CREAT|O_TRUNC = 0x241
+    x_mov_ri64(text, R10, 420)  // 0644
+    x_mov_ri64(text, RAX, 257)  // SYS_openat = 257
+    x_syscall(text)
+    x_cmp_ri(text, RAX, 0)
+    let jl_err: int = x_jcc_ph(text, CC_L)
+    x_mov_rr(text, RDI, RAX)
+    x_mov_rr(text, RSI, RBX)
+    x_mov_rm(text, RDX, RBX, -8)
+    x_mov_ri64(text, RAX, 1)    // SYS_write = 1
+    x_syscall(text)
+    x_mov_ri64(text, RAX, 3)    // SYS_close = 3
+    x_syscall(text)
+    x_mov_ri64(text, RAX, 1)
+    let j_dn: int = x_jmp_ph(text)
+    x_patch_here(text, jl_err)
+    x_xor_r32r32(text, RAX, RAX)
+    x_patch_here(text, j_dn)
+    x_pop(text, RSI)
+    x_pop(text, RDI)
+    x_pop(text, RBX)
+    x_ret(text)
+    return f_fw
+
+fn v3_emit_linux_rt_drops(text: ByteBuf, rt_table) -> int:
+    let f_db: int = text.len
+    rt_table["v3_drop_buf"] = f_db
+    x_ret(text)
+    let f_ds: int = text.len
+    rt_table["v3_drop_str"] = f_ds
+    if rt_table["v3_slab_free"] != null:
+        let sf: int = rt_table["v3_slab_free"]
+        x_test_rr(text, RCX, RCX)
+        let jz1: int = x_jcc_ph(text, CC_E)
+        x_mov_r32m(text, RAX, RCX, -12)
+        x_test_rr(text, RAX, RAX)
+        let jz2: int = x_jcc_ph(text, CC_E)
+        x_sub_ri(text, RCX, 16)
+        x_jmp_to(text, sf)
+        x_patch_here(text, jz1)
+        x_patch_here(text, jz2)
+    x_ret(text)
+    rt_table["v3_drop_list"] = f_db
+    rt_table["v3_drop_dict"] = f_db
+    if rt_table["v3_str_concat"] != null:
+        rt_table["v3_str_append_ip"] = rt_table["v3_str_concat"]
+    return f_db
+
+// --- Constructeur d'executable ELF64 x86-64 statique complet ---
+fn v3_elf64_build(out_path: string, text: ByteBuf, rdata: ByteBuf, rdata_patches) -> bool:
+    // Layout memoire & fichier :
+    // 0x0000 .. 0x0FFF : ELF64 Header (64o) + 2 Phdr (112o)
+    // 0x1000 ..        : .text  (vaddr = 0x401000, RX)
+    // rdata_foff ..    : .rdata (vaddr = 0x400000 + rdata_foff, R)
+    // shstr_foff ..    : .shstrtab
+    // shdr_foff ..     : 4 Elf64_Shdr (NULL, .text, .rdata, .shstrtab)
+    let base_vaddr: int = 4194304 // 0x400000
+    let text_foff: int = 4096     // 0x1000
+    let text_vaddr: int = base_vaddr + text_foff
+    let text_sz: int = text.len
+    let rdata_foff: int = v3_align_up(text_foff + text_sz, 4096)
+    let rdata_vaddr: int = base_vaddr + rdata_foff
+    if rdata.len == 0: bb_u8(rdata, 0)
+    let rdata_sz: int = rdata.len
+
+    // Patcher tous les deplacements RIP-relatifs .text -> .rdata !
+    let mut ri: int = 0
+    while ri < rdata_patches.length():
+        let rp: V3RdataPatch = rdata_patches[ri]
+        let disp: int = (rdata_vaddr + rp.r_off) - (text_vaddr + rp.disp_pos + 4)
+        bb_patch_u32(text, rp.disp_pos, disp)
+        ri += 1
+
+    // Construire .shstrtab : "\0.text\0.rdata\0.shstrtab\0"
+    let shstr: ByteBuf = bb_new(64)
+    bb_u8(shstr, 0)
+    let nm_text: int = shstr.len
+    bb_write_str_z(shstr, ".text")
+    let nm_rdata: int = shstr.len
+    bb_write_str_z(shstr, ".rdata")
+    let nm_shstr: int = shstr.len
+    bb_write_str_z(shstr, ".shstrtab")
+
+    let shstr_foff: int = v3_align_up(rdata_foff + rdata_sz, 16)
+    let shdr_foff: int = v3_align_up(shstr_foff + shstr.len, 8)
+    let total_sz: int = shdr_foff + 4 * 64
+
+    let elf: ByteBuf = bb_new(total_sz + 64)
+    // 1. Elf64_Ehdr (64 bytes)
+    bb_u8(elf, 127) // 0x7F
+    bb_u8(elf, 69)  // 'E'
+    bb_u8(elf, 76)  // 'L'
+    bb_u8(elf, 70)  // 'F'
+    bb_u8(elf, 2)   // ELFCLASS64
+    bb_u8(elf, 1)   // ELFDATA2LSB
+    bb_u8(elf, 1)   // EV_CURRENT
+    bb_u8(elf, 0)   // ELFOSABI_NONE
+    bb_u64(elf, 0, 0) // padding (8o)
+    bb_u16(elf, 2)    // e_type = ET_EXEC
+    bb_u16(elf, 62)   // e_machine = EM_X86_64
+    bb_u32(elf, 1)    // e_version = 1
+    bb_u64(elf, text_vaddr, 0) // e_entry = 0x401000
+    bb_u64(elf, 64, 0)         // e_phoff = 64
+    bb_u64(elf, shdr_foff, 0)  // e_shoff
+    bb_u32(elf, 0)    // e_flags
+    bb_u16(elf, 64)   // e_ehsize
+    bb_u16(elf, 56)   // e_phentsize
+    bb_u16(elf, 2)    // e_phnum = 2 (PT_LOAD RX + PT_LOAD R)
+    bb_u16(elf, 64)   // e_shentsize
+    bb_u16(elf, 4)    // e_shnum = 4
+    bb_u16(elf, 3)    // e_shstrndx = 3
+
+    // 2. Program Header 0 : PT_LOAD RX (.text)
+    bb_u32(elf, 1)                 // p_type = PT_LOAD
+    bb_u32(elf, 5)                 // p_flags = PF_R | PF_X
+    bb_u64(elf, text_foff, 0)      // p_offset
+    bb_u64(elf, text_vaddr, 0)     // p_vaddr
+    bb_u64(elf, text_vaddr, 0)     // p_paddr
+    bb_u64(elf, text_sz, 0)        // p_filesz
+    bb_u64(elf, text_sz, 0)        // p_memsz
+    bb_u64(elf, 4096, 0)           // p_align
+
+    // 3. Program Header 1 : PT_LOAD R (.rdata)
+    bb_u32(elf, 1)                 // p_type = PT_LOAD
+    bb_u32(elf, 4)                 // p_flags = PF_R
+    bb_u64(elf, rdata_foff, 0)     // p_offset
+    bb_u64(elf, rdata_vaddr, 0)    // p_vaddr
+    bb_u64(elf, rdata_vaddr, 0)    // p_paddr
+    bb_u64(elf, rdata_sz, 0)       // p_filesz
+    bb_u64(elf, rdata_sz, 0)       // p_memsz
+    bb_u64(elf, 4096, 0)           // p_align
+
+    // 4. Sections payloads
+    bb_pad_to(elf, text_foff)
+    bb_write_bytes_slice(elf, text.data, 0, text_sz)
+    bb_pad_to(elf, rdata_foff)
+    bb_write_bytes_slice(elf, rdata.data, 0, rdata_sz)
+    bb_pad_to(elf, shstr_foff)
+    bb_write_bytes_slice(elf, shstr.data, 0, shstr.len)
+
+    // 5. Section Headers (4 x 64o)
+    bb_pad_to(elf, shdr_foff)
+    // Shdr 0 : SHT_NULL
+    let mut z0: int = 0
+    while z0 < 8:
+        bb_u64(elf, 0, 0)
+        z0 += 1
+    // Shdr 1 : .text (SHT_PROGBITS=1, SHF_ALLOC|SHF_EXECINSTR=6)
+    bb_u32(elf, nm_text)
+    bb_u32(elf, 1)
+    bb_u64(elf, 6, 0)
+    bb_u64(elf, text_vaddr, 0)
+    bb_u64(elf, text_foff, 0)
+    bb_u64(elf, text_sz, 0)
+    bb_u32(elf, 0)
+    bb_u32(elf, 0)
+    bb_u64(elf, 16, 0)
+    bb_u64(elf, 0, 0)
+    // Shdr 2 : .rdata (SHT_PROGBITS=1, SHF_ALLOC=2)
+    bb_u32(elf, nm_rdata)
+    bb_u32(elf, 1)
+    bb_u64(elf, 2, 0)
+    bb_u64(elf, rdata_vaddr, 0)
+    bb_u64(elf, rdata_foff, 0)
+    bb_u64(elf, rdata_sz, 0)
+    bb_u32(elf, 0)
+    bb_u32(elf, 0)
+    bb_u64(elf, 16, 0)
+    bb_u64(elf, 0, 0)
+    // Shdr 3 : .shstrtab (SHT_STRTAB=3)
+    bb_u32(elf, nm_shstr)
+    bb_u32(elf, 3)
+    bb_u64(elf, 0, 0)
+    bb_u64(elf, 0, 0)
+    bb_u64(elf, shstr_foff, 0)
+    bb_u64(elf, shstr.len, 0)
+    bb_u32(elf, 0)
+    bb_u32(elf, 0)
+    bb_u64(elf, 1, 0)
+    bb_u64(elf, 0, 0)
+
+    let out_bytes: bytes = bb_to_exact_bytes(elf)
+    return file_write_bytes(out_path, out_bytes) != 0
