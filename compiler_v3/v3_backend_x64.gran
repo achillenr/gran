@@ -323,6 +323,13 @@ fn x_mov_mi32(b: ByteBuf, base: int, disp: int, imm: int) -> int:
     bb_u32(b, imm)
     return 0
 
+fn x_mov_m32i(b: ByteBuf, base: int, disp: int, imm: int) -> int:
+    x_rex_rb(b, 0, 0, base)
+    bb_u8(b, 199) // C7 /0 id (32-bit immediate store -> ne touche pas les 4 octets voisins!)
+    x_mem(b, 0, base, disp)
+    bb_u32(b, imm)
+    return 0
+
 fn x_mov_m8i(b: ByteBuf, base: int, disp: int, imm: int) -> int:
     x_rex_rb(b, 0, 0, base)
     bb_u8(b, 198)
@@ -1159,7 +1166,7 @@ fn v3_linear_scan(f: V3IrFn) -> V3RegAlloc:
             else:
                 if cid == BI_PRINT_STR or cid == BI_PRINT_I64 or cid == BI_PRINT_F64 or cid == BI_PRINT_NL or cid == BI_PRINT_SP:
                     uses_r12_print = 1
-                if (cid >= BI_SLAB_ALLOC and cid <= BI_GET_ARGS) or cid == BI_CHR or cid == BI_STR_GET_CH or cid == BI_PAR_FOR:
+                if (cid >= BI_SLAB_ALLOC and cid <= BI_GET_ARGS) or cid == BI_CHR or cid == BI_STR_GET_CH or cid == BI_PAR_FOR or (cid >= BI_DROP_BUF and cid <= BI_STR_APPEND_IP):
                     uses_r15_ctx = 1
             if not (ckind == CALL_BUILTIN and ir_is_inline_builtin(cid)):
                 call_positions[n_calls] = i
@@ -3858,6 +3865,27 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
                     let pf_o: int = rt_table["v3_par_for"]
                     x_call_rel32(text, pf_o - (text.len + 5))
                     x_add_ri(text, RSP, tot_p)
+                elif cid == BI_DROP_BUF:
+                    x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
+                    let db_o: int = rt_table["v3_drop_buf"]
+                    x_call_rel32(text, db_o - (text.len + 5))
+                elif cid == BI_DROP_STR:
+                    x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
+                    let ds_o2: int = rt_table["v3_drop_str"]
+                    x_call_rel32(text, ds_o2 - (text.len + 5))
+                elif cid == BI_DROP_LIST:
+                    x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
+                    let dl_o: int = rt_table["v3_drop_list"]
+                    x_call_rel32(text, dl_o - (text.len + 5))
+                elif cid == BI_DROP_DICT:
+                    x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
+                    let dd_o: int = rt_table["v3_drop_dict"]
+                    x_call_rel32(text, dd_o - (text.len + 5))
+                elif cid == BI_STR_APPEND_IP:
+                    v3_load_rt_gp(text, ra, f, a, 2, spill_base)
+                    let ip_o: int = rt_table["v3_str_append_ip"]
+                    x_call_rel32(text, ip_o - (text.len + 5))
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
                 elif cid == BI_OBJ_SET:
                     let ov_s: int = f.call_args[a]
                     let off_vs: int = f.call_args[a + 1]

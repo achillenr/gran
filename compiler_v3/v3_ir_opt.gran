@@ -88,7 +88,12 @@ const BI_STR_TO_F64  = 44
 const BI_ABS_I       = 45
 const BI_MIN_I       = 46
 const BI_MAX_I       = 47
-const BI_PAR_FOR     = 48
+const BI_PAR_FOR        = 48
+const BI_DROP_BUF       = 49
+const BI_DROP_STR       = 50
+const BI_DROP_LIST      = 51
+const BI_DROP_DICT      = 52
+const BI_STR_APPEND_IP  = 53
 
 fn ir_is_inline_builtin(cid: int) -> bool:
     return cid == BI_BUF_LEN or cid == BI_BUF_PTR or cid == BI_LIST_GET or cid == BI_LIST_SET or cid == BI_LIST_LEN or cid == BI_DICT_LEN or cid == BI_GET_ARGS or cid == BI_OBJ_GET or cid == BI_OBJ_SET or cid == BI_ABS_I or cid == BI_MIN_I or cid == BI_MAX_I
@@ -281,14 +286,228 @@ struct V3LowerCtx {
     // Pile de boucles pour break/continue & pile defer LIFO
     brk_lbl: i64[],
     cnt_lbl: i64[],
+    loop_own_base: i64[],
     loop_top: int,
     defer_blks: i64[],
     defer_top: int,
+    // Pile RAII propriete unique (Drop deterministe en fin de bloc / return / break / reassignation!)
+    own_vreg: i64[],
+    own_bi: i64[],
+    own_sym: i64[],
+    own_top: int,
     par_chunks: List
 }
 
 fn lc_new(te: V3TypeEnv, ir: V3IrFn, par_chunks) -> V3LowerCtx:
-    return V3LowerCtx(te, ir, i64_buf(2048), i64_buf(2048), i64_buf(2048), i64_buf(2048), 0, i64_buf(2048), 0, i64_buf(64), i64_buf(64), 0, i64_buf(64), 0, par_chunks)
+    return V3LowerCtx(te, ir, i64_buf(2048), i64_buf(2048), i64_buf(2048), i64_buf(2048), 0, i64_buf(2048), 0, i64_buf(64), i64_buf(64), i64_buf(64), 0, i64_buf(64), 0, i64_buf(256), i64_buf(256), i64_buf(256), 0, par_chunks)
+
+fn lc_drop_bi_for_ty(te: V3TypeEnv, ty: int) -> int:
+    if ty == TY_BYTES or ty == TY_I64BUF or ty == TY_F64BUF: return BI_DROP_BUF
+    if ty == TY_STR: return BI_DROP_STR
+    if ty >= 16 and te.ty_kind[ty] == TYK_LIST: return BI_DROP_LIST
+    if ty >= 16 and te.ty_kind[ty] == TYK_DICT: return BI_DROP_DICT
+    if ty >= 16 and te.ty_kind[ty] == TYK_STRUCT: return BI_SLAB_FREE
+    return -1
+
+fn lc_is_direct_fresh(te: V3TypeEnv, nd: int) -> bool:
+    if nd < 0: return false
+    let ast: V3Ast = te.ast
+    let k: int = ast.nk[nd]
+    if k == ND_LIST_LIT or k == ND_DICT_LIT or k == ND_LIT_STR: return true
+    if k == ND_BINOP and ast.na[nd] == TK_PLUS and te.node_ty[nd] == TY_STR: return true
+    if k == ND_METHOD_CALL:
+        let msym: int = ast.nb[nd]
+        if v3_sym_is(ast.syms, msym, "replace") or v3_sym_is(ast.syms, msym, "split") or v3_sym_is(ast.syms, msym, "join"):
+            return true
+    if k == ND_CALL and ast.nk[ast.na[nd]] == ND_IDENT:
+        let csym: int = ast.na[ast.na[nd]]
+        if v3_sym_is(ast.syms, csym, "bytes") or v3_sym_is(ast.syms, csym, "u8_buf") or v3_sym_is(ast.syms, csym, "i64_buf") or v3_sym_is(ast.syms, csym, "f64_buf") or v3_sym_is(ast.syms, csym, "file_read_bytes") or v3_sym_is(ast.syms, csym, "str") or v3_sym_is(ast.syms, csym, "chr"):
+            return true
+        if v3_find_struct_by_sym(te, csym) >= 0:
+            return true
+    return false
+
+fn lc_fn_returns_fresh(te: V3TypeEnv, fidx: int) -> bool:
+    let ast: V3Ast = te.ast
+    let fnd: int = te.fn_node[fidx]
+    let blk: int = ast.ne[fnd]
+    if blk < 0 or ast.nk[blk] != ND_BLOCK: return false
+    let st0: int = ast.na[blk]
+    let cnt: int = ast.nb[blk]
+    let mut n_ret: int = 0
+    let mut i: int = 0
+    while i < cnt:
+        let s: int = ast.list_pool[st0 + i]
+        if ast.nk[s] == ND_RETURN:
+            let rv: int = ast.na[s]
+            if rv < 0: return false
+            if lc_is_direct_fresh(te, rv):
+                n_ret += 1
+            elif ast.nk[rv] == ND_IDENT:
+                let rsym: int = ast.na[rv]
+                let mut ok_v: bool = false
+                let mut j: int = 0
+                while j < i:
+                    let s2: int = ast.list_pool[st0 + j]
+                    if ast.nk[s2] == ND_VAR_DECL and ast.na[s2] == rsym and lc_is_direct_fresh(te, ast.nd[s2]):
+                        ok_v = true
+                    j += 1
+                if not ok_v: return false
+                n_ret += 1
+            else:
+                return false
+        i += 1
+    return n_ret > 0
+
+fn lc_is_fresh_alloc(te: V3TypeEnv, nd: int) -> bool:
+    if lc_is_direct_fresh(te, nd): return true
+    if nd < 0: return false
+    let ast: V3Ast = te.ast
+    if ast.nk[nd] == ND_CALL and ast.nk[ast.na[nd]] == ND_IDENT:
+        let fidx_f: int = v3_find_fn_by_sym(te, ast.na[ast.na[nd]])
+        if fidx_f >= 0 and lc_fn_returns_fresh(te, fidx_f):
+            return true
+    return false
+
+fn lc_expr_escapes_sym(te: V3TypeEnv, nd: int, sym: int, escaping: int) -> bool:
+    if nd < 0: return false
+    let ast: V3Ast = te.ast
+    let k: int = ast.nk[nd]
+    if k == ND_IDENT:
+        return escaping == 1 and ast.na[nd] == sym
+    if k == ND_UNOP or k == ND_TRY:
+        return lc_expr_escapes_sym(te, ast.nb[nd], sym, 0)
+    if k == ND_BINOP:
+        return lc_expr_escapes_sym(te, ast.nb[nd], sym, 0) or lc_expr_escapes_sym(te, ast.nc[nd], sym, 0)
+    if k == ND_MEMBER:
+        return lc_expr_escapes_sym(te, ast.na[nd], sym, 0)
+    if k == ND_INDEX:
+        return lc_expr_escapes_sym(te, ast.na[nd], sym, 0) or lc_expr_escapes_sym(te, ast.nb[nd], sym, 0)
+    if k == ND_CALL:
+        let mut esc_args: int = 0
+        if ast.nk[ast.na[nd]] == ND_IDENT:
+            let csym: int = ast.na[ast.na[nd]]
+            if v3_find_struct_by_sym(te, csym) >= 0 or v3_sym_is(ast.syms, csym, "drop") or v3_sym_is(ast.syms, csym, "slab_free"):
+                esc_args = 1
+        let a_st: int = ast.nb[nd]
+        let a_cnt: int = ast.nc[nd]
+        let mut ai: int = 0
+        while ai < a_cnt:
+            let a_nd: int = ast.list_pool[a_st + ai]
+            let mut val_n: int = a_nd
+            if ast.nk[a_nd] == ND_NAMED_ARG: val_n = ast.nb[a_nd]
+            if lc_expr_escapes_sym(te, val_n, sym, esc_args): return true
+            ai += 1
+        return false
+    if k == ND_METHOD_CALL:
+        let msym: int = ast.nb[nd]
+        let mut esc_ma: int = 0
+        if v3_sym_is(ast.syms, msym, "add"): esc_ma = 1
+        if lc_expr_escapes_sym(te, ast.na[nd], sym, 0): return true
+        let mut ai2: int = 0
+        while ai2 < ast.nd[nd]:
+            if lc_expr_escapes_sym(te, ast.list_pool[ast.nc[nd] + ai2], sym, esc_ma): return true
+            ai2 += 1
+        return false
+    if k == ND_LIST_LIT:
+        let mut li: int = 0
+        while li < ast.nb[nd]:
+            if lc_expr_escapes_sym(te, ast.list_pool[ast.na[nd] + li], sym, 1): return true
+            li += 1
+        return false
+    if k == ND_DICT_LIT:
+        let mut di: int = 0
+        while di < ast.nb[nd]:
+            if lc_expr_escapes_sym(te, ast.list_pool[ast.na[nd] + di * 2], sym, 1): return true
+            if lc_expr_escapes_sym(te, ast.list_pool[ast.na[nd] + di * 2 + 1], sym, 1): return true
+            di += 1
+        return false
+    return false
+
+fn lc_stmts_escape_sym(te: V3TypeEnv, start: int, cnt: int, from_i: int, sym: int) -> bool:
+    let ast: V3Ast = te.ast
+    let mut i: int = from_i
+    while i < cnt:
+        let st: int = ast.list_pool[start + i]
+        let k: int = ast.nk[st]
+        if k == ND_VAR_DECL:
+            if lc_expr_escapes_sym(te, ast.nd[st], sym, 1): return true
+        elif k == ND_RETURN:
+            if lc_expr_escapes_sym(te, ast.na[st], sym, 1): return true
+        elif k == ND_ASSIGN:
+            let tgt: int = ast.na[st]
+            let is_self_re: bool = (ast.nk[tgt] == ND_IDENT and ast.na[tgt] == sym)
+            if is_self_re:
+                // Reassignation x = expr : x reste possede uniquement si expr est une alloc fraiche ou str literal !
+                if not lc_is_fresh_alloc(te, ast.nb[st]): return true
+            else:
+                if lc_expr_escapes_sym(te, ast.nb[st], sym, 1): return true
+            if ast.nk[tgt] == ND_INDEX:
+                if lc_expr_escapes_sym(te, ast.na[tgt], sym, 0) or lc_expr_escapes_sym(te, ast.nb[tgt], sym, 1): return true
+            elif lc_expr_escapes_sym(te, tgt, sym, 0): return true
+        elif k == ND_CASSIGN:
+            if lc_expr_escapes_sym(te, ast.nc[st], sym, 0): return true
+        elif k == ND_EXPR_STMT:
+            if lc_expr_escapes_sym(te, ast.na[st], sym, 0): return true
+        elif k == ND_WHILE:
+            if lc_expr_escapes_sym(te, ast.na[st], sym, 0): return true
+            if lc_stmts_escape_sym(te, ast.nb[st], ast.nc[st], 0, sym): return true
+        elif k == ND_FOR_RANGE:
+            let meta: int = ast.nb[st]
+            if ast.nd[meta] == 1: return true // par for capture -> non-owned!
+            let bblk: int = ast.nc[st]
+            if lc_stmts_escape_sym(te, ast.na[bblk], ast.nb[bblk], 0, sym): return true
+        elif k == ND_FOR_IN:
+            let bblk2: int = ast.nd[st]
+            if lc_stmts_escape_sym(te, ast.na[bblk2], ast.nb[bblk2], 0, sym): return true
+        elif k == ND_IF:
+            if lc_expr_escapes_sym(te, ast.na[st], sym, 0): return true
+            if lc_stmts_escape_sym(te, ast.nb[st], ast.nc[st], 0, sym): return true
+            let el: int = ast.nd[st]
+            if el >= 0:
+                if ast.nk[el] == ND_BLOCK:
+                    if lc_stmts_escape_sym(te, ast.na[el], ast.nb[el], 0, sym): return true
+                else:
+                    let one_s: i64[] = i64_buf(1)
+                    one_s[0] = el
+                    let os_s: int = v3_ast_commit_list(ast, one_s, 1)
+                    if lc_stmts_escape_sym(te, os_s, 1, 0, sym): return true
+        elif k == ND_MATCH:
+            let a_st: int = ast.nb[st]
+            let a_cnt: int = ast.nc[st]
+            let mut ai: int = 0
+            while ai < a_cnt:
+                let arm: int = ast.list_pool[a_st + ai]
+                let ab: int = ast.nd[arm]
+                if ab >= 0 and ast.nk[ab] == ND_BLOCK:
+                    if lc_stmts_escape_sym(te, ast.na[ab], ast.nb[ab], 0, sym): return true
+                ai += 1
+        elif k == ND_DEFER:
+            return true
+        i += 1
+    return false
+
+fn lc_find_owned(lc: V3LowerCtx, sym: int) -> int:
+    let mut i: int = lc.own_top - 1
+    while i >= 0:
+        if lc.own_sym[i] == sym: return i
+        i -= 1
+    return -1
+
+fn lc_emit_drop_one(lc: V3LowerCtx, vreg: int, dbi: int) -> int:
+    if vreg < 0 or dbi < 0: return 0
+    let tmp_d: i64[] = i64_buf(1)
+    tmp_d[0] = vreg
+    let cs_d: int = ir_push_call_args(lc.ir, tmp_d, 1)
+    ir_emit(lc.ir, IR_CALL, -1, cs_d, 1, (CALL_BUILTIN << 20) | dbi)
+    return 0
+
+fn lc_emit_drops(lc: V3LowerCtx, down_to: int) -> int:
+    let mut i: int = lc.own_top - 1
+    while i >= down_to:
+        lc_emit_drop_one(lc, lc.own_vreg[i], lc.own_bi[i])
+        i -= 1
+    return 0
 
 fn lc_find_var(lc: V3LowerCtx, sym: int) -> int:
     let mut i: int = lc.v_cnt - 1
@@ -632,6 +851,7 @@ fn lc_lower_expr(lc: V3LowerCtx, nd: int) -> int:
         // Aplatissement des concatenations de chaines chainees a + b + c + ... -> 1 seule alloc Slab !
         if op == TK_PLUS and te.node_ty[nd] == TY_STR:
             let parts: i64[] = i64_buf(32)
+            let part_nds: i64[] = i64_buf(32)
             let mut pcnt: int = 0
             let stack_nd: i64[] = i64_buf(32)
             let mut sp_nd: int = 0
@@ -646,6 +866,7 @@ fn lc_lower_expr(lc: V3LowerCtx, nd: int) -> int:
                     stack_nd[sp_nd] = ast.nb[cur_nd]
                     sp_nd += 1
                 else:
+                    part_nds[pcnt] = cur_nd
                     parts[pcnt] = lc_lower_expr(lc, cur_nd)
                     pcnt += 1
             let cs_sc: int = ir_push_call_args(ir, parts, pcnt)
@@ -654,6 +875,12 @@ fn lc_lower_expr(lc: V3LowerCtx, nd: int) -> int:
                 ir_emit(ir, IR_CALL, dst_sc, cs_sc, 2, (CALL_BUILTIN << 20) | BI_STR_CONCAT)
             else:
                 ir_emit(ir, IR_CALL, dst_sc, cs_sc, pcnt, (CALL_BUILTIN << 20) | BI_STR_CONCAT_N)
+            let mut pi_d: int = 0
+            while pi_d < pcnt:
+                let pnd_d: int = part_nds[pi_d]
+                if ast.nk[pnd_d] != ND_LIT_STR and lc_is_direct_fresh(te, pnd_d):
+                    lc_emit_drop_one(lc, parts[pi_d], BI_DROP_STR)
+                pi_d += 1
             return dst_sc
         let mut lv: int = lc_lower_expr(lc, ast.nb[nd])
         let mut rv: int = lc_lower_expr(lc, ast.nc[nd])
@@ -680,6 +907,10 @@ fn lc_lower_expr(lc: V3LowerCtx, nd: int) -> int:
             let cs_c2: int = ir_push_call_args(ir, tmp_c2, 2)
             let dst_c2: int = ir_new_vreg(ir, TY_STR)
             ir_emit(ir, IR_CALL, dst_c2, cs_c2, 2, (CALL_BUILTIN << 20) | BI_STR_CONCAT)
+            if lt == TY_STR and ast.nk[ast.nb[nd]] != ND_LIT_STR and lc_is_direct_fresh(te, ast.nb[nd]):
+                lc_emit_drop_one(lc, lv, BI_DROP_STR)
+            if rt == TY_STR and ast.nk[ast.nc[nd]] != ND_LIT_STR and lc_is_direct_fresh(te, ast.nc[nd]):
+                lc_emit_drop_one(lc, rv, BI_DROP_STR)
             return dst_c2
         if op == TK_EQEQ or op == TK_NEQ or op == TK_LT or op == TK_LTE or op == TK_GT or op == TK_GTE:
             let mut is_f: int = 0
@@ -1013,6 +1244,14 @@ fn lc_lower_expr(lc: V3LowerCtx, nd: int) -> int:
                     ir_emit(ir, IR_LOAD_IDX, dst_o, avs[0], vz0, 0)
                     return dst_o
                 return avs[0]
+            if v3_sym_is(st, csym, "drop") and argc == 1:
+                let dbi_e: int = lc_drop_bi_for_ty(te, atys[0])
+                if dbi_e >= 0:
+                    let cs_dr: int = ir_push_call_args(ir, avs, 1)
+                    ir_emit(ir, IR_CALL, -1, cs_dr, 1, (CALL_BUILTIN << 20) | dbi_e)
+                let vz_d: int = ir_new_vreg(ir, TY_I64)
+                ir_emit(ir, IR_CONST_I, vz_d, 0, 0, 0)
+                return vz_d
             if (v3_sym_is(st, csym, "bytes") or v3_sym_is(st, csym, "u8_buf")) and argc == 1:
                 let dst: int = ir_new_vreg(ir, TY_BYTES)
                 let cas: int = ir_push_call_args(ir, avs, 1)
@@ -1085,6 +1324,7 @@ fn lc_lower_stmts(lc: V3LowerCtx, start: int, cnt: int) -> int:
     let ast: V3Ast = lc.te.ast
     let te: V3TypeEnv = lc.te
     let ir: V3IrFn = lc.ir
+    let own_base: int = lc.own_top
     let mut i: int = 0
     while i < cnt:
         let st: int = ast.list_pool[start + i]
@@ -1137,74 +1377,100 @@ fn lc_lower_stmts(lc: V3LowerCtx, start: int, cnt: int) -> int:
                 else:
                     ir_emit(ir, IR_CONST_I, vreg, 0, 0, 0)
                 lc_bind(lc, vsym, vreg, ir.vreg_ty[vreg])
+                // RAII propriete unique : auto-drop deterministe si allocation fraiche qui ne s'echappe pas !
+                let dbi_v: int = lc_drop_bi_for_ty(te, ir.vreg_ty[vreg])
+                let is_lit_imm: bool = (init_nd >= 0 and ast.nk[init_nd] == ND_LIT_STR and ast.nb[st] == 0)
+                if dbi_v >= 0 and not is_lit_imm and lc.own_top < 250 and lc_is_fresh_alloc(te, init_nd):
+                    if not lc_stmts_escape_sym(te, start, cnt, i + 1, vsym):
+                        lc.own_vreg[lc.own_top] = vreg
+                        lc.own_bi[lc.own_top] = dbi_v
+                        lc.own_sym[lc.own_top] = vsym
+                        lc.own_top = lc.own_top + 1
         elif k == ND_ASSIGN:
             let tgt: int = ast.na[st]
-            let rhs: int = lc_lower_expr(lc, ast.nb[st])
+            let rhs_nd: int = ast.nb[st]
             let tk: int = ast.nk[tgt]
-            if tk == ND_IDENT:
-                let vidx: int = lc_find_var(lc, ast.na[tgt])
-                if vidx >= 0 and lc.v_reg[vidx] >= 0:
-                    ir_emit(ir, IR_MOV, lc.v_reg[vidx], rhs, 0, 0)
-            elif tk == ND_INDEX:
-                let bv: int = lc_lower_expr(lc, ast.na[tgt])
-                let iv: int = lc_lower_expr(lc, ast.nb[tgt])
-                let bty: int = ir.vreg_ty[bv]
-                if bty >= 16 and te.ty_kind[bty] == TYK_DICT:
-                    let tmp_ds: i64[] = i64_buf(3)
-                    tmp_ds[0] = bv
-                    tmp_ds[1] = iv
-                    tmp_ds[2] = rhs
-                    let cs_ds: int = ir_push_call_args(ir, tmp_ds, 3)
-                    ir_emit(ir, IR_CALL, -1, cs_ds, 3, (CALL_BUILTIN << 20) | BI_DICT_SET)
-                elif bty >= 16 and te.ty_kind[bty] == TYK_LIST:
-                    let tmp_ls: i64[] = i64_buf(3)
-                    tmp_ls[0] = bv
-                    tmp_ls[1] = iv
-                    tmp_ls[2] = rhs
-                    let cs_ls: int = ir_push_call_args(ir, tmp_ls, 3)
-                    ir_emit(ir, IR_CALL, -1, cs_ls, 3, (CALL_BUILTIN << 20) | BI_LIST_SET)
-                else:
-                    let mut ek: int = 2
-                    if bty == TY_BYTES: ek = 0
-                    elif bty == TY_F64BUF: ek = 3
-                    ir_emit(ir, IR_STORE_IDX, bv, iv, rhs, ek)
-            elif tk == ND_MEMBER:
-                let mut done_mem: bool = false
-                if ast.nk[ast.na[tgt]] == ND_IDENT:
-                    let vidx2: int = lc_find_var(lc, ast.na[ast.na[tgt]])
-                    if vidx2 >= 0 and lc.v_reg[vidx2] == -2:
-                        let sty2: int = lc.v_ty[vidx2]
-                        let sidx2: int = te.ty_a[sty2]
-                        let fst2: int = te.st_fstart[sidx2]
-                        let fcnt2: int = te.st_fcount[sidx2]
-                        let fsym2: int = ast.nb[tgt]
-                        let mut fi2: int = 0
-                        while fi2 < fcnt2:
-                            if te.sf_sym[fst2 + fi2] == fsym2:
-                                ir_emit(ir, IR_MOV, lc.sroa_vregs[lc.v_sroa[vidx2] + fi2], rhs, 0, 0)
-                                done_mem = true
-                                break
-                            fi2 += 1
-                if not done_mem:
-                    let obj_w: int = lc_lower_expr(lc, ast.na[tgt])
-                    let oty_w: int = ir.vreg_ty[obj_w]
-                    if oty_w >= 16 and te.ty_kind[oty_w] == TYK_STRUCT:
-                        let sidx_w: int = te.ty_a[oty_w]
-                        let fst_w: int = te.st_fstart[sidx_w]
-                        let fcnt_w: int = te.st_fcount[sidx_w]
-                        let mut fi_w: int = 0
-                        while fi_w < fcnt_w:
-                            if te.sf_sym[fst_w + fi_w] == ast.nb[tgt]:
-                                let voff_w: int = ir_new_vreg(ir, TY_I64)
-                                ir_emit(ir, IR_CONST_I, voff_w, te.sf_off[fst_w + fi_w], 0, 0)
-                                let tmp_ow: i64[] = i64_buf(3)
-                                tmp_ow[0] = obj_w
-                                tmp_ow[1] = voff_w
-                                tmp_ow[2] = rhs
-                                let cs_ow: int = ir_push_call_args(ir, tmp_ow, 3)
-                                ir_emit(ir, IR_CALL, -1, cs_ow, 3, (CALL_BUILTIN << 20) | BI_OBJ_SET)
-                                break
-                            fi_w += 1
+            // FBIP fast-path : s = s + rhs sur string possedee -> reutilisation in-place Slab !
+            let mut done_fbip: bool = false
+            if tk == ND_IDENT and ast.nk[rhs_nd] == ND_BINOP and ast.na[rhs_nd] == TK_PLUS:
+                let oidx_f: int = lc_find_owned(lc, ast.na[tgt])
+                if oidx_f >= 0 and lc.own_bi[oidx_f] == BI_DROP_STR and ast.nk[ast.nb[rhs_nd]] == ND_IDENT and ast.na[ast.nb[rhs_nd]] == ast.na[tgt]:
+                    let r_add: int = lc_lower_expr(lc, ast.nc[rhs_nd])
+                    let tmp_fb: i64[] = i64_buf(2)
+                    tmp_fb[0] = lc.own_vreg[oidx_f]
+                    tmp_fb[1] = r_add
+                    let cs_fb: int = ir_push_call_args(ir, tmp_fb, 2)
+                    ir_emit(ir, IR_CALL, lc.own_vreg[oidx_f], cs_fb, 2, (CALL_BUILTIN << 20) | BI_STR_APPEND_IP)
+                    done_fbip = true
+            if not done_fbip:
+                let rhs: int = lc_lower_expr(lc, rhs_nd)
+                if tk == ND_IDENT:
+                    let vidx: int = lc_find_var(lc, ast.na[tgt])
+                    if vidx >= 0 and lc.v_reg[vidx] >= 0:
+                        let oidx_r: int = lc_find_owned(lc, ast.na[tgt])
+                        if oidx_r >= 0:
+                            lc_emit_drop_one(lc, lc.own_vreg[oidx_r], lc.own_bi[oidx_r])
+                        ir_emit(ir, IR_MOV, lc.v_reg[vidx], rhs, 0, 0)
+                elif tk == ND_INDEX:
+                    let bv: int = lc_lower_expr(lc, ast.na[tgt])
+                    let iv: int = lc_lower_expr(lc, ast.nb[tgt])
+                    let bty: int = ir.vreg_ty[bv]
+                    if bty >= 16 and te.ty_kind[bty] == TYK_DICT:
+                        let tmp_ds: i64[] = i64_buf(3)
+                        tmp_ds[0] = bv
+                        tmp_ds[1] = iv
+                        tmp_ds[2] = rhs
+                        let cs_ds: int = ir_push_call_args(ir, tmp_ds, 3)
+                        ir_emit(ir, IR_CALL, -1, cs_ds, 3, (CALL_BUILTIN << 20) | BI_DICT_SET)
+                    elif bty >= 16 and te.ty_kind[bty] == TYK_LIST:
+                        let tmp_ls: i64[] = i64_buf(3)
+                        tmp_ls[0] = bv
+                        tmp_ls[1] = iv
+                        tmp_ls[2] = rhs
+                        let cs_ls: int = ir_push_call_args(ir, tmp_ls, 3)
+                        ir_emit(ir, IR_CALL, -1, cs_ls, 3, (CALL_BUILTIN << 20) | BI_LIST_SET)
+                    else:
+                        let mut ek: int = 2
+                        if bty == TY_BYTES: ek = 0
+                        elif bty == TY_F64BUF: ek = 3
+                        ir_emit(ir, IR_STORE_IDX, bv, iv, rhs, ek)
+                elif tk == ND_MEMBER:
+                    let mut done_mem: bool = false
+                    if ast.nk[ast.na[tgt]] == ND_IDENT:
+                        let vidx2: int = lc_find_var(lc, ast.na[ast.na[tgt]])
+                        if vidx2 >= 0 and lc.v_reg[vidx2] == -2:
+                            let sty2: int = lc.v_ty[vidx2]
+                            let sidx2: int = te.ty_a[sty2]
+                            let fst2: int = te.st_fstart[sidx2]
+                            let fcnt2: int = te.st_fcount[sidx2]
+                            let fsym2: int = ast.nb[tgt]
+                            let mut fi2: int = 0
+                            while fi2 < fcnt2:
+                                if te.sf_sym[fst2 + fi2] == fsym2:
+                                    ir_emit(ir, IR_MOV, lc.sroa_vregs[lc.v_sroa[vidx2] + fi2], rhs, 0, 0)
+                                    done_mem = true
+                                    break
+                                fi2 += 1
+                    if not done_mem:
+                        let obj_w: int = lc_lower_expr(lc, ast.na[tgt])
+                        let oty_w: int = ir.vreg_ty[obj_w]
+                        if oty_w >= 16 and te.ty_kind[oty_w] == TYK_STRUCT:
+                            let sidx_w: int = te.ty_a[oty_w]
+                            let fst_w: int = te.st_fstart[sidx_w]
+                            let fcnt_w: int = te.st_fcount[sidx_w]
+                            let mut fi_w: int = 0
+                            while fi_w < fcnt_w:
+                                if te.sf_sym[fst_w + fi_w] == ast.nb[tgt]:
+                                    let voff_w: int = ir_new_vreg(ir, TY_I64)
+                                    ir_emit(ir, IR_CONST_I, voff_w, te.sf_off[fst_w + fi_w], 0, 0)
+                                    let tmp_ow: i64[] = i64_buf(3)
+                                    tmp_ow[0] = obj_w
+                                    tmp_ow[1] = voff_w
+                                    tmp_ow[2] = rhs
+                                    let cs_ow: int = ir_push_call_args(ir, tmp_ow, 3)
+                                    ir_emit(ir, IR_CALL, -1, cs_ow, 3, (CALL_BUILTIN << 20) | BI_OBJ_SET)
+                                    break
+                                fi_w += 1
         elif k == ND_CASSIGN:
             let cop: int = ast.na[st]
             let tgt: int = ast.nb[st]
@@ -1253,7 +1519,16 @@ fn lc_lower_stmts(lc: V3LowerCtx, start: int, cnt: int) -> int:
                                 break
                             fi_ca += 1
             if lv >= 0:
-                if ir.vreg_ty[lv] == TY_F64:
+                if cop == TK_PLUSEQ and ir.vreg_ty[lv] == TY_STR:
+                    let tmp_sc: i64[] = i64_buf(2)
+                    tmp_sc[0] = lv
+                    tmp_sc[1] = rv
+                    let cs_sc: int = ir_push_call_args(ir, tmp_sc, 2)
+                    let mut bi_sc: int = BI_STR_CONCAT
+                    if ast.nk[tgt] == ND_IDENT and lc_find_owned(lc, ast.na[tgt]) >= 0:
+                        bi_sc = BI_STR_APPEND_IP
+                    ir_emit(ir, IR_CALL, lv, cs_sc, 2, (CALL_BUILTIN << 20) | bi_sc)
+                elif ir.vreg_ty[lv] == TY_F64:
                     let mut fop: int = 0
                     if cop == TK_MINUSEQ: fop = 1
                     elif cop == TK_STAREQ: fop = 2
@@ -1283,7 +1558,7 @@ fn lc_lower_stmts(lc: V3LowerCtx, start: int, cnt: int) -> int:
             let has_el: bool = (ast.nd[st] >= 0)
             // Optimisation CFG generale : `if cond: body else: break/continue` -> saut direct vers brk/cnt (0 jmp redondant!)
             let mut el_is_brk: int = 0
-            if has_el and lc.loop_top > 0:
+            if has_el and lc.loop_top > 0 and lc.own_top == lc.loop_own_base[lc.loop_top - 1]:
                 let el0: int = ast.nd[st]
                 if ast.nk[el0] == ND_BLOCK and ast.nb[el0] == 1:
                     let es0: int = ast.list_pool[ast.na[el0]]
@@ -1324,6 +1599,7 @@ fn lc_lower_stmts(lc: V3LowerCtx, start: int, cnt: int) -> int:
             let l_exit: int = ir_new_label(ir)
             lc.brk_lbl[lc.loop_top] = l_exit
             lc.cnt_lbl[lc.loop_top] = l_head
+            lc.loop_own_base[lc.loop_top] = lc.own_top
             lc.loop_top = lc.loop_top + 1
             ir_emit(ir, IR_LABEL, 0, l_head, 0, 0)
             lc_lower_br(lc, ast.na[st], -1, l_exit, 0)
@@ -1413,6 +1689,7 @@ fn lc_lower_stmts(lc: V3LowerCtx, start: int, cnt: int) -> int:
                 let l_e: int = ir_new_label(ir)
                 lc.brk_lbl[lc.loop_top] = l_e
                 lc.cnt_lbl[lc.loop_top] = l_c
+                lc.loop_own_base[lc.loop_top] = lc.own_top
                 lc.loop_top = lc.loop_top + 1
                 ir_emit(ir, IR_LABEL, 0, l_h, 0, 0)
                 ir_emit(ir, IR_BR_CMP, l_e, vi, sv_end, CC_GE)
@@ -1450,6 +1727,7 @@ fn lc_lower_stmts(lc: V3LowerCtx, start: int, cnt: int) -> int:
             let le_f: int = ir_new_label(ir)
             lc.brk_lbl[lc.loop_top] = le_f
             lc.cnt_lbl[lc.loop_top] = lc_f
+            lc.loop_own_base[lc.loop_top] = lc.own_top
             lc.loop_top = lc.loop_top + 1
             ir_emit(ir, IR_LABEL, 0, lh_f, 0, 0)
             ir_emit(ir, IR_BR_CMP, le_f, vi_f, vlen_i, CC_GE)
@@ -1585,9 +1863,11 @@ fn lc_lower_stmts(lc: V3LowerCtx, start: int, cnt: int) -> int:
                 ir_emit(ir, IR_LABEL, 0, l_mend, 0, 0)
         elif k == ND_BREAK:
             if lc.loop_top > 0:
+                lc_emit_drops(lc, lc.loop_own_base[lc.loop_top - 1])
                 ir_emit(ir, IR_JMP, 0, lc.brk_lbl[lc.loop_top - 1], 0, 0)
         elif k == ND_CONTINUE:
             if lc.loop_top > 0:
+                lc_emit_drops(lc, lc.loop_own_base[lc.loop_top - 1])
                 ir_emit(ir, IR_JMP, 0, lc.cnt_lbl[lc.loop_top - 1], 0, 0)
         elif k == ND_RETURN:
             let mut rv2: int = -1
@@ -1599,6 +1879,7 @@ fn lc_lower_stmts(lc: V3LowerCtx, start: int, cnt: int) -> int:
                 if db_r >= 0 and ast.nk[db_r] == ND_BLOCK:
                     lc_lower_stmts(lc, ast.na[db_r], ast.nb[db_r])
                 di_r -= 1
+            lc_emit_drops(lc, 0)
             ir_emit(ir, IR_RET, 0, rv2, 0, 0)
         elif k == ND_EXPR_STMT:
             lc_lower_expr(lc, ast.na[st])
@@ -1627,6 +1908,8 @@ fn lc_lower_stmts(lc: V3LowerCtx, start: int, cnt: int) -> int:
                 ai += 1
             ir_emit(ir, IR_CALL, -1, 0, 0, (CALL_BUILTIN << 20) | BI_PRINT_NL)
         i += 1
+    lc_emit_drops(lc, own_base)
+    lc.own_top = own_base
     return 0
 
 // --- Passes d'optimisation Micro-IR Lot 1 (100% generalistes) :

@@ -213,6 +213,13 @@ fn v3_scan_ir_rt_needs(f: V3IrFn, needs: i64[]) -> int:
                     needs[19] = 1
                 elif cid == BI_PAR_FOR:
                     needs[20] = 1
+                elif cid == BI_DROP_BUF or cid == BI_DROP_STR or cid == BI_DROP_LIST or cid == BI_DROP_DICT:
+                    needs[5] = 1
+                    needs[21] = 1
+                elif cid == BI_STR_APPEND_IP:
+                    needs[5] = 1
+                    needs[9] = 1
+                    needs[21] = 1
         i += 1
     return 0
 
@@ -384,6 +391,8 @@ fn v3_compile_program(src_bytes: bytes, out_path: string, release_mode: bool, av
         v3_emit_rt_str_to_num(text, rdata, rdata_patches, rt_table)
     if needs[20] == 1:
         v3_emit_rt_par_for(text, iat_patches, pdata_entries, rt_table)
+    if needs[21] == 1:
+        v3_emit_rt_drop_helpers(text, iat_patches, pdata_entries, rt_table)
     if pgo_gen:
         v3_emit_rt_pgo_dump(text, rdata, rdata_patches, iat_patches, pdata_entries, rt_table, mono_irs.length())
 

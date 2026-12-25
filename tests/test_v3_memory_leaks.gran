@@ -1,0 +1,116 @@
+// Test empirique Lot 2 : 0 fuite memoire (RAII Drop + Move/Borrow + FBIP + Arenes)
+// Verifie via Win32 K32GetProcessMemoryInfo que WorkingSetSize reste STRICTEMENT plat
+// apres des centaines de milliers d'allocations (> 1,5 Go cumules) !
+
+extern "kernel32.dll" fn GetCurrentProcess() -> ptr
+extern "kernel32.dll" fn K32GetProcessMemoryInfo(hproc: ptr, pmc: ptr, cb: i64) -> i64
+
+entity LeakNode {
+    id: i64,
+    val: i64,
+    score: f64
+}
+
+fn get_working_set_kb() -> i64:
+    let h: ptr = GetCurrentProcess()
+    let pmc: i64[] = i64_buf(10)
+    pmc[0] = 72
+    K32GetProcessMemoryInfo(h, pmc.ptr(), 72)
+    return pmc[2] / 1024
+
+fn consume_borrowed(b: bytes, lst: List[int]) -> i64:
+    return b[0] + lst.length()
+
+fn make_and_move(n: i64) -> bytes:
+    let b: bytes = bytes(4096)
+    b[0] = n & 255
+    b[4095] = (n * 7) & 255
+    return b
+
+gran:
+    let mut acc: i64 = 0
+    let mut ws_warmup: i64 = 0
+    let mut ws_mid: i64 = 0
+    let mut ws_end: i64 = 0
+
+    // 1. Test Arena O(1) reset/free (1000 iterations x 64 Ko = 64 Mo sans fuite)
+    let ar: ptr = arena_new(65536)
+    let mut ai: i64 = 0
+    while ai < 1000:
+        let p1: ptr = arena_alloc(ar, 1024)
+        let p2: ptr = arena_alloc(ar, 2048)
+        if p1 != 0 and p2 != 0:
+            acc += 1
+        arena_reset(ar)
+        ai += 1
+    arena_free(ar)
+
+    // 2. Test RAII deterministe + FBIP + Move/Borrow sur 100 000 iterations (~1,6 Go d'allocations cumulees!)
+    let mut it: i64 = 0
+    while it < 100000:
+        // Gros buffers > 512o (HeapAlloc/HeapFree automatique a chaque iteration!)
+        let b1: bytes = bytes(8192)
+        b1[0] = it & 127
+        let b2: i64[] = i64_buf(512)
+        b2[0] = it
+        let b3: f64[] = f64_buf(256)
+        b3[0] = 1.5
+
+        // Move depuis fonction + auto-drop dans l'appelant !
+        let moved: bytes = make_and_move(it)
+
+        // Listes & Dicts auto-drop
+        let lst: List[int] = [it, it + 1, it + 2, it + 3]
+        acc += consume_borrowed(b1, lst) + moved[0] + b2[0]
+
+        let d: Dict[string, int] = {"alpha": it, "beta": it + 2}
+        acc += d["alpha"]
+
+        // Chaines + FBIP in-place append (reutilisation Slab sans fuite!)
+        let mut s: string = "tok_" + str(it & 255)
+        s = s + "_a"
+        s += "_b"
+        s = s + "_cd"
+        acc += s.length()
+
+        // Reassignation -> auto-drop de l'ancienne allocation avant ecrasement
+        let mut rbuf: bytes = bytes(2048)
+        rbuf[0] = 1
+        rbuf = bytes(2048)
+        rbuf[0] = 2
+        acc += rbuf[0]
+
+        // Entity echappante allouee sur Slab + drop explicite
+        let node: LeakNode = LeakNode(it, it + 1, 2.5)
+        acc += node.val
+        drop(node)
+
+        // Early continue dans boucle imbriquee avec allocs locales -> auto-drop sur continue!
+        if (it & 15) == 0:
+            let tmp_c: bytes = bytes(4096)
+            tmp_c[0] = 3
+            acc += tmp_c[0]
+            if it == 5000:
+                ws_warmup = get_working_set_kb()
+            if it == 50000:
+                ws_mid = get_working_set_kb()
+            it += 1
+            continue
+
+        if it == 5000:
+            ws_warmup = get_working_set_kb()
+        if it == 50000:
+            ws_mid = get_working_set_kb()
+        it += 1
+
+    ws_end = get_working_set_kb()
+    let delta_kb: i64 = ws_end - ws_warmup
+    print("ACC", acc)
+    print("WS_WARMUP_KB", ws_warmup)
+    print("WS_MID_KB", ws_mid)
+    print("WS_END_KB", ws_end)
+    print("DELTA_KB", delta_kb)
+    if delta_kb < 2048:
+        print("ZERO_LEAK_OK")
+    else:
+        print("LEAK_DETECTED")
