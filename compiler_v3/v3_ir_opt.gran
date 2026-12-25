@@ -31,6 +31,7 @@ const IR_BR_CMP    = 20 // if (a cc b) jmp dst, aux = cc | (is_f64 << 4)
 const IR_BR_RANGE  = 21 // if (u64)(a - b) <= (u64)aux jmp dst (1 seule comparaison!)
 const IR_CALL      = 22 // dst = call(a=args_start, b=argc, aux=(kind<<20)|target_id)
 const IR_RET       = 23 // return a (-1 if void)
+const IR_BR_LUT256 = 24 // if (lut[a] != 0) == aux jmp dst, b = lut_id (256-byte LUT in .rdata!)
 
 // IR_CALL kinds
 const CALL_MONO    = 0
@@ -107,7 +108,11 @@ struct V3IrFn {
     label_count: int,
     // Pour constantes str/int associees aux vregs (folding/print)
     vreg_str_off: i64[],
-    vreg_str_len: i64[]
+    vreg_str_len: i64[],
+    vreg_is_u8: i64[],
+    // Pool de tables 256 octets pour IR_BR_LUT256 (0 allocation par table!)
+    lut_pool: ByteBuf,
+    lut_count: int
 }
 
 fn ir_fn_new(mono_id: int, name_sym: int, ret_ty: int) -> V3IrFn:
@@ -120,7 +125,8 @@ fn ir_fn_new(mono_id: int, name_sym: int, ret_ty: int) -> V3IrFn:
         i64_buf(ic), i64_buf(ic), i64_buf(ic), i64_buf(ic), i64_buf(ic), 0, ic,
         i64_buf(256), 0, 256,
         0,
-        i64_buf(vc), i64_buf(vc)
+        i64_buf(vc), i64_buf(vc), i64_buf(vc),
+        bb_new(256), 0
     )
 
 fn ir_new_vreg(f: V3IrFn, ty: int) -> int:
@@ -129,22 +135,45 @@ fn ir_new_vreg(f: V3IrFn, ty: int) -> int:
         let nt: i64[] = i64_buf(nc)
         let nso: i64[] = i64_buf(nc)
         let nsl: i64[] = i64_buf(nc)
+        let nu8: i64[] = i64_buf(nc)
         let mut i: int = 0
         while i < f.vreg_count:
             nt[i] = f.vreg_ty[i]
             nso[i] = f.vreg_str_off[i]
             nsl[i] = f.vreg_str_len[i]
+            nu8[i] = f.vreg_is_u8[i]
             i += 1
         f.vreg_ty = nt
         f.vreg_str_off = nso
         f.vreg_str_len = nsl
+        f.vreg_is_u8 = nu8
         f.vreg_cap = nc
     let v: int = f.vreg_count
     f.vreg_ty[v] = ty
     f.vreg_str_off[v] = -1
     f.vreg_str_len[v] = 0
+    f.vreg_is_u8[v] = 0
     f.vreg_count = v + 1
     return v
+
+fn ir_add_lut256(f: V3IrFn, mask: bytes) -> int:
+    // Dedupliquer une table 256o deja presente dans la fonction
+    let mut li: int = 0
+    while li < f.lut_count:
+        let base: int = li * 256
+        let mut eq: bool = true
+        let mut k: int = 0
+        while k < 256:
+            if f.lut_pool.data[base + k] != mask[k]:
+                eq = false
+                break
+            k += 1
+        if eq: return li
+        li += 1
+    let id: int = f.lut_count
+    bb_write_bytes_slice(f.lut_pool, mask, 0, 256)
+    f.lut_count = id + 1
+    return id
 
 fn ir_new_label(f: V3IrFn) -> int:
     let l: int = f.label_count
@@ -281,10 +310,65 @@ fn lc_cmp_cc(op_tk: int, is_f64: int) -> int:
 fn lc_inv_cc(cc: int) -> int:
     return cc ^ 1
 
-// Abaissement branchement conditionnel fusionne (short-circuit and/or + range folding!)
+// Collecter une chaine OR de predicats octets (c == K ou c >= lo and c <= hi) -> LUT 256o !
+fn lc_collect_byte_or(ast: V3Ast, nd: int, sym_box: i64[], mask: bytes) -> int:
+    if ast.nk[nd] != ND_BINOP: return -1
+    let op: int = ast.na[nd]
+    let l: int = ast.nb[nd]
+    let r: int = ast.nc[nd]
+    if op == KW_OR:
+        let c1: int = lc_collect_byte_or(ast, l, sym_box, mask)
+        if c1 < 0: return -1
+        let c2: int = lc_collect_byte_or(ast, r, sym_box, mask)
+        if c2 < 0: return -1
+        return c1 + c2
+    if op == TK_EQEQ and ast.nk[l] == ND_IDENT and ast.nk[r] == ND_LIT_INT:
+        let v: int = ast.na[r]
+        if v < 0 or v > 255: return -1
+        let s: int = ast.na[l]
+        if sym_box[0] < 0: sym_box[0] = s
+        elif sym_box[0] != s: return -1
+        mask[v] = 1
+        return 1
+    if op == KW_AND and ast.nk[l] == ND_BINOP and ast.nk[r] == ND_BINOP:
+        if ast.na[l] == TK_GTE and ast.na[r] == TK_LTE:
+            let xl: int = ast.nb[l]
+            let xr: int = ast.nb[r]
+            let lo_n: int = ast.nc[l]
+            let hi_n: int = ast.nc[r]
+            if ast.nk[xl] == ND_IDENT and ast.nk[xr] == ND_IDENT and ast.na[xl] == ast.na[xr] and ast.nk[lo_n] == ND_LIT_INT and ast.nk[hi_n] == ND_LIT_INT:
+                let lo: int = ast.na[lo_n]
+                let hi: int = ast.na[hi_n]
+                if lo >= 0 and hi <= 255 and hi >= lo:
+                    let s2: int = ast.na[xl]
+                    if sym_box[0] < 0: sym_box[0] = s2
+                    elif sym_box[0] != s2: return -1
+                    let mut k: int = lo
+                    while k <= hi:
+                        mask[k] = 1
+                        k += 1
+                    return 1
+    return -1
+
+// Abaissement branchement conditionnel fusionne (short-circuit and/or + range folding + LUT256!)
 fn lc_lower_br(lc: V3LowerCtx, cond_nd: int, lbl_true: int, lbl_false: int, jump_on_true: int) -> int:
     let ast: V3Ast = lc.te.ast
     let k: int = ast.nk[cond_nd]
+
+    // Synthese LUT 256 octets sur chaine OR de predicats u8 (mini_lexer, parseurs, lexers !)
+    if k == ND_BINOP and ast.na[cond_nd] == KW_OR:
+        let sym_box: i64[] = i64_buf(1)
+        sym_box[0] = -1
+        let mask: bytes = bytes(256)
+        let n_preds: int = lc_collect_byte_or(ast, cond_nd, sym_box, mask)
+        if n_preds >= 2 and sym_box[0] >= 0:
+            let vidx_l: int = lc_find_var(lc, sym_box[0])
+            if vidx_l >= 0 and lc.v_reg[vidx_l] >= 0 and lc.ir.vreg_is_u8[lc.v_reg[vidx_l]] == 1:
+                let lid: int = ir_add_lut256(lc.ir, mask)
+                let mut tgt_l: int = lbl_true
+                if jump_on_true == 0: tgt_l = lbl_false
+                ir_emit(lc.ir, IR_BR_LUT256, tgt_l, lc.v_reg[vidx_l], lid, jump_on_true)
+                return 0
 
     // Short-circuit `and` / `or` + pliage d'intervalle non-signe `(c >= K1 and c <= K2)` !
     if k == ND_BINOP:
@@ -605,6 +689,7 @@ fn lc_lower_expr(lc: V3LowerCtx, nd: int) -> int:
             ek = 3
             rty = TY_F64
         let dst: int = ir_new_vreg(ir, rty)
+        if ek == 0: ir.vreg_is_u8[dst] = 1
         ir_emit(ir, IR_LOAD_IDX, dst, bv, iv, ek)
         return dst
     if k == ND_MEMBER:
@@ -921,6 +1006,7 @@ fn lc_lower_stmts(lc: V3LowerCtx, start: int, cnt: int) -> int:
                     ir.vreg_ty[vreg] = ir.vreg_ty[iv]
                     ir.vreg_str_off[vreg] = ir.vreg_str_off[iv]
                     ir.vreg_str_len[vreg] = ir.vreg_str_len[iv]
+                    ir.vreg_is_u8[vreg] = ir.vreg_is_u8[iv]
                     ir_emit(ir, IR_MOV, vreg, iv, 0, 0)
                 else:
                     ir_emit(ir, IR_CONST_I, vreg, 0, 0, 0)
@@ -1033,29 +1119,45 @@ fn lc_lower_stmts(lc: V3LowerCtx, start: int, cnt: int) -> int:
                     elif cop == TK_SHLEQ: ir_emit(ir, IR_BITOP, lv, lv, rv, 3)
                     elif cop == TK_SHREQ: ir_emit(ir, IR_BITOP, lv, lv, rv, 4)
         elif k == ND_IF:
-            let l_else: int = ir_new_label(ir)
-            let l_end: int = ir_new_label(ir)
             let has_el: bool = (ast.nd[st] >= 0)
-            if has_el:
-                lc_lower_br(lc, ast.na[st], -1, l_else, 0)
+            // Optimisation CFG generale : `if cond: body else: break/continue` -> saut direct vers brk/cnt (0 jmp redondant!)
+            let mut el_is_brk: int = 0
+            if has_el and lc.loop_top > 0:
+                let el0: int = ast.nd[st]
+                if ast.nk[el0] == ND_BLOCK and ast.nb[el0] == 1:
+                    let es0: int = ast.list_pool[ast.na[el0]]
+                    if ast.nk[es0] == ND_BREAK: el_is_brk = 1
+                    elif ast.nk[es0] == ND_CONTINUE: el_is_brk = 2
+            if el_is_brk > 0:
+                let mut tgt_bc: int = lc.brk_lbl[lc.loop_top - 1]
+                if el_is_brk == 2: tgt_bc = lc.cnt_lbl[lc.loop_top - 1]
+                lc_lower_br(lc, ast.na[st], -1, tgt_bc, 0)
+                let sv_b: int = lc.v_cnt
+                lc_lower_stmts(lc, ast.nb[st], ast.nc[st])
+                lc.v_cnt = sv_b
             else:
-                lc_lower_br(lc, ast.na[st], -1, l_end, 0)
-            let sv: int = lc.v_cnt
-            lc_lower_stmts(lc, ast.nb[st], ast.nc[st])
-            lc.v_cnt = sv
-            if has_el:
-                ir_emit(ir, IR_JMP, 0, l_end, 0, 0)
-                ir_emit(ir, IR_LABEL, 0, l_else, 0, 0)
-                let el: int = ast.nd[st]
-                if ast.nk[el] == ND_BLOCK:
-                    lc_lower_stmts(lc, ast.na[el], ast.nb[el])
+                let l_else: int = ir_new_label(ir)
+                let l_end: int = ir_new_label(ir)
+                if has_el:
+                    lc_lower_br(lc, ast.na[st], -1, l_else, 0)
                 else:
-                    let one: i64[] = i64_buf(1)
-                    one[0] = el
-                    let os: int = v3_ast_commit_list(ast, one, 1)
-                    lc_lower_stmts(lc, os, 1)
+                    lc_lower_br(lc, ast.na[st], -1, l_end, 0)
+                let sv: int = lc.v_cnt
+                lc_lower_stmts(lc, ast.nb[st], ast.nc[st])
                 lc.v_cnt = sv
-            ir_emit(ir, IR_LABEL, 0, l_end, 0, 0)
+                if has_el:
+                    ir_emit(ir, IR_JMP, 0, l_end, 0, 0)
+                    ir_emit(ir, IR_LABEL, 0, l_else, 0, 0)
+                    let el: int = ast.nd[st]
+                    if ast.nk[el] == ND_BLOCK:
+                        lc_lower_stmts(lc, ast.na[el], ast.nb[el])
+                    else:
+                        let one: i64[] = i64_buf(1)
+                        one[0] = el
+                        let os: int = v3_ast_commit_list(ast, one, 1)
+                        lc_lower_stmts(lc, os, 1)
+                    lc.v_cnt = sv
+                ir_emit(ir, IR_LABEL, 0, l_end, 0, 0)
         elif k == ND_WHILE:
             let l_head: int = ir_new_label(ir)
             let l_exit: int = ir_new_label(ir)
@@ -1141,56 +1243,281 @@ fn lc_lower_stmts(lc: V3LowerCtx, start: int, cnt: int) -> int:
         i += 1
     return 0
 
-// --- Passe d'optimisation Micro-IR : constant propagation + strength reduction + DCE ---
-fn v3_ir_optimize(f: V3IrFn) -> int:
-    let n: int = f.icount
+// --- Passes d'optimisation Micro-IR Jalon 4 :
+// 1) Propagation de constantes intra-bloc (i64 & f64!) + pliage FP/entier + strength reduction
+// 2) DCE (Dead Code Elimination) multi-passes
+// 3) LICM (Loop-Invariant Code Motion) : hissage des constantes f64/i64 & ops pures hors boucles ! ---
+fn v3_ir_optimize(te: V3TypeEnv, f: V3IrFn) -> int:
     let vc: int = f.vreg_count
-    let def_cnt: i64[] = i64_buf(vc + 1)
-    let is_const: i64[] = i64_buf(vc + 1)
-    let cval: i64[] = i64_buf(vc + 1)
+    // --- Passe 1 : Propagation de constantes intra-bloc (i64 & f64) + Pliage ---
+    let ci_ok: i64[] = i64_buf(vc + 1)
+    let ci_v: i64[] = i64_buf(vc + 1)
+    let cf_ok: i64[] = i64_buf(vc + 1)
+    let cf_v: f64[] = f64_buf(vc + 1)
     let mut i: int = 0
-    while i < n:
+    while i < f.icount:
         let op: int = f.op[i]
         let d: int = f.dst[i]
-        if d >= 0 and op != IR_STORE_IDX and op != IR_BR_CMP and op != IR_BR_RANGE and op != IR_LABEL and op != IR_JMP and op != IR_RET:
-            def_cnt[d] = def_cnt[d] + 1
-            if op == IR_CONST_I:
-                is_const[d] = 1
-                cval[d] = f.a[i]
-        i += 1
-    // Strength reduction & constant folding pour vregs definis 1 seule fois (SSA!)
-    i = 0
-    while i < n:
-        let op: int = f.op[i]
         let a: int = f.a[i]
         let b: int = f.b[i]
-        if op == IR_MUL and b >= 0 and def_cnt[b] == 1 and is_const[b] == 1:
-            let k: int = cval[b]
-            if k == 2:
-                f.op[i] = IR_ADD
-                f.b[i] = a
-            elif k > 2 and (k & (k - 1)) == 0:
-                let mut sh: int = 0
-                let mut t: int = k
-                while t > 1:
-                    t = t >> 1
-                    sh += 1
-                let vs: int = ir_new_vreg(f, TY_I64)
-                // garder IR_MUL si pas de slot; ou replier via aux!
-                // On marque sh dans aux pour x_shl_ri direct !
-                f.aux[i] = sh
-        elif op == IR_ADD and b >= 0 and def_cnt[b] == 1 and is_const[b] == 1 and cval[b] == 0:
-            f.op[i] = IR_MOV
-            f.b[i] = 0
-        elif op == IR_ADD and a >= 0 and def_cnt[a] == 1 and is_const[a] == 1 and b >= 0 and def_cnt[b] == 1 and is_const[b] == 1:
-            f.op[i] = IR_CONST_I
-            f.a[i] = cval[a] + cval[b]
-            f.b[i] = 0
-        elif op == IR_SUB and a >= 0 and def_cnt[a] == 1 and is_const[a] == 1 and b >= 0 and def_cnt[b] == 1 and is_const[b] == 1:
-            f.op[i] = IR_CONST_I
-            f.a[i] = cval[a] - cval[b]
-            f.b[i] = 0
+        let aux: int = f.aux[i]
+        if op == IR_LABEL or op == IR_JMP or op == IR_BR_CMP or op == IR_BR_RANGE or op == IR_BR_LUT256:
+            // Frontiere de bloc de base : reset etat constantes locales
+            let mut z: int = 0
+            while z < vc:
+                ci_ok[z] = 0
+                cf_ok[z] = 0
+                z += 1
+        elif op == IR_CONST_I:
+            ci_ok[d] = 1
+            ci_v[d] = a
+            cf_ok[d] = 0
+        elif op == IR_CONST_F:
+            cf_ok[d] = 1
+            cf_v[d] = te.ast.f64_pool[a]
+            ci_ok[d] = 0
+        elif op == IR_MOV:
+            if a >= 0 and ci_ok[a] == 1:
+                f.op[i] = IR_CONST_I
+                f.a[i] = ci_v[a]
+                f.b[i] = 0
+                ci_ok[d] = 1
+                ci_v[d] = ci_v[a]
+                cf_ok[d] = 0
+            elif a >= 0 and cf_ok[a] == 1:
+                let fi_p: int = v3_ast_add_f64(te.ast, cf_v[a])
+                f.op[i] = IR_CONST_F
+                f.a[i] = fi_p
+                f.b[i] = 0
+                cf_ok[d] = 1
+                cf_v[d] = cf_v[a]
+                ci_ok[d] = 0
+            else:
+                ci_ok[d] = 0
+                cf_ok[d] = 0
+        elif op == IR_ADD or op == IR_SUB or op == IR_MUL:
+            if a >= 0 and b >= 0 and ci_ok[a] == 1 and ci_ok[b] == 1:
+                let mut res_i: int = ci_v[a] + ci_v[b]
+                if op == IR_SUB: res_i = ci_v[a] - ci_v[b]
+                elif op == IR_MUL: res_i = ci_v[a] * ci_v[b]
+                f.op[i] = IR_CONST_I
+                f.a[i] = res_i
+                f.b[i] = 0
+                ci_ok[d] = 1
+                ci_v[d] = res_i
+            elif op == IR_MUL and b >= 0 and ci_ok[b] == 1:
+                let k: int = ci_v[b]
+                if k == 2:
+                    f.op[i] = IR_ADD
+                    f.b[i] = a
+                elif k > 2 and (k & (k - 1)) == 0:
+                    let mut sh: int = 0
+                    let mut t: int = k
+                    while t > 1:
+                        t = t >> 1
+                        sh += 1
+                    f.aux[i] = sh
+                ci_ok[d] = 0
+            elif op == IR_ADD and b >= 0 and ci_ok[b] == 1 and ci_v[b] == 0:
+                f.op[i] = IR_MOV
+                f.b[i] = 0
+                ci_ok[d] = 0
+            else:
+                ci_ok[d] = 0
+            cf_ok[d] = 0
+        elif op == IR_FOP:
+            if aux <= 3 and a >= 0 and b >= 0 and cf_ok[a] == 1 and cf_ok[b] == 1:
+                let mut rf: float = 0.0
+                let mut ok_f: bool = true
+                if aux == 0: rf = cf_v[a] + cf_v[b]
+                elif aux == 1: rf = cf_v[a] - cf_v[b]
+                elif aux == 2: rf = cf_v[a] * cf_v[b]
+                elif aux == 3 and cf_v[b] != 0.0: rf = cf_v[a] / cf_v[b]
+                else: ok_f = false
+                if ok_f:
+                    let fi_f: int = v3_ast_add_f64(te.ast, rf)
+                    f.op[i] = IR_CONST_F
+                    f.a[i] = fi_f
+                    f.b[i] = 0
+                    f.aux[i] = 0
+                    cf_ok[d] = 1
+                    cf_v[d] = rf
+                else:
+                    cf_ok[d] = 0
+            elif aux == 5 and a >= 0 and cf_ok[a] == 1:
+                let rf2: float = -cf_v[a]
+                let fi_f2: int = v3_ast_add_f64(te.ast, rf2)
+                f.op[i] = IR_CONST_F
+                f.a[i] = fi_f2
+                f.b[i] = 0
+                f.aux[i] = 0
+                cf_ok[d] = 1
+                cf_v[d] = rf2
+            else:
+                cf_ok[d] = 0
+            ci_ok[d] = 0
+        elif d >= 0 and op != IR_STORE_IDX and op != IR_RET:
+            ci_ok[d] = 0
+            cf_ok[d] = 0
         i += 1
+
+    // --- Passe 2 : DCE multi-passes (eliminer ops pures mortes ex: champs SROA replies!) ---
+    let use_cnt: i64[] = i64_buf(vc + 1)
+    let mut dce_p: int = 0
+    while dce_p < 3:
+        let mut z2: int = 0
+        while z2 < vc:
+            use_cnt[z2] = 0
+            z2 += 1
+        i = 0
+        while i < f.icount:
+            let op: int = f.op[i]
+            let d: int = f.dst[i]
+            let a: int = f.a[i]
+            let b: int = f.b[i]
+            let aux: int = f.aux[i]
+            if op == IR_MOV or op == IR_CVT or op == IR_BR_RANGE or op == IR_BR_LUT256 or op == IR_RET:
+                if a >= 0: use_cnt[a] = use_cnt[a] + 1
+            elif op == IR_ADD or op == IR_SUB or op == IR_MUL or op == IR_DIV or op == IR_MOD or op == IR_BITOP or op == IR_FOP or op == IR_CMP or op == IR_LOAD_IDX or op == IR_BR_CMP:
+                if a >= 0: use_cnt[a] = use_cnt[a] + 1
+                if b >= 0 and not (op == IR_BITOP and (aux == 5 or aux == 6)) and not (op == IR_FOP and (aux == 4 or aux == 5)):
+                    use_cnt[b] = use_cnt[b] + 1
+            elif op == IR_SELECT:
+                if a >= 0: use_cnt[a] = use_cnt[a] + 1
+                if b >= 0: use_cnt[b] = use_cnt[b] + 1
+                if aux >= 0: use_cnt[aux] = use_cnt[aux] + 1
+            elif op == IR_STORE_IDX:
+                if d >= 0: use_cnt[d] = use_cnt[d] + 1
+                if a >= 0: use_cnt[a] = use_cnt[a] + 1
+                if b >= 0: use_cnt[b] = use_cnt[b] + 1
+            elif op == IR_CALL:
+                let mut ai: int = 0
+                while ai < b:
+                    let av: int = f.call_args[a + ai]
+                    if av >= 0: use_cnt[av] = use_cnt[av] + 1
+                    ai += 1
+            i += 1
+        let mut killed: int = 0
+        i = 0
+        while i < f.icount:
+            let op: int = f.op[i]
+            let d: int = f.dst[i]
+            if d >= 0 and use_cnt[d] == 0:
+                if op == IR_CONST_I or op == IR_CONST_F or op == IR_CONST_STR or op == IR_MOV or op == IR_ADD or op == IR_SUB or op == IR_MUL or op == IR_BITOP or op == IR_FOP or op == IR_CVT or op == IR_CMP or op == IR_SELECT:
+                    f.op[i] = IR_NOP
+                    f.dst[i] = -1
+                    killed += 1
+            i += 1
+        if killed == 0: break
+        dce_p += 1
+
+    // --- Passe 3 : LICM (hisser constantes f64/i64 single-def hors des boucles chaudes !) ---
+    let def_cnt: i64[] = i64_buf(vc + 1)
+    i = 0
+    while i < f.icount:
+        let op: int = f.op[i]
+        let d: int = f.dst[i]
+        if d >= 0 and op != IR_NOP and op != IR_STORE_IDX and op != IR_BR_CMP and op != IR_BR_RANGE and op != IR_BR_LUT256 and op != IR_LABEL and op != IR_JMP and op != IR_RET:
+            def_cnt[d] = def_cnt[d] + 1
+        i += 1
+
+    // Trouver la premiere entree de boucle (IR_LABEL qui a un saut arriere)
+    let lbl_pos: i64[] = i64_buf(f.label_count + 1)
+    let mut lp0: int = 0
+    while lp0 <= f.label_count:
+        lbl_pos[lp0] = -1
+        lp0 += 1
+    let mut first_loop_lbl: int = -1
+    i = 0
+    while i < f.icount:
+        let op: int = f.op[i]
+        if op == IR_LABEL:
+            lbl_pos[f.a[i]] = i
+        elif op == IR_JMP or op == IR_BR_CMP or op == IR_BR_RANGE or op == IR_BR_LUT256:
+            let mut tgt: int = f.dst[i]
+            if op == IR_JMP: tgt = f.a[i]
+            if tgt >= 0 and lbl_pos[tgt] >= 0 and lbl_pos[tgt] < i:
+                if first_loop_lbl < 0 or lbl_pos[tgt] < first_loop_lbl:
+                    first_loop_lbl = lbl_pos[tgt]
+        i += 1
+
+    // Verifier si une boucle existe et s'il y a des appels DANS la zone de boucles
+    let mut has_call_in_loop: int = 0
+    if first_loop_lbl >= 0:
+        i = first_loop_lbl
+        while i < f.icount:
+            if f.op[i] == IR_CALL:
+                let ck_l: int = f.aux[i] >> 20
+                let ci_l: int = f.aux[i] & 1048575
+                if not (ck_l == CALL_BUILTIN and ir_is_inline_builtin(ci_l)):
+                    has_call_in_loop = 1
+                    break
+            i += 1
+
+    // Compacter les IR_NOP + hisser les IR_CONST_F single-def avant la premiere boucle (si 0 appel dans boucle!)
+    let n: int = f.icount
+    let nop: i64[] = i64_buf(n + 16)
+    let nd: i64[] = i64_buf(n + 16)
+    let na: i64[] = i64_buf(n + 16)
+    let nb: i64[] = i64_buf(n + 16)
+    let nx: i64[] = i64_buf(n + 16)
+    let hoisted: i64[] = i64_buf(n + 1)
+    let mut out_n: int = 0
+
+    if first_loop_lbl >= 0 and has_call_in_loop == 0:
+        // Emettre d'abord tout avant first_loop_lbl
+        i = 0
+        while i < first_loop_lbl:
+            if f.op[i] != IR_NOP:
+                nop[out_n] = f.op[i]
+                nd[out_n] = f.dst[i]
+                na[out_n] = f.a[i]
+                nb[out_n] = f.b[i]
+                nx[out_n] = f.aux[i]
+                out_n += 1
+            i += 1
+        // Hisser jusqu'a 8 IR_CONST_F single-def utilises dans les boucles !
+        let mut hcnt: int = 0
+        i = first_loop_lbl
+        while i < n and hcnt < 8:
+            if f.op[i] == IR_CONST_F and f.dst[i] >= 0 and def_cnt[f.dst[i]] == 1:
+                nop[out_n] = f.op[i]
+                nd[out_n] = f.dst[i]
+                na[out_n] = f.a[i]
+                nb[out_n] = f.b[i]
+                nx[out_n] = f.aux[i]
+                out_n += 1
+                hoisted[i] = 1
+                hcnt += 1
+            i += 1
+        i = first_loop_lbl
+        while i < n:
+            if f.op[i] != IR_NOP and hoisted[i] == 0:
+                nop[out_n] = f.op[i]
+                nd[out_n] = f.dst[i]
+                na[out_n] = f.a[i]
+                nb[out_n] = f.b[i]
+                nx[out_n] = f.aux[i]
+                out_n += 1
+            i += 1
+    else:
+        i = 0
+        while i < n:
+            if f.op[i] != IR_NOP:
+                nop[out_n] = f.op[i]
+                nd[out_n] = f.dst[i]
+                na[out_n] = f.a[i]
+                nb[out_n] = f.b[i]
+                nx[out_n] = f.aux[i]
+                out_n += 1
+            i += 1
+
+    f.op = nop
+    f.dst = nd
+    f.a = na
+    f.b = nb
+    f.aux = nx
+    f.icount = out_n
     return 0
 
 fn v3_lower_mono_fn(te: V3TypeEnv, mid: int) -> V3IrFn:
@@ -1214,7 +1541,7 @@ fn v3_lower_mono_fn(te: V3TypeEnv, mid: int) -> V3IrFn:
     if bblk >= 0:
         lc_lower_stmts(lc, ast.na[bblk], ast.nb[bblk])
     ir_emit(ir, IR_RET, 0, -1, 0, 0)
-    v3_ir_optimize(ir)
+    v3_ir_optimize(te, ir)
     return ir
 
 fn v3_lower_main_fn(te: V3TypeEnv) -> V3IrFn:
@@ -1230,5 +1557,5 @@ fn v3_lower_main_fn(te: V3TypeEnv) -> V3IrFn:
         if ast.nk[st] == ND_GRANMAIN:
             lc_lower_stmts(lc, ast.na[st], ast.nb[st])
         i += 1
-    v3_ir_optimize(ir)
+    v3_ir_optimize(te, ir)
     return ir

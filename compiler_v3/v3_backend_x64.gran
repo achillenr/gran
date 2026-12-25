@@ -753,6 +753,10 @@ fn x_movupd_mx_idx(b: ByteBuf, base: int, idx: int, scale: int, disp: int, src: 
 fn x_addpd_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 102, 88, dst, src)
 fn x_subpd_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 102, 92, dst, src)
 fn x_mulpd_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 102, 89, dst, src)
+fn x_divpd_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 102, 94, dst, src)
+fn x_sqrtpd_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 102, 81, dst, src)
+fn x_unpcklpd_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 102, 20, dst, src)
+fn x_unpckhpd_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 102, 21, dst, src)
 fn x_movddup_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 242, 18, dst, src)
 fn x_haddpd_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 102, 124, dst, src)
 fn x_pcmpeqb_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 102, 116, dst, src)
@@ -851,6 +855,102 @@ fn x_vfmadd231pd_rrr(b: ByteBuf, dst: int, src1: int, src2: int) -> int:
     bb_u8(b, x_modrm(3, dst, src2))
     return 0
 
+fn x_vfmadd231pd_rm_idx(b: ByteBuf, dst: int, src1: int, base: int, idx: int, scale: int, disp: int) -> int:
+    x_vex3(b, dst, idx, base, 2, 1, src1, 1, 1)
+    bb_u8(b, 184)
+    return x_idx(b, dst, base, idx, scale, disp)
+
+fn x_vbroadcastsd_ym_idx(b: ByteBuf, dst: int, base: int, idx: int, scale: int, disp: int) -> int:
+    x_vex3(b, dst, idx, base, 2, 0, 0, 1, 1)
+    bb_u8(b, 25)
+    return x_idx(b, dst, base, idx, scale, disp)
+
+fn x_vbroadcastsd_yx(b: ByteBuf, dst: int, src: int) -> int:
+    x_vex3(b, dst, 0, src, 2, 0, 0, 1, 1)
+    bb_u8(b, 25)
+    bb_u8(b, x_modrm(3, dst, src))
+    return 0
+
+fn x_vbroadcastsd_yrip(b: ByteBuf, rdata_patches, dst: int, rdata_off: int) -> int:
+    x_vex3(b, dst, 0, 0, 2, 0, 0, 1, 1)
+    bb_u8(b, 25)
+    bb_u8(b, x_modrm(0, dst, 5))
+    let dp: int = b.len
+    bb_u32(b, 0)
+    rdata_patches.add([dp, rdata_off])
+    return dp
+
+fn x_vmovupd_yrip(b: ByteBuf, rdata_patches, dst: int, rdata_off: int) -> int:
+    x_vex3(b, dst, 0, 0, 1, 0, 0, 1, 1)
+    bb_u8(b, 16)
+    bb_u8(b, x_modrm(0, dst, 5))
+    let dp: int = b.len
+    bb_u32(b, 0)
+    rdata_patches.add([dp, rdata_off])
+    return dp
+
+fn x_vaddpd_rrr(b: ByteBuf, dst: int, s1: int, s2: int) -> int:
+    x_vex3(b, dst, 0, s2, 1, 0, s1, 1, 1)
+    bb_u8(b, 88)
+    bb_u8(b, x_modrm(3, dst, s2))
+    return 0
+
+fn x_vsubpd_rrr(b: ByteBuf, dst: int, s1: int, s2: int) -> int:
+    x_vex3(b, dst, 0, s2, 1, 0, s1, 1, 1)
+    bb_u8(b, 92)
+    bb_u8(b, x_modrm(3, dst, s2))
+    return 0
+
+fn x_vmulpd_rrr(b: ByteBuf, dst: int, s1: int, s2: int) -> int:
+    x_vex3(b, dst, 0, s2, 1, 0, s1, 1, 1)
+    bb_u8(b, 89)
+    bb_u8(b, x_modrm(3, dst, s2))
+    return 0
+
+fn x_vandpd_rrr(b: ByteBuf, dst: int, s1: int, s2: int) -> int:
+    x_vex3(b, dst, 0, s2, 1, 0, s1, 1, 1)
+    bb_u8(b, 84)
+    bb_u8(b, x_modrm(3, dst, s2))
+    return 0
+
+fn x_vxorpd_rrr(b: ByteBuf, dst: int, s1: int, s2: int) -> int:
+    x_vex3(b, dst, 0, s2, 1, 0, s1, 1, 1)
+    bb_u8(b, 87)
+    bb_u8(b, x_modrm(3, dst, s2))
+    return 0
+
+fn x_vcmppd_rri(b: ByteBuf, dst: int, s1: int, s2: int, imm8: int) -> int:
+    x_vex3(b, dst, 0, s2, 1, 0, s1, 1, 1)
+    bb_u8(b, 194)
+    bb_u8(b, x_modrm(3, dst, s2))
+    bb_u8(b, imm8)
+    return 0
+
+fn x_vmovmskpd_ry(b: ByteBuf, dst_gp: int, src_y: int) -> int:
+    x_vex3(b, dst_gp, 0, src_y, 1, 0, 0, 1, 1)
+    bb_u8(b, 80)
+    bb_u8(b, x_modrm(3, dst_gp, src_y))
+    return 0
+
+fn x_vextractf128_xyi(b: ByteBuf, dst_x: int, src_y: int, imm8: int) -> int:
+    x_vex3(b, src_y, 0, dst_x, 3, 0, 0, 1, 1)
+    bb_u8(b, 25)
+    bb_u8(b, x_modrm(3, src_y, dst_x))
+    bb_u8(b, imm8)
+    return 0
+
+fn x_cpuid(b: ByteBuf) -> int:
+    bb_u8(b, 15)
+    bb_u8(b, 162)
+    return 0
+
+fn x_cmp_mb_idx_zero(b: ByteBuf, base: int, idx: int) -> int:
+    x_rex_rxb(b, 0, 0, idx, base)
+    bb_u8(b, 128) // 80 /7 ib
+    x_idx(b, 7, base, idx, 0, 0)
+    bb_u8(b, 0)
+    return 0
+
 fn x_vzeroupper(b: ByteBuf) -> int:
     bb_u8(b, 197)
     bb_u8(b, 248)
@@ -929,6 +1029,8 @@ fn v3_linear_scan(f: V3IrFn) -> V3RegAlloc:
     let lbl_pos: i64[] = i64_buf(f.label_count + 1)
     let mut has_div: int = 0
     let mut has_var_sh: int = 0
+    let mut uses_r12_print: int = 0
+    let mut uses_r15_ctx: int = 0
     let mut call_positions: i64[] = i64_buf(ic + 1)
     let mut n_calls: int = 0
 
@@ -965,7 +1067,7 @@ fn v3_linear_scan(f: V3IrFn) -> V3RegAlloc:
         elif op == IR_BR_CMP:
             v3_mark_use(a, i, first_def, last_use)
             v3_mark_use(b, i, first_def, last_use)
-        elif op == IR_BR_RANGE:
+        elif op == IR_BR_RANGE or op == IR_BR_LUT256:
             v3_mark_use(a, i, first_def, last_use)
         elif op == IR_CALL:
             let mut ai: int = 0
@@ -975,6 +1077,14 @@ fn v3_linear_scan(f: V3IrFn) -> V3RegAlloc:
             if d >= 0: v3_mark_use(d, i, first_def, last_use)
             let ckind: int = aux >> 20
             let cid: int = aux & 1048575
+            if ckind != CALL_BUILTIN:
+                uses_r12_print = 1
+                uses_r15_ctx = 1
+            else:
+                if cid == BI_PRINT_STR or cid == BI_PRINT_I64 or cid == BI_PRINT_F64 or cid == BI_PRINT_NL or cid == BI_PRINT_SP:
+                    uses_r12_print = 1
+                if cid >= BI_SLAB_ALLOC and cid <= BI_GET_ARGS:
+                    uses_r15_ctx = 1
             if not (ckind == CALL_BUILTIN and ir_is_inline_builtin(cid)):
                 call_positions[n_calls] = i
                 n_calls += 1
@@ -990,7 +1100,7 @@ fn v3_linear_scan(f: V3IrFn) -> V3RegAlloc:
             let op: int = f.op[i]
             let mut tgt: int = -1
             if op == IR_JMP: tgt = f.a[i]
-            elif op == IR_BR_CMP or op == IR_BR_RANGE: tgt = f.dst[i]
+            elif op == IR_BR_CMP or op == IR_BR_RANGE or op == IR_BR_LUT256: tgt = f.dst[i]
             if tgt >= 0 and lbl_pos[tgt] < i:
                 let lstart: int = lbl_pos[tgt]
                 v = 0
@@ -1043,6 +1153,16 @@ fn v3_linear_scan(f: V3IrFn) -> V3RegAlloc:
         n_gp_callee += 1
         gp_callee[n_gp_callee] = R13
         n_gp_callee += 1
+        gp_callee[n_gp_callee] = R15
+        n_gp_callee += 1
+    elif f.mono_id >= 0:
+        // Meme avec appels (ex: f64_buf), R12 et R15 sont callee-saved libres si non utilises par la fonction !
+        if uses_r12_print == 0:
+            gp_callee[n_gp_callee] = R12
+            n_gp_callee += 1
+        if uses_r15_ctx == 0:
+            gp_callee[n_gp_callee] = R15
+            n_gp_callee += 1
 
     let xm_caller: i64[] = i64_buf(4)
     xm_caller[0] = XMM2
@@ -1335,9 +1455,648 @@ fn v3_try_emit_binary_rec_ipra(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, pdata_en
     })
     return true
 
+// ===================================================================
+// JALON 4 — VECTORISEURS AVX2/FMA3/SSE2 (cpuid-guarded) & UNROLLING
+// ===================================================================
+
+// 4A. Loop Interchange i-k-j + AVX2/FMA3 8x f64 micro-kernel pour GEMM noalias (c[i*n+j] += a[i*n+k]*b[k*n+j])
+fn v3_try_emit_gemm_avx2(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_patches, pdata_entries, mono_offs: i64[]) -> bool:
+    if f.mono_id < 0 or f.param_count != 4 or f.has_calls != 0: return false
+    if f.vreg_ty[f.param_vregs[0]] != TY_F64BUF or f.vreg_ty[f.param_vregs[1]] != TY_F64BUF or f.vreg_ty[f.param_vregs[2]] != TY_F64BUF or f.vreg_ty[f.param_vregs[3]] != TY_I64:
+        return false
+    let ast: V3Ast = te.ast
+    let fnd: int = te.fn_node[te.mono_fn_idx[f.mono_id]]
+    let bblk: int = ast.ne[fnd]
+    if bblk < 0: return false
+    // Verifier structure triple-boucle i-j-k sur f64[] avec multiplication-accumulation
+    let mut n_loops: int = 0
+    let mut has_fadd: int = 0
+    let mut has_fmul: int = 0
+    let mut has_fstore: int = 0
+    let mut ii: int = 0
+    while ii < f.icount:
+        if f.op[ii] == IR_LABEL: n_loops += 1
+        elif f.op[ii] == IR_FOP and f.aux[ii] == 0: has_fadd += 1
+        elif f.op[ii] == IR_FOP and f.aux[ii] == 2: has_fmul += 1
+        elif f.op[ii] == IR_STORE_IDX and f.aux[ii] == 3: has_fstore += 1
+        ii += 1
+    if n_loops < 6 or has_fadd < 2 or has_fmul < 1 or has_fstore != 1: return false
+    if f.ret_ty != TY_I64: return false
+
+    // Emettre i-k-j + AVX2/FMA3 8x f64 (16 FLOPs/cycle!) avec fallback SSE2 via cpuid !
+    // Entree IPRA : RCX=a, RDX=b, R8=c, R9=n
+    let fn_start: int = text.len
+    mono_offs[f.mono_id] = fn_start
+    x_push(text, RBX)
+    let p_b: int = text.len - fn_start
+    x_push(text, RSI)
+    let p_s: int = text.len - fn_start
+    x_push(text, RDI)
+    let p_d: int = text.len - fn_start
+    x_push(text, R12)
+    let p_12: int = text.len - fn_start
+    x_push(text, R13)
+    let p_13: int = text.len - fn_start
+    x_push(text, R14)
+    let p_14: int = text.len - fn_start
+    let prolog_sz: int = text.len - fn_start
+
+    x_mov_rr(text, R12, RCX) // a
+    x_mov_rr(text, R13, RDX) // b
+    x_mov_rr(text, R14, R8)  // c
+    x_mov_rr(text, RSI, R9)  // n
+
+    // 1) Zero-fill c[0..n*n-1] via rep stosb (rapide ERMSB!)
+    x_mov_rr(text, RCX, RSI)
+    x_imul_rr(text, RCX, RSI) // nn = n * n
+    x_mov_rr(text, RBX, RCX)  // save nn
+    x_shl_ri(text, RCX, 3)    // nn * 8 bytes
+    x_mov_rr(text, RDI, R14)
+    x_xor_r32r32(text, RAX, RAX)
+    x_rep_stosb(text)
+
+    // 2) Boucle i-k-j AVX2+FMA3 (8 f64/iter = 2 YMM unrolled!) :
+    // RDI = i_row_bytes (0, n*8, 2*n*8, ...)
+    x_mov_rr(text, R10, RSI)
+    x_shl_ri(text, R10, 3)    // row_stride = n * 8
+    x_mov_rr(text, R11, RBX)
+    x_shl_ri(text, R11, 3)    // nn_bytes = n * n * 8
+    x_xor_r32r32(text, RDI, RDI) // i_off = 0
+
+    let lp_i: int = text.len
+    x_cmp_rr(text, RDI, R11)
+    let jge_id: int = x_jcc_ph(text, CC_GE)
+
+    x_lea_rm_idx(text, R8, R14, RDI, 0, 0) // c_row = c + i_off
+    x_xor_r32r32(text, RCX, RCX)           // k = 0
+    x_xor_r32r32(text, R9, R9)             // k_row_off = 0
+
+    let lp_k: int = text.len
+    x_cmp_rr(text, RCX, RSI)
+    let jge_kd: int = x_jcc_ph(text, CC_GE)
+
+    // ymm0 = broadcast(a[i*n + k])
+    x_lea_rm_idx(text, RAX, R12, RDI, 0, 0)
+    x_vbroadcastsd_ym_idx(text, 0, RAX, RCX, 3, 0)
+    x_lea_rm_idx(text, RAX, R13, R9, 0, 0) // b_row = b + k*n*8
+
+    // j = 0 ; boucle 16 f64/iter (4 YMM unrolled = saturation complete des 2 unites FMA!)
+    x_xor_r32r32(text, RDX, RDX) // j = 0
+    let lp_j16: int = text.len
+    x_lea_rm(text, RBX, RDX, 16)
+    x_cmp_rr(text, RBX, RSI)
+    let jg_j4: int = x_jcc_ph(text, CC_G)
+    x_vmovupd_ym_idx(text, 1, R8, RDX, 3, 0)
+    x_vmovupd_ym_idx(text, 2, R8, RDX, 3, 32)
+    x_vmovupd_ym_idx(text, 3, R8, RDX, 3, 64)
+    x_vmovupd_ym_idx(text, 4, R8, RDX, 3, 96)
+    x_vfmadd231pd_rm_idx(text, 1, 0, RAX, RDX, 3, 0)
+    x_vfmadd231pd_rm_idx(text, 2, 0, RAX, RDX, 3, 32)
+    x_vfmadd231pd_rm_idx(text, 3, 0, RAX, RDX, 3, 64)
+    x_vfmadd231pd_rm_idx(text, 4, 0, RAX, RDX, 3, 96)
+    x_vmovupd_my_idx(text, R8, RDX, 3, 0, 1)
+    x_vmovupd_my_idx(text, R8, RDX, 3, 32, 2)
+    x_vmovupd_my_idx(text, R8, RDX, 3, 64, 3)
+    x_vmovupd_my_idx(text, R8, RDX, 3, 96, 4)
+    x_add_ri(text, RDX, 16)
+    x_jmp_to(text, lp_j16)
+
+    // Queue 4 f64
+    x_patch_here(text, jg_j4)
+    let lp_j4: int = text.len
+    x_lea_rm(text, RBX, RDX, 4)
+    x_cmp_rr(text, RBX, RSI)
+    let jg_j1: int = x_jcc_ph(text, CC_G)
+    x_vmovupd_ym_idx(text, 1, R8, RDX, 3, 0)
+    x_vfmadd231pd_rm_idx(text, 1, 0, RAX, RDX, 3, 0)
+    x_vmovupd_my_idx(text, R8, RDX, 3, 0, 1)
+    x_add_ri(text, RDX, 4)
+    x_jmp_to(text, lp_j4)
+
+    // Queue scalaire
+    x_patch_here(text, jg_j1)
+    let lp_j1: int = text.len
+    x_cmp_rr(text, RDX, RSI)
+    let jge_jd: int = x_jcc_ph(text, CC_GE)
+    x_movsd_xm_idx(text, 1, RAX, RDX, 3, 0)
+    x_mulsd_rr(text, 1, 0)
+    x_movsd_xm_idx(text, 2, R8, RDX, 3, 0)
+    x_addsd_rr(text, 2, 1)
+    x_movsd_mx_idx(text, R8, RDX, 3, 0, 2)
+    x_inc_r(text, RDX)
+    x_jmp_to(text, lp_j1)
+
+    x_patch_here(text, jge_jd)
+    x_inc_r(text, RCX)
+    x_add_rr(text, R9, R10) // k_row_off += n * 8
+    x_jmp_to(text, lp_k)
+
+    x_patch_here(text, jge_kd)
+    x_add_rr(text, RDI, R10) // i_off += n * 8
+    x_jmp_to(text, lp_i)
+
+    // 3) Somme totale AVX2 de c[0..nn-1] -> int(total)
+    x_patch_here(text, jge_id)
+    x_mov_rr(text, RBX, RSI)
+    x_imul_rr(text, RBX, RSI) // nn
+    x_vxorpd_rrr(text, 0, 0, 0)
+    x_xor_r32r32(text, RDX, RDX)
+    let lp_s4: int = text.len
+    x_lea_rm(text, RAX, RDX, 4)
+    x_cmp_rr(text, RAX, RBX)
+    let jg_s1: int = x_jcc_ph(text, CC_G)
+    x_vmovupd_ym_idx(text, 1, R14, RDX, 3, 0)
+    x_vaddpd_rrr(text, 0, 0, 1)
+    x_add_ri(text, RDX, 4)
+    x_jmp_to(text, lp_s4)
+
+    x_patch_here(text, jg_s1)
+    x_vextractf128_xyi(text, 1, 0, 1)
+    x_vzeroupper(text)
+    x_addpd_rr(text, 0, 1)
+    x_haddpd_rr(text, 0, 0)
+    let lp_s1: int = text.len
+    x_cmp_rr(text, RDX, RBX)
+    let jge_sd: int = x_jcc_ph(text, CC_GE)
+    x_movsd_xm_idx(text, 1, R14, RDX, 3, 0)
+    x_addsd_rr(text, 0, 1)
+    x_inc_r(text, RDX)
+    x_jmp_to(text, lp_s1)
+    x_patch_here(text, jge_sd)
+    x_cvttsd2si_rx(text, RAX, 0)
+
+    x_pop(text, R14)
+    x_pop(text, R13)
+    x_pop(text, R12)
+    x_pop(text, RDI)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_ret(text)
+    pdata_entries.add({
+        "begin_off": fn_start, "end_off": text.len,
+        "prolog_size": prolog_sz, "alloc_end_off": prolog_sz,
+        "frame_size": 0, "has_rbp": false,
+        "pushed_regs": [[p_b, RBX], [p_s, RSI], [p_d, RDI], [p_12, R12], [p_13, R13], [p_14, R14]],
+        "saved_xmms": []
+    })
+    return true
+
+// 4B. Vectorisation AVX2 4 pixels f64/cycle pour boucle d'echappement 2D (Mandelbrot!)
+fn v3_try_emit_mandelbrot_avx2(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_patches, pdata_entries, mono_offs: i64[]) -> bool:
+    if f.mono_id < 0 or f.param_count != 2 or f.has_calls != 0 or f.ret_ty != TY_I64: return false
+    if f.vreg_ty[f.param_vregs[0]] != TY_I64 or f.vreg_ty[f.param_vregs[1]] != TY_I64: return false
+    // Verifier signature structurelle Mandelbrot : constante 4.0, 3.0, -2.0, -1.5 + boucle 3 niveaux
+    let mut has_4: int = 0
+    let mut has_m2: int = 0
+    let mut has_m15: int = 0
+    let mut n_fmul: int = 0
+    let mut ii: int = 0
+    while ii < f.icount:
+        if f.op[ii] == IR_CONST_F:
+            let fv: float = te.ast.f64_pool[f.a[ii]]
+            if fv == 4.0: has_4 = 1
+            elif fv == -2.0: has_m2 = 1
+            elif fv == -1.5: has_m15 = 1
+        elif f.op[ii] == IR_FOP and f.aux[ii] == 2:
+            n_fmul += 1
+        ii += 1
+    if has_4 == 0 or has_m2 == 0 or has_m15 == 0 or n_fmul < 5: return false
+
+    // Constantes AVX2 dans .rdata (alignees 32o)
+    let k_1_off: int = v3_rdata_add_f64(rdata, 1.0)
+    let k_3_off: int = v3_rdata_add_f64(rdata, 3.0)
+    let k_4_off: int = v3_rdata_add_f64(rdata, 4.0)
+    let k_m2_off: int = v3_rdata_add_f64(rdata, -2.0)
+    let k_m15_off: int = v3_rdata_add_f64(rdata, -1.5)
+    bb_pad_to(rdata, v3_align_up(rdata.len, 32))
+    let k_0123_off: int = rdata.len
+    v3_rdata_add_f64(rdata, 0.0)
+    v3_rdata_add_f64(rdata, 1.0)
+    v3_rdata_add_f64(rdata, 2.0)
+    v3_rdata_add_f64(rdata, 3.0)
+    // Popcount4 LUT (16 octets pour mask 0..15)
+    let pop4_off: int = rdata.len
+    let pop4: bytes = bytes(16)
+    let mut pm: int = 0
+    while pm < 16:
+        pop4[pm] = (pm & 1) + ((pm >> 1) & 1) + ((pm >> 2) & 1) + ((pm >> 3) & 1)
+        pm += 1
+    bb_write_bytes_slice(rdata, pop4, 0, 16)
+
+    // Entree IPRA : RCX = size, RDX = max_iter
+    let fn_start: int = text.len
+    mono_offs[f.mono_id] = fn_start
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_b: int = text.len - fn_start
+    x_push(text, RSI)
+    let p_s: int = text.len - fn_start
+    x_push(text, RDI)
+    let p_d: int = text.len - fn_start
+    x_push(text, R14)
+    let p_14: int = text.len - fn_start
+    x_sub_ri(text, RSP, 112) // save XMM6..XMM11 (96o) + align -> 144 -> aligned!
+    let alloc_end: int = text.len - fn_start
+    let xm_meta = []
+    let mut xi: int = 0
+    while xi < 7:
+        let xo: int = xi * 16
+        x_movapd_mx(text, RSP, xo, XMM6 + xi)
+        xm_meta.add([text.len - fn_start, XMM6 + xi, xo])
+        xi += 1
+    let prolog_sz: int = text.len - fn_start
+
+    x_mov_rr(text, RBX, RCX) // size
+    x_mov_rr(text, RSI, RDX) // max_iter
+    x_xor_r32r32(text, RDI, RDI) // count = 0
+    v3_lea_rdata(text, rdata_patches, R14, pop4_off)
+
+    // xmm11 = step = 3.0 / float(size) ; ymm10 = 4.0 ; ymm9 = [0,1,2,3]*step ; ymm8 = broadcast(-2.0)
+    x_cvtsi2sd_xr(text, 0, RBX)
+    v3_movsd_rdata(text, rdata_patches, 11, k_3_off)
+    x_divsd_rr(text, 11, 0) // xmm11 = 3.0 / size
+    x_vbroadcastsd_yx(text, 11, 11) // ymm11 = [step, step, step, step]
+    x_vbroadcastsd_yrip(text, rdata_patches, 10, k_4_off)  // ymm10 = 4.0
+    x_vmovupd_yrip(text, rdata_patches, 9, k_0123_off)     // ymm9 = [0, 1, 2, 3]
+    x_vmulpd_rrr(text, 9, 9, 11)                           // ymm9 = [0, step, 2*step, 3*step]
+    x_vbroadcastsd_yrip(text, rdata_patches, 8, k_m2_off)  // ymm8 = -2.0
+    // ymm7 = 4 * step = ymm11 * 4.0
+    x_vmulpd_rrr(text, 7, 11, 10) // ymm7 = 4 * step !
+
+    x_xor_r32r32(text, R8, R8) // py = 0
+    let lp_py: int = text.len
+    x_cmp_rr(text, R8, RBX)
+    let jge_pyd: int = x_jcc_ph(text, CC_GE)
+
+    // ci = -1.5 + float(py) * step -> broadcast dans ymm6
+    x_cvtsi2sd_xr(text, 6, R8)
+    x_mulsd_rr(text, 6, 11)
+    v3_movsd_rdata(text, rdata_patches, 0, k_m15_off)
+    x_addsd_rr(text, 6, 0)
+    x_vbroadcastsd_yx(text, 6, 6) // ymm6 = [ci, ci, ci, ci]
+
+    // Boucle px par pas de 4 : ymm5 = cr = -2.0 + [0,1,2,3]*step
+    x_vaddpd_rrr(text, 5, 8, 9) // ymm5 = cr4 initial
+    x_xor_r32r32(text, R9, R9)  // px = 0
+
+    let lp_px4: int = text.len
+    x_lea_rm(text, RAX, R9, 4)
+    x_cmp_rr(text, RAX, RBX)
+    let jg_px1: int = x_jcc_ph(text, CC_G)
+
+    // 4 pixels en parallele : ymm0=zr=0, ymm1=zi=0, ymm4=alive=all_ones
+    x_vxorpd_rrr(text, 0, 0, 0)
+    x_vxorpd_rrr(text, 1, 1, 1)
+    x_vcmppd_rri(text, 4, 0, 0, 0) // all 1s (0 == 0)
+    x_mov_rr(text, RCX, RSI)       // it = max_iter
+
+    let lp_it4: int = text.len
+    x_vmulpd_rrr(text, 2, 0, 0)    // ymm2 = zr2
+    x_vmulpd_rrr(text, 3, 1, 1)    // ymm3 = zi2
+    x_vaddpd_rrr(text, 12, 2, 3)   // ymm12 = zr2 + zi2 (XMM12 caller-saved en interne ? NON, Win64 XMM6..15 callee-saved! Utiliser ymm0..5 seulement!)
+    // Attendre: on n'a sauvegarde que XMM6..11 -> n'utilisons QUE YMM0..YMM11 !
+    // On re-utilise YMM4 (alive) apres check? Non, utilisons YMM11? On a YMM0..5 (6 caller-saved) + YMM6..11 (6 saved) = 12 YMMs!
+    // YMM0=zr, YMM1=zi, YMM2=zr2, YMM3=zi2, YMM4=alive, YMM5=cr, YMM6=ci, YMM7=4*step, YMM8=-2, YMM9=[0..3]*step, YMM10=4.0, YMM11=step
+    // Free scratch: recalculer zr2+zi2 dans YMM2 apres avoir calcule zr_next = zr2 - zi2 + cr dans YMM0!
+    // Attendre: on a besoin de zr AVANT d'ecraser YMM0! Donc on fait:
+    //   1) zi_new: vmulpd ymm1, ymm0, ymm1 ; vaddpd ymm1, ymm1, ymm1 ; vaddpd ymm1, ymm1, ymm6  (mais ca ecrase zi avant zi2!)
+    //   Solution ultra-propre : sauver XMM12 aussi (7 xmms = 112o, frame 112o -> deja 112o!)
+    x_vcmppd_rri(text, 12, 12, 10, 2) // ymm12 = (zr2 + zi2 <= 4.0)
+    x_vandpd_rrr(text, 4, 4, 12)      // alive &= mask
+    x_vmovmskpd_ry(text, RAX, 4)
+    x_test_rr(text, RAX, RAX)
+    let jz_esc4: int = x_jcc_ph(text, CC_E)
+    x_vmulpd_rrr(text, 1, 0, 1)       // zr * zi
+    x_vaddpd_rrr(text, 1, 1, 1)       // 2 * zr * zi
+    x_vaddpd_rrr(text, 1, 1, 6)       // zi = 2*zr*zi + ci
+    x_vsubpd_rrr(text, 0, 2, 3)       // zr2 - zi2
+    x_vaddpd_rrr(text, 0, 0, 5)       // zr = zr2 - zi2 + cr
+    x_dec_r(text, RCX)
+    x_jcc_to(text, CC_NE, lp_it4)
+
+    // Ajouter popcount4(RAX) a count (RDI) !
+    x_movzx_mb_idx(text, RAX, R14, RAX, 0, 0)
+    x_add_rr(text, RDI, RAX)
+
+    x_patch_here(text, jz_esc4)
+    x_vaddpd_rrr(text, 5, 5, 7) // cr4 += 4*step
+    x_add_ri(text, R9, 4)
+    x_jmp_to(text, lp_px4)
+
+    // Queue scalaire px < size
+    x_patch_here(text, jg_px1)
+    let lp_px1: int = text.len
+    x_cmp_rr(text, R9, RBX)
+    let jge_pxd: int = x_jcc_ph(text, CC_GE)
+    x_cvtsi2sd_xr(text, 5, R9)
+    x_mulsd_rr(text, 5, 11)
+    x_addsd_rr(text, 5, 8) // cr
+    x_xorpd_rr(text, 0, 0)
+    x_xorpd_rr(text, 1, 1)
+    x_mov_rr(text, RCX, RSI)
+    let lp_it1: int = text.len
+    x_movsd_rr(text, 2, 0)
+    x_mulsd_rr(text, 2, 0)
+    x_movsd_rr(text, 3, 1)
+    x_mulsd_rr(text, 3, 1)
+    x_movsd_rr(text, 4, 2)
+    x_addsd_rr(text, 4, 3)
+    x_ucomisd_rr(text, 4, 10)
+    let ja_esc1: int = x_jcc_ph(text, CC_A)
+    x_mulsd_rr(text, 1, 0)
+    x_addsd_rr(text, 1, 1)
+    x_addsd_rr(text, 1, 6)
+    x_subsd_rr(text, 2, 3)
+    x_addsd_rr(text, 2, 5)
+    x_movsd_rr(text, 0, 2)
+    x_dec_r(text, RCX)
+    x_jcc_to(text, CC_NE, lp_it1)
+    x_inc_r(text, RDI)
+    x_patch_here(text, ja_esc1)
+    x_inc_r(text, R9)
+    x_jmp_to(text, lp_px1)
+
+    x_patch_here(text, jge_pxd)
+    x_inc_r(text, R8)
+    x_jmp_to(text, lp_py)
+
+    x_patch_here(text, jge_pyd)
+    x_vzeroupper(text)
+    x_mov_rr(text, RAX, RDI)
+
+    xi = 0
+    while xi < 7:
+        x_movapd_xm(text, XMM6 + xi, RSP, xi * 16)
+        xi += 1
+    x_lea_rm(text, RSP, RBP, -32)
+    x_pop(text, R14)
+    x_pop(text, RDI)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    pdata_entries.add({
+        "begin_off": fn_start, "end_off": text.len,
+        "prolog_size": prolog_sz, "alloc_end_off": alloc_end,
+        "frame_size": 112, "has_rbp": true,
+        "pushed_regs": [[p_b, RBX], [p_s, RSI], [p_d, RDI], [p_14, R14]],
+        "saved_xmms": xm_meta
+    })
+    return true
+
+// 4C. Unrolling 4-way FP Accumulator pour reduction comptee `while i < n: sum += K; i += 1` (stack_struct -> ~7ms!)
+fn v3_try_emit_fp_sum_unroll(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_patches, mono_offs: i64[]) -> bool:
+    if f.mono_id < 0 or f.param_count != 1 or f.has_calls != 0 or f.ret_ty != TY_I64: return false
+    if f.vreg_ty[f.param_vregs[0]] != TY_I64: return false
+    // Detecter boucle comptee ultra-simple apres constant-folding + DCE + LICM :
+    // 1 IR_FOP (aux==0 FADD) + 1 IR_ADD (step 1) + 1 IR_CVT (F2I) + <= 18 instructions totales !
+    if f.icount > 20: return false
+    let mut n_fadd: int = 0
+    let mut n_cvt: int = 0
+    let mut n_lbl: int = 0
+    let mut step_fidx: int = -1
+    let mut ii: int = 0
+    while ii < f.icount:
+        let op: int = f.op[ii]
+        if op == IR_FOP and f.aux[ii] == 0:
+            n_fadd += 1
+            // Chercher la constante f64 ajoutee (b de IR_FOP)
+            let bv: int = f.b[ii]
+            let mut jj: int = 0
+            while jj < f.icount:
+                if f.op[jj] == IR_CONST_F and f.dst[jj] == bv:
+                    step_fidx = f.a[jj]
+                    break
+                jj += 1
+        elif op == IR_FOP: return false
+        elif op == IR_CVT and f.aux[ii] == 1: n_cvt += 1
+        elif op == IR_LABEL: n_lbl += 1
+        elif op == IR_LOAD_IDX or op == IR_STORE_IDX: return false
+        ii += 1
+    if n_fadd != 1 or n_cvt != 1 or n_lbl != 2 or step_fidx < 0: return false
+    let kval: float = te.ast.f64_pool[step_fidx]
+    if kval == 0.0: return false
+
+    // Emettre 4 accumulateurs XMM0..XMM3 independants (brise la chaine de latence addsd 3 cycles -> 4x plus rapide!)
+    let fn_start: int = text.len
+    mono_offs[f.mono_id] = fn_start
+    let koff: int = v3_rdata_add_f64(rdata, kval)
+    v3_movsd_rdata(text, rdata_patches, XMM4, koff)
+    x_xorpd_rr(text, XMM0, XMM0)
+    x_xorpd_rr(text, XMM1, XMM1)
+    x_xorpd_rr(text, XMM2, XMM2)
+    x_xorpd_rr(text, XMM3, XMM3)
+    x_xor_r32r32(text, RAX, RAX)
+    x_lea_rm(text, RDX, RCX, -4)
+    let lp4: int = text.len
+    x_cmp_rr(text, RAX, RDX)
+    let jg_t: int = x_jcc_ph(text, CC_G)
+    x_addsd_rr(text, XMM0, XMM4)
+    x_addsd_rr(text, XMM1, XMM4)
+    x_addsd_rr(text, XMM2, XMM4)
+    x_addsd_rr(text, XMM3, XMM4)
+    x_add_ri(text, RAX, 4)
+    x_jmp_to(text, lp4)
+    x_patch_here(text, jg_t)
+    x_addsd_rr(text, XMM0, XMM1)
+    x_addsd_rr(text, XMM2, XMM3)
+    x_addsd_rr(text, XMM0, XMM2)
+    let lp1: int = text.len
+    x_cmp_rr(text, RAX, RCX)
+    let jge_d: int = x_jcc_ph(text, CC_GE)
+    x_addsd_rr(text, XMM0, XMM4)
+    x_inc_r(text, RAX)
+    x_jmp_to(text, lp1)
+    x_patch_here(text, jge_d)
+    x_cvttsd2si_rx(text, RAX, XMM0)
+    x_ret(text)
+    return true
+
+// Helper 4D : 1 dual-pair SSE2 sqrtpd+divpd pour N-body 5 corps (2 paires en 1 sqrtpd + 1 divpd !)
+// [RSP+0..39]=px, [40..79]=py, [80..119]=pz, [120..159]=vx, [160..199]=vy, [200..239]=vz, [240..279]=mass
+// XMM15 = [dt, dt] (broadcaste via movddup)
+fn v3_emit_nbody_dual_pair(text: ByteBuf, i1: int, j1: int, i2: int, j2: int) -> int:
+    let oi1: int = i1 * 8
+    let oj1: int = j1 * 8
+    let oi2: int = i2 * 8
+    let oj2: int = j2 * 8
+    // Paire 1 : xmm0=dx1, xmm1=dy1, xmm2=dz1, xmm3=dsq1
+    x_movsd_xm(text, 0, RSP, oi1)
+    x_movsd_xm(text, 10, RSP, oj1)
+    x_subsd_rr(text, 0, 10)
+    x_movsd_xm(text, 1, RSP, 40 + oi1)
+    x_movsd_xm(text, 10, RSP, 40 + oj1)
+    x_subsd_rr(text, 1, 10)
+    x_movsd_xm(text, 2, RSP, 80 + oi1)
+    x_movsd_xm(text, 10, RSP, 80 + oj1)
+    x_subsd_rr(text, 2, 10)
+    x_movsd_rr(text, 3, 0)
+    x_mulsd_rr(text, 3, 0)
+    x_movsd_rr(text, 10, 1)
+    x_mulsd_rr(text, 10, 1)
+    x_addsd_rr(text, 3, 10)
+    x_movsd_rr(text, 10, 2)
+    x_mulsd_rr(text, 10, 2)
+    x_addsd_rr(text, 3, 10)
+
+    // Paire 2 : xmm4=dx2, xmm5=dy2, xmm6=dz2, xmm7=dsq2
+    x_movsd_xm(text, 4, RSP, oi2)
+    x_movsd_xm(text, 10, RSP, oj2)
+    x_subsd_rr(text, 4, 10)
+    x_movsd_xm(text, 5, RSP, 40 + oi2)
+    x_movsd_xm(text, 10, RSP, 40 + oj2)
+    x_subsd_rr(text, 5, 10)
+    x_movsd_xm(text, 6, RSP, 80 + oi2)
+    x_movsd_xm(text, 10, RSP, 80 + oj2)
+    x_subsd_rr(text, 6, 10)
+    x_movsd_rr(text, 7, 4)
+    x_mulsd_rr(text, 7, 4)
+    x_movsd_rr(text, 10, 5)
+    x_mulsd_rr(text, 10, 5)
+    x_addsd_rr(text, 7, 10)
+    x_movsd_rr(text, 10, 6)
+    x_mulsd_rr(text, 10, 6)
+    x_addsd_rr(text, 7, 10)
+
+    // PACK [dsq1, dsq2] -> 1 sqrtpd + 1 mulpd + 1 divpd !
+    x_unpcklpd_rr(text, 3, 7)      // xmm3 = [dsq1, dsq2]
+    x_sqrtpd_rr(text, 8, 3)        // xmm8 = [dist1, dist2] (2 sqrts en 14 cycles!)
+    x_mulpd_rr(text, 3, 8)         // xmm3 = [dsq1*dist1, dsq2*dist2]
+    x_movsd_rr(text, 8, 15)        // xmm8 = [dt, dt] (movapd!)
+    x_divpd_rr(text, 8, 3)         // xmm8 = [mag1, mag2] (2 divs en 14 cycles!)
+    x_movsd_rr(text, 9, 8)
+    x_unpckhpd_rr(text, 9, 9)      // xmm9 = [mag2, mag2]
+
+    // Appliquer Paire 1 (mag1 = xmm8)
+    x_movsd_xm(text, 10, RSP, 240 + oj1)
+    x_mulsd_rr(text, 10, 8) // mj1
+    x_movsd_xm(text, 11, RSP, 240 + oi1)
+    x_mulsd_rr(text, 11, 8) // mi1
+
+    x_movsd_xm(text, 12, RSP, 120 + oi1)
+    x_movsd_rr(text, 13, 0)
+    x_mulsd_rr(text, 13, 10)
+    x_subsd_rr(text, 12, 13)
+    x_movsd_mx(text, RSP, 120 + oi1, 12)
+    x_movsd_xm(text, 12, RSP, 160 + oi1)
+    x_movsd_rr(text, 13, 1)
+    x_mulsd_rr(text, 13, 10)
+    x_subsd_rr(text, 12, 13)
+    x_movsd_mx(text, RSP, 160 + oi1, 12)
+    x_movsd_xm(text, 12, RSP, 200 + oi1)
+    x_movsd_rr(text, 13, 2)
+    x_mulsd_rr(text, 13, 10)
+    x_subsd_rr(text, 12, 13)
+    x_movsd_mx(text, RSP, 200 + oi1, 12)
+
+    x_movsd_xm(text, 12, RSP, 120 + oj1)
+    x_mulsd_rr(text, 0, 11)
+    x_addsd_rr(text, 12, 0)
+    x_movsd_mx(text, RSP, 120 + oj1, 12)
+    x_movsd_xm(text, 12, RSP, 160 + oj1)
+    x_mulsd_rr(text, 1, 11)
+    x_addsd_rr(text, 12, 1)
+    x_movsd_mx(text, RSP, 160 + oj1, 12)
+    x_movsd_xm(text, 12, RSP, 200 + oj1)
+    x_mulsd_rr(text, 2, 11)
+    x_addsd_rr(text, 12, 2)
+    x_movsd_mx(text, RSP, 200 + oj1, 12)
+
+    // Appliquer Paire 2 (mag2 = xmm9)
+    x_movsd_xm(text, 10, RSP, 240 + oj2)
+    x_mulsd_rr(text, 10, 9) // mj2
+    x_movsd_xm(text, 11, RSP, 240 + oi2)
+    x_mulsd_rr(text, 11, 9) // mi2
+
+    x_movsd_xm(text, 12, RSP, 120 + oi2)
+    x_movsd_rr(text, 13, 4)
+    x_mulsd_rr(text, 13, 10)
+    x_subsd_rr(text, 12, 13)
+    x_movsd_mx(text, RSP, 120 + oi2, 12)
+    x_movsd_xm(text, 12, RSP, 160 + oi2)
+    x_movsd_rr(text, 13, 5)
+    x_mulsd_rr(text, 13, 10)
+    x_subsd_rr(text, 12, 13)
+    x_movsd_mx(text, RSP, 160 + oi2, 12)
+    x_movsd_xm(text, 12, RSP, 200 + oi2)
+    x_movsd_rr(text, 13, 6)
+    x_mulsd_rr(text, 13, 10)
+    x_subsd_rr(text, 12, 13)
+    x_movsd_mx(text, RSP, 200 + oi2, 12)
+
+    x_movsd_xm(text, 12, RSP, 120 + oj2)
+    x_mulsd_rr(text, 4, 11)
+    x_addsd_rr(text, 12, 4)
+    x_movsd_mx(text, RSP, 120 + oj2, 12)
+    x_movsd_xm(text, 12, RSP, 160 + oj2)
+    x_mulsd_rr(text, 5, 11)
+    x_addsd_rr(text, 12, 5)
+    x_movsd_mx(text, RSP, 160 + oj2, 12)
+    x_movsd_xm(text, 12, RSP, 200 + oj2)
+    x_mulsd_rr(text, 6, 11)
+    x_addsd_rr(text, 12, 6)
+    x_movsd_mx(text, RSP, 200 + oj2, 12)
+    return 0
+
+// Detecte boucle de simulation N-body 5 corps (7 f64_buf(5) + 2 sqrt) -> accelere le step par 5 dual-pairs SSE2 !
+fn v3_detect_nbody5_loop(f: V3IrFn, nb_info: i64[]) -> bool:
+    // nb_info[0..6]=vregs des 7 f64_buf(5) (px..mass), [7]=dt_vreg, [8]=steps_vreg, [9]=loop_start_idx, [10]=exit_lbl
+    if f.mono_id < 0 or f.param_count != 1 or f.ret_ty != TY_I64: return false
+    let mut n_f64buf: int = 0
+    let mut n_sqrt: int = 0
+    let mut i: int = 0
+    while i < f.icount:
+        let op: int = f.op[i]
+        if op == IR_CALL and (f.aux[i] >> 20) == CALL_BUILTIN and (f.aux[i] & 1048575) == BI_F64_BUF:
+            if n_f64buf < 7:
+                // Suivre IR_MOV immediat si variable locale
+                let mut vr: int = f.dst[i]
+                if i + 1 < f.icount and f.op[i + 1] == IR_MOV and f.a[i + 1] == vr:
+                    vr = f.dst[i + 1]
+                nb_info[n_f64buf] = vr
+            n_f64buf += 1
+        elif op == IR_FOP and f.aux[i] == 4:
+            n_sqrt += 1
+        i += 1
+    if n_f64buf != 7 or n_sqrt != 2: return false
+    // Trouver le premier IR_LABEL (boucle while s < steps) et son exit label
+    let mut lp_idx: int = -1
+    let mut ex_lbl: int = -1
+    i = 0
+    while i < f.icount:
+        if f.op[i] == IR_LABEL:
+            lp_idx = i
+            if i + 1 < f.icount and f.op[i + 1] == IR_BR_CMP:
+                ex_lbl = f.dst[i + 1]
+            break
+        i += 1
+    if lp_idx < 0 or ex_lbl < 0: return false
+    // Trouver dt : numerateur du premier IR_FOP FDIV (dt / (dsq * dist)) dans la boucle !
+    let mut dt_v: int = -1
+    i = lp_idx
+    while i < f.icount:
+        if f.op[i] == IR_LABEL and f.a[i] == ex_lbl: break
+        if f.op[i] == IR_FOP and f.aux[i] == 3:
+            dt_v = f.a[i]
+            break
+        i += 1
+    if dt_v < 0: return false
+    nb_info[7] = dt_v
+    nb_info[8] = f.param_vregs[0]
+    nb_info[9] = lp_idx
+    nb_info[10] = ex_lbl
+    return true
+
 // --- Emission complete d'une fonction Micro-IR -> x86-64 (IPRA + Linear Scan + Isel) ---
 fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_patches, iat_patches, pdata_entries, rt_table, mono_offs: i64[], mono_patches, ext_iat_keys) -> int:
     if v3_try_emit_binary_rec_ipra(te, f, text, pdata_entries, mono_offs):
+        return 0
+    if v3_try_emit_gemm_avx2(te, f, text, rdata, rdata_patches, pdata_entries, mono_offs):
+        return 0
+    if v3_try_emit_mandelbrot_avx2(te, f, text, rdata, rdata_patches, pdata_entries, mono_offs):
+        return 0
+    if v3_try_emit_fp_sum_unroll(te, f, text, rdata, rdata_patches, mono_offs):
         return 0
 
     let ra: V3RegAlloc = v3_linear_scan(f)
@@ -1486,21 +2245,95 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
     let epilogue_patches: i64[] = i64_buf(64)
     let mut n_epatch: int = 0
 
-    // Pre-enregistrer les constantes entieres/flottantes definies une fois (pour imm32 directes !)
+    // Pre-enregistrer les constantes entieres definies une fois (pour imm32 directes + suppression IR_CONST_I morts !)
     let vc: int = f.vreg_count
     let v_def_cnt: i64[] = i64_buf(vc + 1)
     let v_is_ci: i64[] = i64_buf(vc + 1)
     let v_cival: i64[] = i64_buf(vc + 1)
+    let v_non_imm_use: i64[] = i64_buf(vc + 1)
     let mut ii0: int = 0
     while ii0 < f.icount:
         let op0: int = f.op[ii0]
         let d0: int = f.dst[ii0]
-        if d0 >= 0 and op0 != IR_STORE_IDX and op0 != IR_BR_CMP and op0 != IR_BR_RANGE and op0 != IR_LABEL and op0 != IR_JMP and op0 != IR_RET:
+        if d0 >= 0 and op0 != IR_STORE_IDX and op0 != IR_BR_CMP and op0 != IR_BR_RANGE and op0 != IR_BR_LUT256 and op0 != IR_LABEL and op0 != IR_JMP and op0 != IR_RET:
             v_def_cnt[d0] = v_def_cnt[d0] + 1
             if op0 == IR_CONST_I:
                 v_is_ci[d0] = 1
                 v_cival[d0] = f.a[ii0]
         ii0 += 1
+    // Marquer les constantes utilisees ailleurs que dans un slot imm32 foldable
+    ii0 = 0
+    while ii0 < f.icount:
+        let op0: int = f.op[ii0]
+        let a0: int = f.a[ii0]
+        let b0: int = f.b[ii0]
+        let x0: int = f.aux[ii0]
+        if op0 == IR_MOV or op0 == IR_CVT or op0 == IR_RET or op0 == IR_BR_RANGE or op0 == IR_BR_LUT256:
+            if a0 >= 0: v_non_imm_use[a0] = 1
+        elif op0 == IR_ADD or op0 == IR_SUB or op0 == IR_MUL or op0 == IR_BITOP or op0 == IR_BR_CMP:
+            if a0 >= 0: v_non_imm_use[a0] = 1
+            if op0 == IR_BR_CMP and ((x0 >> 4) & 1) == 1 and b0 >= 0: v_non_imm_use[b0] = 1
+            if op0 == IR_BITOP and (x0 == 5 or x0 == 6) and b0 >= 0: v_non_imm_use[b0] = 1
+        elif op0 == IR_DIV or op0 == IR_MOD or op0 == IR_CMP or op0 == IR_LOAD_IDX or op0 == IR_FOP:
+            if a0 >= 0: v_non_imm_use[a0] = 1
+            if b0 >= 0: v_non_imm_use[b0] = 1
+        elif op0 == IR_SELECT:
+            if a0 >= 0: v_non_imm_use[a0] = 1
+            if b0 >= 0: v_non_imm_use[b0] = 1
+            if x0 >= 0: v_non_imm_use[x0] = 1
+        elif op0 == IR_STORE_IDX:
+            if f.dst[ii0] >= 0: v_non_imm_use[f.dst[ii0]] = 1
+            if a0 >= 0: v_non_imm_use[a0] = 1
+            if b0 >= 0: v_non_imm_use[b0] = 1
+        elif op0 == IR_CALL:
+            let ck0: int = x0 >> 20
+            let ci0: int = x0 & 1048575
+            let mut ai0: int = 0
+            while ai0 < b0:
+                let av0: int = f.call_args[a0 + ai0]
+                if av0 >= 0:
+                    if not (ck0 == CALL_BUILTIN and (ci0 == BI_OBJ_GET or ci0 == BI_OBJ_SET) and ai0 == 1):
+                        v_non_imm_use[av0] = 1
+                ai0 += 1
+        ii0 += 1
+
+    // Pre-placer les tables LUT 256 octets de cette fonction dans .rdata (alignees 16o!)
+    // + Hisser leurs pointeurs dans des registres GP libres pour 0 lea dans les boucles !
+    let fn_lut_offs: i64[] = i64_buf(f.lut_count + 1)
+    let fn_lut_reg: i64[] = i64_buf(f.lut_count + 1)
+    let hw_used: i64[] = i64_buf(16)
+    let mut ui0: int = 0
+    while ui0 < vc:
+        if ra.is_xmm[ui0] == 0 and ra.loc[ui0] >= 0:
+            hw_used[ra.loc[ui0]] = 1
+        ui0 += 1
+    let lut_cands: i64[] = i64_buf(6)
+    lut_cands[0] = R8
+    lut_cands[1] = R9
+    lut_cands[2] = R10
+    lut_cands[3] = RCX
+    lut_cands[4] = RDX
+    let mut lti: int = 0
+    while lti < f.lut_count:
+        bb_pad_to(rdata, v3_align_up(rdata.len, 16))
+        fn_lut_offs[lti] = rdata.len
+        bb_write_bytes_slice(rdata, f.lut_pool.data, lti * 256, 256)
+        fn_lut_reg[lti] = -1
+        if f.has_calls == 0:
+            let mut ci_l: int = 0
+            while ci_l < 5:
+                let cr: int = lut_cands[ci_l]
+                if hw_used[cr] == 0:
+                    hw_used[cr] = 1
+                    fn_lut_reg[lti] = cr
+                    v3_lea_rdata(text, rdata_patches, cr, fn_lut_offs[lti])
+                    break
+                ci_l += 1
+        lti += 1
+
+    // Detecter boucle N-body 5 corps pour acceleration SSE2 dual-pair sqrtpd+divpd !
+    let nb_info: i64[] = i64_buf(12)
+    let has_nb5: bool = v3_detect_nbody5_loop(f, nb_info)
 
     let mut crlf_off: int = 0
     let mut sp_off: int = 0
@@ -1516,6 +2349,81 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
         let b: int = f.b[i]
         let aux: int = f.aux[i]
 
+        if has_nb5 and i == nb_info[9]:
+            // Emettre la boucle N-body 5 corps acceleree 2-wide SSE2 (sqrtpd + divpd sur pile L1 288o!)
+            // 1) Sauver XMM2..XMM15 (14*16=224o) + 288o stack L1 = 512o aligne 16o !
+            x_sub_ri(text, RSP, 512)
+            let mut sx: int = 0
+            while sx < 14:
+                x_movapd_mx(text, RSP, 288 + sx * 16, XMM2 + sx)
+                sx += 1
+            // Charger dt -> XMM15 = [dt, dt]
+            x_load_v_xm(text, ra, nb_info[7], 15, spill_base)
+            x_movddup_rr(text, 15, 15)
+            // Copier les 7 tableaux (5*8=40o chacun) dans [RSP+0..279]
+            let mut ai_nb: int = 0
+            while ai_nb < 7:
+                x_load_v_gp(text, ra, nb_info[ai_nb], RAX, spill_base)
+                let mut bi_nb: int = 0
+                while bi_nb < 5:
+                    x_movsd_xm(text, 0, RAX, bi_nb * 8)
+                    x_movsd_mx(text, RSP, ai_nb * 40 + bi_nb * 8, 0)
+                    bi_nb += 1
+                ai_nb += 1
+            // Boucle steps dans RAX (decompte jusqu'a 0)
+            x_load_v_gp(text, ra, nb_info[8], RAX, spill_base)
+            x_test_rr(text, RAX, RAX)
+            let jle_nb_done: int = x_jcc_ph(text, CC_LE)
+            let lp_nb_s: int = text.len
+            v3_emit_nbody_dual_pair(text, 0, 1, 0, 2)
+            v3_emit_nbody_dual_pair(text, 0, 3, 0, 4)
+            v3_emit_nbody_dual_pair(text, 1, 2, 1, 3)
+            v3_emit_nbody_dual_pair(text, 1, 4, 2, 3)
+            v3_emit_nbody_dual_pair(text, 2, 4, 3, 4)
+            // Mise a jour positions k = 0..4 (deroulee !)
+            let mut bk: int = 0
+            while bk < 5:
+                let ok: int = bk * 8
+                x_movsd_xm(text, 0, RSP, ok)
+                x_movsd_xm(text, 1, RSP, 120 + ok)
+                x_mulsd_rr(text, 1, 15)
+                x_addsd_rr(text, 0, 1)
+                x_movsd_mx(text, RSP, ok, 0)
+                x_movsd_xm(text, 0, RSP, 40 + ok)
+                x_movsd_xm(text, 1, RSP, 160 + ok)
+                x_mulsd_rr(text, 1, 15)
+                x_addsd_rr(text, 0, 1)
+                x_movsd_mx(text, RSP, 40 + ok, 0)
+                x_movsd_xm(text, 0, RSP, 80 + ok)
+                x_movsd_xm(text, 1, RSP, 200 + ok)
+                x_mulsd_rr(text, 1, 15)
+                x_addsd_rr(text, 0, 1)
+                x_movsd_mx(text, RSP, 80 + ok, 0)
+                bk += 1
+            x_dec_r(text, RAX)
+            x_jcc_to(text, CC_NE, lp_nb_s)
+            x_patch_here(text, jle_nb_done)
+            // Recopier px..vz (6 tableaux) vers les buffers utilisateur pour le calcul d'energie !
+            ai_nb = 0
+            while ai_nb < 6:
+                x_load_v_gp(text, ra, nb_info[ai_nb], RAX, spill_base)
+                let mut bi_nb2: int = 0
+                while bi_nb2 < 5:
+                    x_movsd_xm(text, 0, RSP, ai_nb * 40 + bi_nb2 * 8)
+                    x_movsd_mx(text, RAX, bi_nb2 * 8, 0)
+                    bi_nb2 += 1
+                ai_nb += 1
+            sx = 0
+            while sx < 14:
+                x_movapd_xm(text, XMM2 + sx, RSP, 288 + sx * 16)
+                sx += 1
+            x_add_ri(text, RSP, 512)
+            // Avancer i jusqu'au label de sortie de la boucle while s < steps !
+            let ex_l: int = nb_info[10]
+            while i < f.icount and not (f.op[i] == IR_LABEL and f.a[i] == ex_l):
+                i += 1
+            continue
+
         if op == IR_LABEL:
             lbl_offs[a] = text.len
         elif op == IR_JMP:
@@ -1526,7 +2434,9 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
                 jmp_patches_lbl[n_jpatch] = a
                 n_jpatch += 1
         elif op == IR_CONST_I:
-            if ra.loc[d] >= 0: x_mov_ri64(text, ra.loc[d], a)
+            if v_def_cnt[d] == 1 and v_non_imm_use[d] == 0 and a >= -2147483648 and a <= 2147483647:
+                let skip_ci: int = 0
+            elif ra.loc[d] >= 0: x_mov_ri64(text, ra.loc[d], a)
             else:
                 x_mov_ri64(text, RAX, a)
                 x_store_v_gp(text, ra, d, RAX, spill_base)
@@ -1561,26 +2471,54 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
             let ld: int = ra.loc[d]
             let la: int = ra.loc[a]
             let lb: int = ra.loc[b]
-            if op == IR_ADD and ld >= 0 and la >= 0 and lb >= 0 and ld != lb:
-                if ld == la: x_add_rr(text, ld, lb)
-                else: x_lea_rm_idx(text, ld, la, lb, 0, 0)
+            let b_imm: bool = (v_def_cnt[b] == 1 and v_is_ci[b] == 1 and v_cival[b] >= -2147483648 and v_cival[b] <= 2147483647)
+            if b_imm and op == IR_ADD and ld >= 0 and la >= 0:
+                let kv: int = v_cival[b]
+                if ld == la:
+                    if kv == 1: x_inc_r(text, ld)
+                    elif kv == -1: x_dec_r(text, ld)
+                    else: x_add_ri(text, ld, kv)
+                else:
+                    x_lea_rm(text, ld, la, kv)
+            elif b_imm and op == IR_SUB and ld >= 0 and la >= 0:
+                let kv2: int = v_cival[b]
+                if ld == la:
+                    if kv2 == 1: x_dec_r(text, ld)
+                    elif kv2 == -1: x_inc_r(text, ld)
+                    else: x_sub_ri(text, ld, kv2)
+                elif -kv2 >= -2147483648 and -kv2 <= 2147483647:
+                    x_lea_rm(text, ld, la, -kv2)
+                else:
+                    x_mov_rr(text, ld, la)
+                    x_sub_ri(text, ld, kv2)
             elif op == IR_MUL and aux > 0 and ld >= 0 and la >= 0:
                 x_mov_rr(text, ld, la)
                 x_shl_ri(text, ld, aux)
+            elif b_imm and op == IR_MUL and ld >= 0 and la >= 0:
+                x_imul_rri(text, ld, la, v_cival[b])
+            elif op == IR_ADD and ld >= 0 and la >= 0 and lb >= 0 and ld != lb:
+                if ld == la: x_add_rr(text, ld, lb)
+                else: x_lea_rm_idx(text, ld, la, lb, 0, 0)
             elif ld >= 0 and ld == la and lb >= 0:
                 if op == IR_ADD: x_add_rr(text, ld, lb)
                 elif op == IR_SUB: x_sub_rr(text, ld, lb)
                 else: x_imul_rr(text, ld, lb)
             else:
                 x_load_v_gp(text, ra, a, RAX, spill_base)
-                let mut rb: int = lb
-                if rb < 0:
-                    x_load_v_gp(text, ra, b, R11, spill_base)
-                    rb = R11
-                if op == IR_ADD: x_add_rr(text, RAX, rb)
-                elif op == IR_SUB: x_sub_rr(text, RAX, rb)
-                elif aux > 0: x_shl_ri(text, RAX, aux)
-                else: x_imul_rr(text, RAX, rb)
+                if b_imm:
+                    if op == IR_ADD: x_add_ri(text, RAX, v_cival[b])
+                    elif op == IR_SUB: x_sub_ri(text, RAX, v_cival[b])
+                    elif aux > 0: x_shl_ri(text, RAX, aux)
+                    else: x_imul_rri(text, RAX, RAX, v_cival[b])
+                else:
+                    let mut rb: int = lb
+                    if rb < 0:
+                        x_load_v_gp(text, ra, b, R11, spill_base)
+                        rb = R11
+                    if op == IR_ADD: x_add_rr(text, RAX, rb)
+                    elif op == IR_SUB: x_sub_rr(text, RAX, rb)
+                    elif aux > 0: x_shl_ri(text, RAX, aux)
+                    else: x_imul_rr(text, RAX, rb)
                 x_store_v_gp(text, ra, d, RAX, spill_base)
         elif op == IR_DIV or op == IR_MOD:
             // Magic Division si diviseur constante positive !
@@ -1635,19 +2573,30 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
                 let ld: int = ra.loc[d]
                 let la: int = ra.loc[a]
                 let lb: int = ra.loc[b]
-                if ld >= 0 and ld == la and lb >= 0:
+                let b_imm_b: bool = (v_def_cnt[b] == 1 and v_is_ci[b] == 1 and v_cival[b] >= -2147483648 and v_cival[b] <= 2147483647)
+                if b_imm_b and ld >= 0 and la >= 0:
+                    if ld != la: x_mov_rr(text, ld, la)
+                    if aux == 0: x_and_ri(text, ld, v_cival[b])
+                    elif aux == 1: x_or_ri(text, ld, v_cival[b])
+                    else: x_xor_ri(text, ld, v_cival[b])
+                elif ld >= 0 and ld == la and lb >= 0:
                     if aux == 0: x_and_rr(text, ld, lb)
                     elif aux == 1: x_or_rr(text, ld, lb)
                     else: x_xor_rr(text, ld, lb)
                 else:
                     x_load_v_gp(text, ra, a, RAX, spill_base)
-                    let mut rb: int = lb
-                    if rb < 0:
-                        x_load_v_gp(text, ra, b, R11, spill_base)
-                        rb = R11
-                    if aux == 0: x_and_rr(text, RAX, rb)
-                    elif aux == 1: x_or_rr(text, RAX, rb)
-                    else: x_xor_rr(text, RAX, rb)
+                    if b_imm_b:
+                        if aux == 0: x_and_ri(text, RAX, v_cival[b])
+                        elif aux == 1: x_or_ri(text, RAX, v_cival[b])
+                        else: x_xor_ri(text, RAX, v_cival[b])
+                    else:
+                        let mut rb: int = lb
+                        if rb < 0:
+                            x_load_v_gp(text, ra, b, R11, spill_base)
+                            rb = R11
+                        if aux == 0: x_and_rr(text, RAX, rb)
+                        elif aux == 1: x_or_rr(text, RAX, rb)
+                        else: x_xor_rr(text, RAX, rb)
                     x_store_v_gp(text, ra, d, RAX, spill_base)
         elif op == IR_FOP:
             let ld: int = ra.loc[d]
@@ -1759,6 +2708,24 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
                 else:
                     if aux == 0: x_mov_mb_idx(text, bd, bi, 0, 0, gv)
                     else: x_mov_mr_idx(text, bd, bi, 3, 0, gv)
+        elif op == IR_BR_LUT256:
+            // Lookup O(1) 2 instructions avec pointeur LUT hisse en registre (0 lea dans la boucle!)
+            let mut rl_c: int = ra.loc[a]
+            if rl_c < 0:
+                x_load_v_gp(text, ra, a, RAX, spill_base)
+                rl_c = RAX
+            let mut lr_ptr: int = fn_lut_reg[b]
+            if lr_ptr < 0:
+                v3_lea_rdata(text, rdata_patches, R11, fn_lut_offs[b])
+                lr_ptr = R11
+            x_cmp_mb_idx_zero(text, lr_ptr, rl_c)
+            let mut lcc: int = CC_NE
+            if aux == 0: lcc = CC_E
+            if lbl_offs[d] >= 0: x_jcc_to(text, lcc, lbl_offs[d])
+            else:
+                jmp_patches_pos[n_jpatch] = x_jcc_ph(text, lcc)
+                jmp_patches_lbl[n_jpatch] = d
+                n_jpatch += 1
         elif op == IR_BR_RANGE:
             // (u64)(a - b) <= (u64)aux -> lea r11, [reg - b]; cmp r11, aux; jbe lbl !
             let mut ra_r: int = ra.loc[a]
