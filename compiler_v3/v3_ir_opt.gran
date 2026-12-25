@@ -38,17 +38,50 @@ const CALL_EXTERN  = 1
 const CALL_BUILTIN = 2
 
 // Builtin IDs
-const BI_BYTES     = 0
-const BI_I64_BUF   = 1
-const BI_F64_BUF   = 2
-const BI_PRINT_STR = 3
-const BI_PRINT_I64 = 4
-const BI_PRINT_F64 = 5
-const BI_PRINT_NL  = 6
-const BI_PRINT_SP  = 7
-const BI_BUF_LEN   = 8
-const BI_BUF_PTR   = 9
-const BI_BUF_FILL  = 10
+const BI_BYTES       = 0
+const BI_I64_BUF     = 1
+const BI_F64_BUF     = 2
+const BI_PRINT_STR   = 3
+const BI_PRINT_I64   = 4
+const BI_PRINT_F64   = 5
+const BI_PRINT_NL    = 6
+const BI_PRINT_SP    = 7
+const BI_BUF_LEN     = 8
+const BI_BUF_PTR     = 9
+const BI_BUF_FILL    = 10
+const BI_SLAB_ALLOC  = 11
+const BI_SLAB_FREE   = 12
+const BI_ARENA_NEW   = 13
+const BI_ARENA_ALLOC = 14
+const BI_ARENA_RESET = 15
+const BI_ARENA_FREE  = 16
+const BI_STR_EQ      = 17
+const BI_STR_FROM_I  = 18
+const BI_STR_CONCAT  = 19
+const BI_STR_CONCAT_N = 20
+const BI_STR_REPLACE = 21
+const BI_STR_SPLIT   = 22
+const BI_LIST_NEW    = 23
+const BI_LIST_ADD    = 24
+const BI_LIST_GET    = 25
+const BI_LIST_SET    = 26
+const BI_LIST_LEN    = 27
+const BI_LIST_JOIN   = 28
+const BI_DICT_NEW    = 29
+const BI_DICT_SET    = 30
+const BI_DICT_GET    = 31
+const BI_DICT_REM    = 32
+const BI_DICT_LEN    = 33
+const BI_GET_ARGS    = 34
+const BI_FILE_WRITE  = 35
+const BI_FILE_READ   = 36
+const BI_FILE_REM    = 37
+const BI_FILE_EX     = 38
+const BI_OBJ_GET     = 39
+const BI_OBJ_SET     = 40
+
+fn ir_is_inline_builtin(cid: int) -> bool:
+    return cid == BI_BUF_LEN or cid == BI_BUF_PTR or cid == BI_LIST_GET or cid == BI_LIST_SET or cid == BI_LIST_LEN or cid == BI_DICT_LEN or cid == BI_GET_ARGS or cid == BI_OBJ_GET or cid == BI_OBJ_SET
 
 struct V3IrFn {
     mono_id: int,       // -1 = gran: main
@@ -150,7 +183,7 @@ fn ir_emit(f: V3IrFn, op: int, dst: int, a: int, b: int, aux: int) -> int:
     if op == IR_CALL:
         let ckind: int = aux >> 20
         let cid: int = aux & 1048575
-        if not (ckind == CALL_BUILTIN and (cid == BI_BUF_LEN or cid == BI_BUF_PTR)):
+        if not (ckind == CALL_BUILTIN and ir_is_inline_builtin(cid)):
             f.has_calls = 1
             f.is_leaf = 0
     return idx
@@ -307,6 +340,23 @@ fn lc_lower_br(lc: V3LowerCtx, cond_nd: int, lbl_true: int, lbl_false: int, jump
             let mut vr: int = lc_lower_expr(lc, rnd)
             let lt: int = lc.ir.vreg_ty[vl]
             let rt: int = lc.ir.vreg_ty[vr]
+            if (op == TK_EQEQ or op == TK_NEQ) and (lt == TY_STR or rt == TY_STR):
+                let tmp_eq: i64[] = i64_buf(2)
+                tmp_eq[0] = vl
+                tmp_eq[1] = vr
+                let cs_eq: int = ir_push_call_args(lc.ir, tmp_eq, 2)
+                let veq: int = ir_new_vreg(lc.ir, TY_BOOL)
+                ir_emit(lc.ir, IR_CALL, veq, cs_eq, 2, (CALL_BUILTIN << 20) | BI_STR_EQ)
+                let vz_eq: int = ir_new_vreg(lc.ir, TY_I64)
+                ir_emit(lc.ir, IR_CONST_I, vz_eq, 0, 0, 0)
+                let want_eq: bool = (op == TK_EQEQ)
+                let mut jmp_nz: bool = want_eq
+                if jump_on_true == 0: jmp_nz = not want_eq
+                let mut tgt_eq: int = lbl_true
+                if jump_on_true == 0: tgt_eq = lbl_false
+                if jmp_nz: ir_emit(lc.ir, IR_BR_CMP, tgt_eq, veq, vz_eq, CC_NE)
+                else: ir_emit(lc.ir, IR_BR_CMP, tgt_eq, veq, vz_eq, CC_E)
+                return 0
             let mut is_fl: int = 0
             if lt == TY_F64 or rt == TY_F64:
                 is_fl = 1
@@ -367,12 +417,44 @@ fn lc_lower_expr(lc: V3LowerCtx, nd: int) -> int:
         ir_emit(ir, IR_CONST_STR, v, ast.na[nd], ast.nb[nd], 0)
         return v
     if k == ND_IDENT:
+        if v3_sym_is(ast.syms, ast.na[nd], "args"):
+            let v_ar: int = ir_new_vreg(ir, v3_ty_make_list(te, TY_STR))
+            ir_emit(ir, IR_CALL, v_ar, 0, 0, (CALL_BUILTIN << 20) | BI_GET_ARGS)
+            return v_ar
         let idx: int = lc_find_var(lc, ast.na[nd])
         if idx >= 0:
             return lc.v_reg[idx]
         let v0: int = ir_new_vreg(ir, TY_I64)
         ir_emit(ir, IR_CONST_I, v0, 0, 0, 0)
         return v0
+    if k == ND_LIST_LIT:
+        let lcnt: int = ast.nb[nd]
+        let mut lty: int = te.node_ty[nd]
+        if lty < 16: lty = v3_ty_make_list(te, TY_I64)
+        let vcap: int = ir_new_vreg(ir, TY_I64)
+        let mut icap0: int = 16
+        if lcnt > icap0: icap0 = lcnt
+        ir_emit(ir, IR_CONST_I, vcap, icap0, 0, 0)
+        let tmp_ln: i64[] = i64_buf(2)
+        tmp_ln[0] = vcap
+        let cs_ln: int = ir_push_call_args(ir, tmp_ln, 1)
+        let vlst: int = ir_new_vreg(ir, lty)
+        ir_emit(ir, IR_CALL, vlst, cs_ln, 1, (CALL_BUILTIN << 20) | BI_LIST_NEW)
+        let mut li: int = 0
+        while li < lcnt:
+            let ev: int = lc_lower_expr(lc, ast.list_pool[ast.na[nd] + li])
+            tmp_ln[0] = vlst
+            tmp_ln[1] = ev
+            let cs_la: int = ir_push_call_args(ir, tmp_ln, 2)
+            ir_emit(ir, IR_CALL, -1, cs_la, 2, (CALL_BUILTIN << 20) | BI_LIST_ADD)
+            li += 1
+        return vlst
+    if k == ND_DICT_LIT:
+        let mut dty: int = te.node_ty[nd]
+        if dty < 16: dty = v3_ty_make_dict(te, TY_STR, TY_I64)
+        let vd: int = ir_new_vreg(ir, dty)
+        ir_emit(ir, IR_CALL, vd, 0, 0, (CALL_BUILTIN << 20) | BI_DICT_NEW)
+        return vd
     if k == ND_UNOP:
         let op: int = ast.na[nd]
         let ov: int = lc_lower_expr(lc, ast.nb[nd])
@@ -394,10 +476,58 @@ fn lc_lower_expr(lc: V3LowerCtx, nd: int) -> int:
             return dst
     if k == ND_BINOP:
         let op: int = ast.na[nd]
+        // Aplatissement des concatenations de chaines chainees a + b + c + ... -> 1 seule alloc Slab !
+        if op == TK_PLUS and te.node_ty[nd] == TY_STR:
+            let parts: i64[] = i64_buf(32)
+            let mut pcnt: int = 0
+            let stack_nd: i64[] = i64_buf(32)
+            let mut sp_nd: int = 0
+            stack_nd[sp_nd] = nd
+            sp_nd += 1
+            while sp_nd > 0 and pcnt < 30:
+                sp_nd -= 1
+                let cur_nd: int = stack_nd[sp_nd]
+                if ast.nk[cur_nd] == ND_BINOP and ast.na[cur_nd] == TK_PLUS and te.node_ty[cur_nd] == TY_STR and sp_nd < 29:
+                    stack_nd[sp_nd] = ast.nc[cur_nd]
+                    sp_nd += 1
+                    stack_nd[sp_nd] = ast.nb[cur_nd]
+                    sp_nd += 1
+                else:
+                    parts[pcnt] = lc_lower_expr(lc, cur_nd)
+                    pcnt += 1
+            let cs_sc: int = ir_push_call_args(ir, parts, pcnt)
+            let dst_sc: int = ir_new_vreg(ir, TY_STR)
+            if pcnt == 2:
+                ir_emit(ir, IR_CALL, dst_sc, cs_sc, 2, (CALL_BUILTIN << 20) | BI_STR_CONCAT)
+            else:
+                ir_emit(ir, IR_CALL, dst_sc, cs_sc, pcnt, (CALL_BUILTIN << 20) | BI_STR_CONCAT_N)
+            return dst_sc
         let mut lv: int = lc_lower_expr(lc, ast.nb[nd])
         let mut rv: int = lc_lower_expr(lc, ast.nc[nd])
         let lt: int = ir.vreg_ty[lv]
         let rt: int = ir.vreg_ty[rv]
+        if (op == TK_EQEQ or op == TK_NEQ) and (lt == TY_STR or rt == TY_STR):
+            let tmp_se: i64[] = i64_buf(2)
+            tmp_se[0] = lv
+            tmp_se[1] = rv
+            let cs_se: int = ir_push_call_args(ir, tmp_se, 2)
+            let dst_se: int = ir_new_vreg(ir, TY_BOOL)
+            ir_emit(ir, IR_CALL, dst_se, cs_se, 2, (CALL_BUILTIN << 20) | BI_STR_EQ)
+            if op == TK_NEQ:
+                let v1: int = ir_new_vreg(ir, TY_I64)
+                ir_emit(ir, IR_CONST_I, v1, 1, 0, 0)
+                let dst_ne: int = ir_new_vreg(ir, TY_BOOL)
+                ir_emit(ir, IR_BITOP, dst_ne, dst_se, v1, 2)
+                return dst_ne
+            return dst_se
+        if op == TK_PLUS and (lt == TY_STR or rt == TY_STR):
+            let tmp_c2: i64[] = i64_buf(2)
+            tmp_c2[0] = lv
+            tmp_c2[1] = rv
+            let cs_c2: int = ir_push_call_args(ir, tmp_c2, 2)
+            let dst_c2: int = ir_new_vreg(ir, TY_STR)
+            ir_emit(ir, IR_CALL, dst_c2, cs_c2, 2, (CALL_BUILTIN << 20) | BI_STR_CONCAT)
+            return dst_c2
         if op == TK_EQEQ or op == TK_NEQ or op == TK_LT or op == TK_LTE or op == TK_GT or op == TK_GTE:
             let mut is_f: int = 0
             if lt == TY_F64 or rt == TY_F64:
@@ -446,6 +576,26 @@ fn lc_lower_expr(lc: V3LowerCtx, nd: int) -> int:
         let bv: int = lc_lower_expr(lc, ast.na[nd])
         let iv: int = lc_lower_expr(lc, ast.nb[nd])
         let bty: int = ir.vreg_ty[bv]
+        if bty >= 16 and te.ty_kind[bty] == TYK_LIST:
+            let mut ety: int = te.ty_a[bty]
+            if ety == TY_UNK: ety = TY_I64
+            let tmp_lg: i64[] = i64_buf(2)
+            tmp_lg[0] = bv
+            tmp_lg[1] = iv
+            let cs_lg: int = ir_push_call_args(ir, tmp_lg, 2)
+            let dst_lg: int = ir_new_vreg(ir, ety)
+            ir_emit(ir, IR_CALL, dst_lg, cs_lg, 2, (CALL_BUILTIN << 20) | BI_LIST_GET)
+            return dst_lg
+        if bty >= 16 and te.ty_kind[bty] == TYK_DICT:
+            let mut vty_d: int = te.ty_b[bty]
+            if vty_d == TY_UNK: vty_d = TY_I64
+            let tmp_dg: i64[] = i64_buf(2)
+            tmp_dg[0] = bv
+            tmp_dg[1] = iv
+            let cs_dg: int = ir_push_call_args(ir, tmp_dg, 2)
+            let dst_dg: int = ir_new_vreg(ir, vty_d)
+            ir_emit(ir, IR_CALL, dst_dg, cs_dg, 2, (CALL_BUILTIN << 20) | BI_DICT_GET)
+            return dst_dg
         let mut ek: int = 2
         let mut rty: int = TY_I64
         if bty == TY_BYTES or bty == TY_STR:
@@ -458,7 +608,7 @@ fn lc_lower_expr(lc: V3LowerCtx, nd: int) -> int:
         ir_emit(ir, IR_LOAD_IDX, dst, bv, iv, ek)
         return dst
     if k == ND_MEMBER:
-        // Lecture champ struct SROA en registre direct (0 acces memoire!)
+        // Lecture champ struct SROA en registre direct OU champ objet Slab [obj + off] !
         let tgt: int = ast.na[nd]
         let fsym: int = ast.nb[nd]
         if ast.nk[tgt] == ND_IDENT:
@@ -473,16 +623,48 @@ fn lc_lower_expr(lc: V3LowerCtx, nd: int) -> int:
                     if te.sf_sym[fst + fi] == fsym:
                         return lc.sroa_vregs[lc.v_sroa[vidx] + fi]
                     fi += 1
+        let obj_v: int = lc_lower_expr(lc, tgt)
+        let oty: int = ir.vreg_ty[obj_v]
+        if oty >= 16 and te.ty_kind[oty] == TYK_STRUCT:
+            let sidx2: int = te.ty_a[oty]
+            let fst2: int = te.st_fstart[sidx2]
+            let fcnt2: int = te.st_fcount[sidx2]
+            let mut fi2: int = 0
+            while fi2 < fcnt2:
+                if te.sf_sym[fst2 + fi2] == fsym:
+                    let fty2: int = te.sf_ty[fst2 + fi2]
+                    let foff2: int = te.sf_off[fst2 + fi2]
+                    let voff: int = ir_new_vreg(ir, TY_I64)
+                    ir_emit(ir, IR_CONST_I, voff, foff2, 0, 0)
+                    let tmp_og: i64[] = i64_buf(2)
+                    tmp_og[0] = obj_v
+                    tmp_og[1] = voff
+                    let cs_og: int = ir_push_call_args(ir, tmp_og, 2)
+                    let dst_og: int = ir_new_vreg(ir, fty2)
+                    ir_emit(ir, IR_CALL, dst_og, cs_og, 2, (CALL_BUILTIN << 20) | BI_OBJ_GET)
+                    return dst_og
+                fi2 += 1
         let v0: int = ir_new_vreg(ir, TY_I64)
         ir_emit(ir, IR_CONST_I, v0, 0, 0, 0)
         return v0
     if k == ND_METHOD_CALL:
         let tv: int = lc_lower_expr(lc, ast.na[nd])
+        let tty: int = ir.vreg_ty[tv]
         let msym: int = ast.nb[nd]
         let tmp: i64[] = i64_buf(4)
         tmp[0] = tv
         if v3_sym_is(ast.syms, msym, "length"):
-            if ir.vreg_ty[tv] == TY_STR and ir.vreg_str_off[tv] >= 0:
+            if tty >= 16 and te.ty_kind[tty] == TYK_LIST:
+                let dst_ll: int = ir_new_vreg(ir, TY_I64)
+                let cs_ll: int = ir_push_call_args(ir, tmp, 1)
+                ir_emit(ir, IR_CALL, dst_ll, cs_ll, 1, (CALL_BUILTIN << 20) | BI_LIST_LEN)
+                return dst_ll
+            if tty >= 16 and te.ty_kind[tty] == TYK_DICT:
+                let dst_dl: int = ir_new_vreg(ir, TY_I64)
+                let cs_dl: int = ir_push_call_args(ir, tmp, 1)
+                ir_emit(ir, IR_CALL, dst_dl, cs_dl, 1, (CALL_BUILTIN << 20) | BI_DICT_LEN)
+                return dst_dl
+            if tty == TY_STR and ir.vreg_str_off[tv] >= 0:
                 let dst_s: int = ir_new_vreg(ir, TY_I64)
                 ir_emit(ir, IR_CONST_I, dst_s, ir.vreg_str_len[tv], 0, 0)
                 return dst_s
@@ -491,11 +673,40 @@ fn lc_lower_expr(lc: V3LowerCtx, nd: int) -> int:
             ir_emit(ir, IR_CALL, dst, as0, 1, (CALL_BUILTIN << 20) | BI_BUF_LEN)
             return dst
         if v3_sym_is(ast.syms, msym, "ptr"):
-            return tv // Zero-cycle alias : buffer IS raw data_ptr !
+            return tv
         if v3_sym_is(ast.syms, msym, "fill") and ast.nd[nd] == 1:
             tmp[1] = lc_lower_expr(lc, ast.list_pool[ast.nc[nd]])
             let as1: int = ir_push_call_args(ir, tmp, 2)
             ir_emit(ir, IR_CALL, -1, as1, 2, (CALL_BUILTIN << 20) | BI_BUF_FILL)
+            return -1
+        if v3_sym_is(ast.syms, msym, "add") and ast.nd[nd] == 1:
+            tmp[1] = lc_lower_expr(lc, ast.list_pool[ast.nc[nd]])
+            let as_a: int = ir_push_call_args(ir, tmp, 2)
+            ir_emit(ir, IR_CALL, -1, as_a, 2, (CALL_BUILTIN << 20) | BI_LIST_ADD)
+            return -1
+        if v3_sym_is(ast.syms, msym, "join") and ast.nd[nd] == 1:
+            tmp[1] = lc_lower_expr(lc, ast.list_pool[ast.nc[nd]])
+            let as_j: int = ir_push_call_args(ir, tmp, 2)
+            let dst_j: int = ir_new_vreg(ir, TY_STR)
+            ir_emit(ir, IR_CALL, dst_j, as_j, 2, (CALL_BUILTIN << 20) | BI_LIST_JOIN)
+            return dst_j
+        if v3_sym_is(ast.syms, msym, "replace") and ast.nd[nd] == 2:
+            tmp[1] = lc_lower_expr(lc, ast.list_pool[ast.nc[nd]])
+            tmp[2] = lc_lower_expr(lc, ast.list_pool[ast.nc[nd] + 1])
+            let as_rp: int = ir_push_call_args(ir, tmp, 3)
+            let dst_rp: int = ir_new_vreg(ir, TY_STR)
+            ir_emit(ir, IR_CALL, dst_rp, as_rp, 3, (CALL_BUILTIN << 20) | BI_STR_REPLACE)
+            return dst_rp
+        if v3_sym_is(ast.syms, msym, "split") and ast.nd[nd] == 1:
+            tmp[1] = lc_lower_expr(lc, ast.list_pool[ast.nc[nd]])
+            let as_sp: int = ir_push_call_args(ir, tmp, 2)
+            let dst_sp: int = ir_new_vreg(ir, v3_ty_make_list(te, TY_STR))
+            ir_emit(ir, IR_CALL, dst_sp, as_sp, 2, (CALL_BUILTIN << 20) | BI_STR_SPLIT)
+            return dst_sp
+        if v3_sym_is(ast.syms, msym, "remove") and ast.nd[nd] == 1:
+            tmp[1] = lc_lower_expr(lc, ast.list_pool[ast.nc[nd]])
+            let as_rm: int = ir_push_call_args(ir, tmp, 2)
+            ir_emit(ir, IR_CALL, -1, as_rm, 2, (CALL_BUILTIN << 20) | BI_DICT_REM)
             return -1
         return -1
     if k == ND_CALL:
@@ -507,13 +718,68 @@ fn lc_lower_expr(lc: V3LowerCtx, nd: int) -> int:
         let mut ai: int = 0
         while ai < argc:
             let a_nd: int = ast.list_pool[astart + ai]
-            let av: int = lc_lower_expr(lc, a_nd)
+            let mut val_nd: int = a_nd
+            if ast.nk[a_nd] == ND_NAMED_ARG: val_nd = ast.nb[a_nd]
+            let av: int = lc_lower_expr(lc, val_nd)
             avs[ai] = av
             atys[ai] = ir.vreg_ty[av]
             ai += 1
         if ast.nk[cal] == ND_IDENT:
             let csym: int = ast.na[cal]
             let st: V3SymTab = ast.syms
+            if v3_sym_is(st, csym, "str") and argc == 1:
+                if atys[0] == TY_STR: return avs[0]
+                let dst_si: int = ir_new_vreg(ir, TY_STR)
+                let cs_si: int = ir_push_call_args(ir, avs, 1)
+                ir_emit(ir, IR_CALL, dst_si, cs_si, 1, (CALL_BUILTIN << 20) | BI_STR_FROM_I)
+                return dst_si
+            if v3_sym_is(st, csym, "file_write_bytes") and argc == 2:
+                let dst_fw: int = ir_new_vreg(ir, TY_I64)
+                let cs_fw: int = ir_push_call_args(ir, avs, 2)
+                ir_emit(ir, IR_CALL, dst_fw, cs_fw, 2, (CALL_BUILTIN << 20) | BI_FILE_WRITE)
+                return dst_fw
+            if v3_sym_is(st, csym, "file_read_bytes") and argc == 1:
+                let dst_fr: int = ir_new_vreg(ir, TY_BYTES)
+                let cs_fr: int = ir_push_call_args(ir, avs, 1)
+                ir_emit(ir, IR_CALL, dst_fr, cs_fr, 1, (CALL_BUILTIN << 20) | BI_FILE_READ)
+                return dst_fr
+            if v3_sym_is(st, csym, "file_remove") and argc == 1:
+                let dst_fm: int = ir_new_vreg(ir, TY_I64)
+                let cs_fm: int = ir_push_call_args(ir, avs, 1)
+                ir_emit(ir, IR_CALL, dst_fm, cs_fm, 1, (CALL_BUILTIN << 20) | BI_FILE_REM)
+                return dst_fm
+            if v3_sym_is(st, csym, "file_exists") and argc == 1:
+                let dst_fe: int = ir_new_vreg(ir, TY_BOOL)
+                let cs_fe: int = ir_push_call_args(ir, avs, 1)
+                ir_emit(ir, IR_CALL, dst_fe, cs_fe, 1, (CALL_BUILTIN << 20) | BI_FILE_EX)
+                return dst_fe
+            if v3_sym_is(st, csym, "slab_alloc") and argc == 1:
+                let dst_sa: int = ir_new_vreg(ir, TY_PTR)
+                let cs_sa: int = ir_push_call_args(ir, avs, 1)
+                ir_emit(ir, IR_CALL, dst_sa, cs_sa, 1, (CALL_BUILTIN << 20) | BI_SLAB_ALLOC)
+                return dst_sa
+            if v3_sym_is(st, csym, "slab_free") and argc == 1:
+                let cs_sf: int = ir_push_call_args(ir, avs, 1)
+                ir_emit(ir, IR_CALL, -1, cs_sf, 1, (CALL_BUILTIN << 20) | BI_SLAB_FREE)
+                return -1
+            if v3_sym_is(st, csym, "arena_new") and argc == 1:
+                let dst_an: int = ir_new_vreg(ir, TY_PTR)
+                let cs_an: int = ir_push_call_args(ir, avs, 1)
+                ir_emit(ir, IR_CALL, dst_an, cs_an, 1, (CALL_BUILTIN << 20) | BI_ARENA_NEW)
+                return dst_an
+            if v3_sym_is(st, csym, "arena_alloc") and argc == 2:
+                let dst_aa: int = ir_new_vreg(ir, TY_PTR)
+                let cs_aa: int = ir_push_call_args(ir, avs, 2)
+                ir_emit(ir, IR_CALL, dst_aa, cs_aa, 2, (CALL_BUILTIN << 20) | BI_ARENA_ALLOC)
+                return dst_aa
+            if v3_sym_is(st, csym, "arena_reset") and argc == 1:
+                let cs_ar: int = ir_push_call_args(ir, avs, 1)
+                ir_emit(ir, IR_CALL, -1, cs_ar, 1, (CALL_BUILTIN << 20) | BI_ARENA_RESET)
+                return -1
+            if v3_sym_is(st, csym, "arena_free") and argc == 1:
+                let cs_af: int = ir_push_call_args(ir, avs, 1)
+                ir_emit(ir, IR_CALL, -1, cs_af, 1, (CALL_BUILTIN << 20) | BI_ARENA_FREE)
+                return -1
             if v3_sym_is(st, csym, "float") and argc == 1:
                 if atys[0] == TY_F64: return avs[0]
                 let dst: int = ir_new_vreg(ir, TY_F64)
@@ -552,6 +818,39 @@ fn lc_lower_expr(lc: V3LowerCtx, nd: int) -> int:
                 let cas: int = ir_push_call_args(ir, avs, 1)
                 ir_emit(ir, IR_CALL, dst, cas, 1, (CALL_BUILTIN << 20) | BI_F64_BUF)
                 return dst
+            let sidx_c: int = v3_find_struct_by_sym(te, csym)
+            if sidx_c >= 0:
+                // Struct/Entity echappant -> allocation Slab O(1) !
+                let stid: int = te.st_ty_id[sidx_c]
+                let ssz: int = te.ty_size[stid]
+                let vsz: int = ir_new_vreg(ir, TY_I64)
+                ir_emit(ir, IR_CONST_I, vsz, ssz, 0, 0)
+                let tmp_ob: i64[] = i64_buf(4)
+                tmp_ob[0] = vsz
+                let cs_ob: int = ir_push_call_args(ir, tmp_ob, 1)
+                let vobj: int = ir_new_vreg(ir, stid)
+                ir_emit(ir, IR_CALL, vobj, cs_ob, 1, (CALL_BUILTIN << 20) | BI_SLAB_ALLOC)
+                let fst_c: int = te.st_fstart[sidx_c]
+                let fcnt_c: int = te.st_fcount[sidx_c]
+                let mut ai_c: int = 0
+                while ai_c < argc:
+                    let a_nd_c: int = ast.list_pool[astart + ai_c]
+                    let mut fi_c: int = ai_c
+                    if ast.nk[a_nd_c] == ND_NAMED_ARG:
+                        let nsym_c: int = ast.na[a_nd_c]
+                        fi_c = 0
+                        while fi_c < fcnt_c and te.sf_sym[fst_c + fi_c] != nsym_c:
+                            fi_c += 1
+                    if fi_c < fcnt_c:
+                        let voff_c: int = ir_new_vreg(ir, TY_I64)
+                        ir_emit(ir, IR_CONST_I, voff_c, te.sf_off[fst_c + fi_c], 0, 0)
+                        tmp_ob[0] = vobj
+                        tmp_ob[1] = voff_c
+                        tmp_ob[2] = avs[ai_c]
+                        let cs_os: int = ir_push_call_args(ir, tmp_ob, 3)
+                        ir_emit(ir, IR_CALL, -1, cs_os, 3, (CALL_BUILTIN << 20) | BI_OBJ_SET)
+                    ai_c += 1
+                return vobj
             let eidx: int = v3_find_ext_by_sym(te, csym)
             if eidx >= 0:
                 let rty_e: int = te.ext_ret_ty[eidx]
@@ -586,20 +885,35 @@ fn lc_lower_stmts(lc: V3LowerCtx, start: int, cnt: int) -> int:
             let mut vty: int = te.node_ty[st]
             if vty == TY_UNK and init_nd >= 0: vty = te.node_ty[init_nd]
             if vty == TY_UNK: vty = TY_I64
-            // SROA direct pour structs valeur non-echappants !
-            if vty >= 16 and te.ty_kind[vty] == TYK_STRUCT and te.var_escapes[st] == 0:
+            // SROA direct uniquement pour structs/entities construits localement et non-echappants !
+            let mut is_local_ctor: bool = false
+            if init_nd >= 0 and ast.nk[init_nd] == ND_CALL and ast.nk[ast.na[init_nd]] == ND_IDENT:
+                if v3_find_struct_by_sym(te, ast.na[ast.na[init_nd]]) >= 0:
+                    is_local_ctor = true
+            if vty >= 16 and te.ty_kind[vty] == TYK_STRUCT and te.var_escapes[st] == 0 and is_local_ctor:
                 let sidx: int = te.ty_a[vty]
+                let fst_s: int = te.st_fstart[sidx]
                 let fcnt: int = te.st_fcount[sidx]
                 let vidx: int = lc_bind_sroa(lc, vsym, vty, fcnt)
                 let ss: int = lc.v_sroa[vidx]
                 if init_nd >= 0 and ast.nk[init_nd] == ND_CALL:
                     let astart: int = ast.nb[init_nd]
                     let argc: int = ast.nc[init_nd]
-                    let mut fi: int = 0
-                    while fi < fcnt and fi < argc:
-                        let fv: int = lc_lower_expr(lc, ast.list_pool[astart + fi])
-                        ir_emit(ir, IR_MOV, lc.sroa_vregs[ss + fi], fv, 0, 0)
-                        fi += 1
+                    let mut ai_s: int = 0
+                    while ai_s < argc:
+                        let a_nd_s: int = ast.list_pool[astart + ai_s]
+                        let mut fi_s: int = ai_s
+                        let mut val_s: int = a_nd_s
+                        if ast.nk[a_nd_s] == ND_NAMED_ARG:
+                            val_s = ast.nb[a_nd_s]
+                            let nsym_s: int = ast.na[a_nd_s]
+                            fi_s = 0
+                            while fi_s < fcnt and te.sf_sym[fst_s + fi_s] != nsym_s:
+                                fi_s += 1
+                        if fi_s < fcnt:
+                            let fv: int = lc_lower_expr(lc, val_s)
+                            ir_emit(ir, IR_MOV, lc.sroa_vregs[ss + fi_s], fv, 0, 0)
+                        ai_s += 1
             else:
                 let vreg: int = ir_new_vreg(ir, vty)
                 if init_nd >= 0:
@@ -623,24 +937,62 @@ fn lc_lower_stmts(lc: V3LowerCtx, start: int, cnt: int) -> int:
                 let bv: int = lc_lower_expr(lc, ast.na[tgt])
                 let iv: int = lc_lower_expr(lc, ast.nb[tgt])
                 let bty: int = ir.vreg_ty[bv]
-                let mut ek: int = 2
-                if bty == TY_BYTES: ek = 0
-                elif bty == TY_F64BUF: ek = 3
-                ir_emit(ir, IR_STORE_IDX, bv, iv, rhs, ek)
-            elif tk == ND_MEMBER and ast.nk[ast.na[tgt]] == ND_IDENT:
-                let vidx2: int = lc_find_var(lc, ast.na[ast.na[tgt]])
-                if vidx2 >= 0 and lc.v_reg[vidx2] == -2:
-                    let sty2: int = lc.v_ty[vidx2]
-                    let sidx2: int = te.ty_a[sty2]
-                    let fst2: int = te.st_fstart[sidx2]
-                    let fcnt2: int = te.st_fcount[sidx2]
-                    let fsym2: int = ast.nb[tgt]
-                    let mut fi2: int = 0
-                    while fi2 < fcnt2:
-                        if te.sf_sym[fst2 + fi2] == fsym2:
-                            ir_emit(ir, IR_MOV, lc.sroa_vregs[lc.v_sroa[vidx2] + fi2], rhs, 0, 0)
-                            break
-                        fi2 += 1
+                if bty >= 16 and te.ty_kind[bty] == TYK_DICT:
+                    let tmp_ds: i64[] = i64_buf(3)
+                    tmp_ds[0] = bv
+                    tmp_ds[1] = iv
+                    tmp_ds[2] = rhs
+                    let cs_ds: int = ir_push_call_args(ir, tmp_ds, 3)
+                    ir_emit(ir, IR_CALL, -1, cs_ds, 3, (CALL_BUILTIN << 20) | BI_DICT_SET)
+                elif bty >= 16 and te.ty_kind[bty] == TYK_LIST:
+                    let tmp_ls: i64[] = i64_buf(3)
+                    tmp_ls[0] = bv
+                    tmp_ls[1] = iv
+                    tmp_ls[2] = rhs
+                    let cs_ls: int = ir_push_call_args(ir, tmp_ls, 3)
+                    ir_emit(ir, IR_CALL, -1, cs_ls, 3, (CALL_BUILTIN << 20) | BI_LIST_SET)
+                else:
+                    let mut ek: int = 2
+                    if bty == TY_BYTES: ek = 0
+                    elif bty == TY_F64BUF: ek = 3
+                    ir_emit(ir, IR_STORE_IDX, bv, iv, rhs, ek)
+            elif tk == ND_MEMBER:
+                let mut done_mem: bool = false
+                if ast.nk[ast.na[tgt]] == ND_IDENT:
+                    let vidx2: int = lc_find_var(lc, ast.na[ast.na[tgt]])
+                    if vidx2 >= 0 and lc.v_reg[vidx2] == -2:
+                        let sty2: int = lc.v_ty[vidx2]
+                        let sidx2: int = te.ty_a[sty2]
+                        let fst2: int = te.st_fstart[sidx2]
+                        let fcnt2: int = te.st_fcount[sidx2]
+                        let fsym2: int = ast.nb[tgt]
+                        let mut fi2: int = 0
+                        while fi2 < fcnt2:
+                            if te.sf_sym[fst2 + fi2] == fsym2:
+                                ir_emit(ir, IR_MOV, lc.sroa_vregs[lc.v_sroa[vidx2] + fi2], rhs, 0, 0)
+                                done_mem = true
+                                break
+                            fi2 += 1
+                if not done_mem:
+                    let obj_w: int = lc_lower_expr(lc, ast.na[tgt])
+                    let oty_w: int = ir.vreg_ty[obj_w]
+                    if oty_w >= 16 and te.ty_kind[oty_w] == TYK_STRUCT:
+                        let sidx_w: int = te.ty_a[oty_w]
+                        let fst_w: int = te.st_fstart[sidx_w]
+                        let fcnt_w: int = te.st_fcount[sidx_w]
+                        let mut fi_w: int = 0
+                        while fi_w < fcnt_w:
+                            if te.sf_sym[fst_w + fi_w] == ast.nb[tgt]:
+                                let voff_w: int = ir_new_vreg(ir, TY_I64)
+                                ir_emit(ir, IR_CONST_I, voff_w, te.sf_off[fst_w + fi_w], 0, 0)
+                                let tmp_ow: i64[] = i64_buf(3)
+                                tmp_ow[0] = obj_w
+                                tmp_ow[1] = voff_w
+                                tmp_ow[2] = rhs
+                                let cs_ow: int = ir_push_call_args(ir, tmp_ow, 3)
+                                ir_emit(ir, IR_CALL, -1, cs_ow, 3, (CALL_BUILTIN << 20) | BI_OBJ_SET)
+                                break
+                            fi_w += 1
         elif k == ND_CASSIGN:
             let cop: int = ast.na[st]
             let tgt: int = ast.nb[st]
@@ -774,11 +1126,8 @@ fn lc_lower_stmts(lc: V3LowerCtx, start: int, cnt: int) -> int:
                 let aty: int = ir.vreg_ty[av]
                 if aty == TY_STR:
                     tmp_p[0] = av
-                    let vlen: int = ir_new_vreg(ir, TY_I64)
-                    ir_emit(ir, IR_CONST_I, vlen, ir.vreg_str_len[av], 0, 0)
-                    tmp_p[1] = vlen
-                    let cs: int = ir_push_call_args(ir, tmp_p, 2)
-                    ir_emit(ir, IR_CALL, -1, cs, 2, (CALL_BUILTIN << 20) | BI_PRINT_STR)
+                    let cs: int = ir_push_call_args(ir, tmp_p, 1)
+                    ir_emit(ir, IR_CALL, -1, cs, 1, (CALL_BUILTIN << 20) | BI_PRINT_STR)
                 elif aty == TY_F64:
                     tmp_p[0] = av
                     let cs2: int = ir_push_call_args(ir, tmp_p, 1)

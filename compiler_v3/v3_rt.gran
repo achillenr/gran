@@ -1,10 +1,44 @@
 // ===================================================================
 // COMPILER_V3/V3_RT.GRAN
-// Runtime natif pur machine Gran v3.0 (tree-shaked a la demande)
-// Jalon 0 : I/O console minimal (0 HeapAlloc, 0 NaN-Boxing!)
+// Runtime natif pur machine x86-64 + SSE2 Gran v3.0 (tree-shaked)
+// - Registres globaux : R12 = hStdOut, R13 = hHeap, R15 = rt_ctx (256o)
+//   [R15+0..63] : 8 free-lists Slab (16,32,48,64,96,128,256,512)
+//   [R15+64]    : slab_bump_cur (chunk 64 Ko, 0 verrou Win32)
+//   [R15+72]    : slab_bump_end
+//   [R15+80]    : args (List[str] CLI)
+//   [R15+88]    : intern_dict (SwissTable)
+// - V3Str layout uniforme (.rdata & heap/slab) :
+//   [s - 16] = hash32 (FNV-1a | 1, precalcule .rdata ou cache)
+//   [s - 8]  = len (i64)  -- IDENTIQUE a bytes/i64[]/f64[] !
+//   [s .. s+len] = UTF-8 + '\0' (C-string direct 0 copie !)
+// - List[T] (24o Slab) : [0]=data, [8]=len, [16]=cap
+// - SwissTable Dict[str, i64] (40o Slab) :
+//   [0]=ctrl (cap+16 miroite), [8]=slots (cap*16 {key,val}),
+//   [16]=mask (cap-1), [24]=len, [32]=growth_left
 // ===================================================================
 
+// --- Hash FNV-1a-32 bit-a-bit identique compile-time (int48 safe) & runtime (imul 32b) ---
+fn v3_fnv1a_32_bytes(src: bytes, off: int, n: int) -> int:
+    let mut h: int = 2166136261
+    let mut i: int = 0
+    while i < n:
+        let x: int = (h ^ src[off + i]) & 4294967295
+        let lo: int = x & 65535
+        let hi: int = (x >> 16) & 65535
+        let p_lo: int = lo * 16777619
+        let p_hi: int = (hi * 16777619) & 65535
+        h = (p_lo + (p_hi << 16)) & 4294967295
+        i += 1
+    return (h | 1) & 4294967295
+
 fn v3_rdata_add_bytes(rdata: ByteBuf, src: bytes, off: int, n: int) -> int:
+    // Format V3Str uniforme : 16o-aligne, [ptr-16]=hash32, [ptr-8]=len, [ptr..]=bytes+'\0'
+    bb_pad_to(rdata, v3_align_up(rdata.len, 16))
+    let h: int = v3_fnv1a_32_bytes(src, off, n)
+    bb_u32(rdata, h)
+    bb_u32(rdata, 0)
+    bb_u32(rdata, n)
+    bb_u32(rdata, 0)
     let pos: int = rdata.len
     bb_write_bytes_slice(rdata, src, off, n)
     bb_u8(rdata, 0)
@@ -40,7 +74,23 @@ fn v3_rdata_add_f64(rdata: ByteBuf, val: float) -> int:
     bb_write_bytes_slice(rdata, raw, 0, 8)
     return pos
 
-// rt_print_raw(rcx = ptr, rdx = len) - R12 = hStdOut, Win64 ABI strict (48o frame)
+fn v3_add_pdata(pdata_entries, fn_start: int, end_off: int, prolog_sz: int, frame_size: int, has_rbp: bool, pushed_regs) -> int:
+    pdata_entries.add({
+        "begin_off": fn_start,
+        "end_off": end_off,
+        "prolog_size": prolog_sz,
+        "alloc_end_off": prolog_sz,
+        "frame_size": frame_size,
+        "has_rbp": has_rbp,
+        "pushed_regs": pushed_regs,
+        "saved_xmms": []
+    })
+    return 0
+
+// ===================================================================
+// 1. I/O CONSOLE MINIMAL (0 HeapAlloc)
+// ===================================================================
+
 fn v3_emit_rt_print_raw(text: ByteBuf, rdata: ByteBuf, iat_patches, pdata_entries, rt_table) -> int:
     rt_table["crlf_off"] = v3_rdata_add_cstr(rdata, "\r\n")
     rt_table["sp_off"] = v3_rdata_add_cstr(rdata, " ")
@@ -50,7 +100,6 @@ fn v3_emit_rt_print_raw(text: ByteBuf, rdata: ByteBuf, iat_patches, pdata_entrie
     x_mov_rr(text, RBP, RSP)
     x_sub_ri(text, RSP, 48)
     let prolog_sz: int = text.len - fn_start
-    // WriteFile(hStdOut=r12, lpBuf=rdx, nBytes=r8, lpWritten=r9, lpOverlapped=[rsp+32]=0)
     x_mov_rr(text, R8, RDX)
     x_mov_rr(text, RDX, RCX)
     x_mov_rr(text, RCX, R12)
@@ -60,19 +109,9 @@ fn v3_emit_rt_print_raw(text: ByteBuf, rdata: ByteBuf, iat_patches, pdata_entrie
     x_mov_rr(text, RSP, RBP)
     x_pop(text, RBP)
     x_ret(text)
-    pdata_entries.add({
-        "begin_off": fn_start,
-        "end_off": text.len,
-        "prolog_size": prolog_sz,
-        "alloc_end_off": prolog_sz,
-        "frame_size": 48,
-        "has_rbp": true,
-        "pushed_regs": [],
-        "saved_xmms": []
-    })
+    v3_add_pdata(pdata_entries, fn_start, text.len, prolog_sz, 48, true, [])
     return fn_start
 
-// rt_print_i64(rcx = raw signed i64) -> formatte sur pile (0 HeapAlloc!)
 fn v3_emit_rt_print_i64(text: ByteBuf, iat_patches, pdata_entries, rt_table) -> int:
     let fn_start: int = text.len
     rt_table["v3_print_i64"] = fn_start
@@ -82,11 +121,11 @@ fn v3_emit_rt_print_i64(text: ByteBuf, iat_patches, pdata_entries, rt_table) -> 
     let p_rbx: int = text.len - fn_start
     x_push(text, RDI)
     let p_rdi: int = text.len - fn_start
-    x_sub_ri(text, RSP, 80) // 16-byte aligned (2 pushes + rbp + ret = 32, +80 = 112 -> aligned!)
+    x_sub_ri(text, RSP, 80)
     let prolog_sz: int = text.len - fn_start
 
     x_mov_rr(text, RAX, RCX)
-    x_xor_r32r32(text, RBX, RBX) // neg = 0
+    x_xor_r32r32(text, RBX, RBX)
     x_cmp_ri(text, RAX, 0)
     let jge_pos: int = x_jcc_ph(text, CC_GE)
     x_mov_ri64(text, RBX, 1)
@@ -94,11 +133,11 @@ fn v3_emit_rt_print_i64(text: ByteBuf, iat_patches, pdata_entries, rt_table) -> 
     x_patch_here(text, jge_pos)
 
     x_lea_rm(text, RDI, RSP, 79)
-    x_xor_r32r32(text, R8, R8) // len = 0
+    x_xor_r32r32(text, R8, R8)
     x_mov_ri64(text, R9, 10)
     let loop_pos: int = text.len
     x_xor_r32r32(text, RDX, RDX)
-    x_div_r(text, R9) // unsigned div (gere INT64_MIN!)
+    x_div_r(text, R9)
     x_add_ri(text, RDX, 48)
     x_dec_r(text, RDI)
     x_mov_mb_r(text, RDI, 0, RDX)
@@ -109,7 +148,7 @@ fn v3_emit_rt_print_i64(text: ByteBuf, iat_patches, pdata_entries, rt_table) -> 
     x_test_rr(text, RBX, RBX)
     let jz_ns: int = x_jcc_ph(text, CC_E)
     x_dec_r(text, RDI)
-    x_mov_m8i(text, RDI, 0, 45) // '-'
+    x_mov_m8i(text, RDI, 0, 45)
     x_inc_r(text, R8)
     x_patch_here(text, jz_ns)
 
@@ -123,19 +162,9 @@ fn v3_emit_rt_print_i64(text: ByteBuf, iat_patches, pdata_entries, rt_table) -> 
     x_pop(text, RBX)
     x_pop(text, RBP)
     x_ret(text)
-    pdata_entries.add({
-        "begin_off": fn_start,
-        "end_off": text.len,
-        "prolog_size": prolog_sz,
-        "alloc_end_off": prolog_sz,
-        "frame_size": 80,
-        "has_rbp": true,
-        "pushed_regs": [[p_rbx, RBX], [p_rdi, RDI]],
-        "saved_xmms": []
-    })
+    v3_add_pdata(pdata_entries, fn_start, text.len, prolog_sz, 80, true, [[p_rbx, RBX], [p_rdi, RDI]])
     return fn_start
 
-// rt_print_f64(xmm0 = raw f64) -> formatte avec 3 decimales sur pile (0 HeapAlloc!)
 fn v3_emit_rt_print_f64(text: ByteBuf, rdata: ByteBuf, rdata_patches, iat_patches, pdata_entries, rt_table) -> int:
     let fn_start: int = text.len
     rt_table["v3_print_f64"] = fn_start
@@ -143,10 +172,9 @@ fn v3_emit_rt_print_f64(text: ByteBuf, rdata: ByteBuf, rdata_patches, iat_patche
     x_mov_rr(text, RBP, RSP)
     x_push(text, RBX)
     let p_rbx: int = text.len - fn_start
-    x_sub_ri(text, RSP, 56) // 1 push(8) + rbp(8) + ret(8) + 56 = 80 -> 16B aligned!
+    x_sub_ri(text, RSP, 56)
     let prolog_sz: int = text.len - fn_start
 
-    // Multiplier par 1000.0 + arrondir -> entier milli-unites
     let k1000: int = v3_rdata_add_f64(rdata, 1000.0)
     let k05: int = v3_rdata_add_f64(rdata, 0.5)
     let dot_off: int = v3_rdata_add_cstr(rdata, ".")
@@ -157,7 +185,6 @@ fn v3_emit_rt_print_f64(text: ByteBuf, rdata: ByteBuf, rdata_patches, iat_patche
     x_xorpd_rr(text, XMM1, XMM1)
     x_ucomisd_rr(text, XMM0, XMM1)
     let jae_pos: int = x_jcc_ph(text, CC_AE)
-    // Negatif : afficher '-' et inverser
     x_movsd_mx(text, RSP, 32, XMM0)
     v3_lea_rdata(text, rdata_patches, RCX, neg_off)
     x_mov_ri64(text, RDX, 1)
@@ -169,10 +196,10 @@ fn v3_emit_rt_print_f64(text: ByteBuf, rdata: ByteBuf, rdata_patches, iat_patche
     x_patch_here(text, jae_pos)
     v3_movsd_rdata(text, rdata_patches, XMM1, k05)
     x_addsd_rr(text, XMM0, XMM1)
-    x_cvttsd2si_rx(text, RAX, XMM0) // milli >= 0
+    x_cvttsd2si_rx(text, RAX, XMM0)
     x_xor_r32r32(text, RDX, RDX)
     x_mov_ri64(text, R9, 1000)
-    x_div_r(text, R9) // rax = ent, rdx = frac (0..999)
+    x_div_r(text, R9)
     x_mov_rr(text, RBX, RDX)
     x_mov_rr(text, RCX, RAX)
     let pi64: int = rt_table["v3_print_i64"]
@@ -180,7 +207,6 @@ fn v3_emit_rt_print_f64(text: ByteBuf, rdata: ByteBuf, rdata_patches, iat_patche
     v3_lea_rdata(text, rdata_patches, RCX, dot_off)
     x_mov_ri64(text, RDX, 1)
     x_call_rel32(text, pr0 - (text.len + 5))
-    // Zero-padding 3 chiffres pour frac (RBX)
     x_cmp_ri(text, RBX, 100)
     let jge_p1: int = x_jcc_ph(text, CC_GE)
     v3_lea_rdata(text, rdata_patches, RCX, zero_off)
@@ -200,20 +226,13 @@ fn v3_emit_rt_print_f64(text: ByteBuf, rdata: ByteBuf, rdata_patches, iat_patche
     x_pop(text, RBX)
     x_pop(text, RBP)
     x_ret(text)
-    pdata_entries.add({
-        "begin_off": fn_start,
-        "end_off": text.len,
-        "prolog_size": prolog_sz,
-        "alloc_end_off": prolog_sz,
-        "frame_size": 56,
-        "has_rbp": true,
-        "pushed_regs": [[p_rbx, RBX]],
-        "saved_xmms": []
-    })
+    v3_add_pdata(pdata_entries, fn_start, text.len, prolog_sz, 56, true, [[p_rbx, RBX]])
     return fn_start
 
-// v3_buf_new(rcx = elem_count, rdx = elem_size) -> rax = ptr 16o-aligne avec [rax - 8] = elem_count !
-// Zero-page OS instantane via HeapAlloc(HEAP_ZERO_MEMORY = 8) !
+// ===================================================================
+// 2. BUFFERS CONTIGUS ([-8] = len, 16o aligne)
+// ===================================================================
+
 fn v3_emit_rt_buf_new(text: ByteBuf, iat_patches, pdata_entries, rt_table) -> int:
     let fn_start: int = text.len
     rt_table["v3_buf_new"] = fn_start
@@ -221,36 +240,26 @@ fn v3_emit_rt_buf_new(text: ByteBuf, iat_patches, pdata_entries, rt_table) -> in
     x_mov_rr(text, RBP, RSP)
     x_push(text, RBX)
     let p_rbx: int = text.len - fn_start
-    x_sub_ri(text, RSP, 40) // 1 push(8) + rbp(8) + ret(8) + 40 = 64 -> 16B aligned!
+    x_sub_ri(text, RSP, 40)
     let prolog_sz: int = text.len - fn_start
 
-    x_mov_rr(text, RBX, RCX)    // save elem_count
+    x_mov_rr(text, RBX, RCX)
     x_mov_rr(text, R8, RCX)
-    x_imul_rr(text, R8, RDX)    // elem_count * elem_size
-    x_add_ri(text, R8, 16)      // + 16o prefix (aligne 16o, [ptr-8] = len)
-    x_mov_ri64(text, RDX, 8)    // HEAP_ZERO_MEMORY
-    x_mov_rr(text, RCX, R13)    // hHeap
+    x_imul_rr(text, R8, RDX)
+    x_add_ri(text, R8, 16)
+    x_mov_ri64(text, RDX, 8) // HEAP_ZERO_MEMORY
+    x_mov_rr(text, RCX, R13)
     v3_call_iat(text, iat_patches, "iat_heapalloc")
-    x_mov_mr(text, RAX, 8, RBX) // [ptr - 8] = elem_count
-    x_add_ri(text, RAX, 16)     // ptr = base + 16
+    x_mov_mr(text, RAX, 8, RBX)
+    x_add_ri(text, RAX, 16)
 
     x_lea_rm(text, RSP, RBP, -8)
     x_pop(text, RBX)
     x_pop(text, RBP)
     x_ret(text)
-    pdata_entries.add({
-        "begin_off": fn_start,
-        "end_off": text.len,
-        "prolog_size": prolog_sz,
-        "alloc_end_off": prolog_sz,
-        "frame_size": 40,
-        "has_rbp": true,
-        "pushed_regs": [[p_rbx, RBX]],
-        "saved_xmms": []
-    })
+    v3_add_pdata(pdata_entries, fn_start, text.len, prolog_sz, 40, true, [[p_rbx, RBX]])
     return fn_start
 
-// v3_buf_fill_u8(rcx = ptr, rdx = val) -> rep stosb sur [rcx - 8] octets !
 fn v3_emit_rt_buf_fill_u8(text: ByteBuf, rt_table) -> int:
     let fn_start: int = text.len
     rt_table["v3_buf_fill_u8"] = fn_start
@@ -262,3 +271,1805 @@ fn v3_emit_rt_buf_fill_u8(text: ByteBuf, rt_table) -> int:
     x_pop(text, RDI)
     x_ret(text)
     return fn_start
+
+// ===================================================================
+// 3. ALLOCATEUR SLAB 8 CLASSES + CHUNK BUMP 64 KO + ARENES (0 verrou!)
+// ===================================================================
+
+// v3_slab_alloc(rcx = size) -> rax = ptr (header 8o [rax-8] = class_idx 0..8)
+// Fast-path free-list : 0 push, 0 call Win32 (~5 cycles!)
+// Fast-path bump 64Ko : 0 push, 0 call Win32 (~7 cycles!)
+fn v3_emit_rt_slab_alloc(text: ByteBuf, iat_patches, pdata_entries, rt_table) -> int:
+    let fn_start: int = text.len
+    rt_table["v3_slab_alloc"] = fn_start
+    // Determiner class_idx (r8) & slot_bytes (r9 = payload + 8 header, 16o aligne!)
+    x_cmp_ri(text, RCX, 512)
+    let ja_big: int = x_jcc_ph(text, CC_A)
+
+    x_xor_r32r32(text, R8, R8)
+    x_mov_ri64(text, R9, 24)
+    x_cmp_ri(text, RCX, 16)
+    let jbe_c0: int = x_jcc_ph(text, CC_BE)
+    x_mov_ri64(text, R8, 1)
+    x_mov_ri64(text, R9, 40)
+    x_cmp_ri(text, RCX, 32)
+    let jbe_c1: int = x_jcc_ph(text, CC_BE)
+    x_mov_ri64(text, R8, 2)
+    x_mov_ri64(text, R9, 56)
+    x_cmp_ri(text, RCX, 48)
+    let jbe_c2: int = x_jcc_ph(text, CC_BE)
+    x_mov_ri64(text, R8, 3)
+    x_mov_ri64(text, R9, 72)
+    x_cmp_ri(text, RCX, 64)
+    let jbe_c3: int = x_jcc_ph(text, CC_BE)
+    x_mov_ri64(text, R8, 4)
+    x_mov_ri64(text, R9, 104)
+    x_cmp_ri(text, RCX, 96)
+    let jbe_c4: int = x_jcc_ph(text, CC_BE)
+    x_mov_ri64(text, R8, 5)
+    x_mov_ri64(text, R9, 136)
+    x_cmp_ri(text, RCX, 128)
+    let jbe_c5: int = x_jcc_ph(text, CC_BE)
+    x_mov_ri64(text, R8, 6)
+    x_mov_ri64(text, R9, 264)
+    x_cmp_ri(text, RCX, 256)
+    let jbe_c6: int = x_jcc_ph(text, CC_BE)
+    x_mov_ri64(text, R8, 7)
+    x_mov_ri64(text, R9, 520)
+
+    x_patch_here(text, jbe_c0)
+    x_patch_here(text, jbe_c1)
+    x_patch_here(text, jbe_c2)
+    x_patch_here(text, jbe_c3)
+    x_patch_here(text, jbe_c4)
+    x_patch_here(text, jbe_c5)
+    x_patch_here(text, jbe_c6)
+
+    // 1) Fast-path Free-List : rax = [R15 + r8*8]
+    x_mov_rm_idx(text, RAX, R15, R8, 3, 0)
+    x_test_rr(text, RAX, RAX)
+    let jz_bump: int = x_jcc_ph(text, CC_E)
+    x_mov_rm(text, RDX, RAX, 0)
+    x_mov_mr_idx(text, R15, R8, 3, 0, RDX)
+    x_ret(text)
+
+    // 2) Fast-path Bump 64 Ko : cur = [R15+64], end = [R15+72]
+    x_patch_here(text, jz_bump)
+    x_mov_rm(text, RAX, R15, 64)
+    x_lea_rm_idx(text, RDX, RAX, R9, 0, 0)
+    x_cmp_mr_via_reg(text, RDX, R15, 72)
+    let ja_refill: int = x_jcc_ph(text, CC_A)
+    x_mov_mr(text, R15, 64, RDX)
+    x_mov_mr(text, RAX, 0, R8)
+    x_add_ri(text, RAX, 8)
+    x_ret(text)
+
+    // 3) Cold-path Refill 64 Ko chunk via HeapAlloc(R13, 0, 65536)
+    x_patch_here(text, ja_refill)
+    let cold1: int = text.len
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_b1: int = text.len - cold1
+    x_push(text, RSI)
+    let p_s1: int = text.len - cold1
+    x_sub_ri(text, RSP, 32)
+    let pr1: int = text.len - cold1
+    x_mov_rr(text, RBX, R8)
+    x_mov_rr(text, RSI, R9)
+    x_mov_rr(text, RCX, R13)
+    x_xor_r32r32(text, RDX, RDX)
+    x_mov_ri64(text, R8, 65536)
+    v3_call_iat(text, iat_patches, "iat_heapalloc")
+    x_lea_rm(text, RDX, RAX, 65536)
+    x_mov_mr(text, R15, 72, RDX)
+    x_lea_rm_idx(text, RDX, RAX, RSI, 0, 0)
+    x_mov_mr(text, R15, 64, RDX)
+    x_mov_mr(text, RAX, 0, RBX)
+    x_add_ri(text, RAX, 8)
+    x_lea_rm(text, RSP, RBP, -16)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, cold1, text.len, pr1, 32, true, [[p_b1, RBX], [p_s1, RSI]])
+
+    // 4) Cold-path > 512o : HeapAlloc(R13, 0, size + 8), [rax] = 8
+    x_patch_here(text, ja_big)
+    let cold2: int = text.len
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_sub_ri(text, RSP, 32)
+    let pr2: int = text.len - cold2
+    x_lea_rm(text, R8, RCX, 8)
+    x_xor_r32r32(text, RDX, RDX)
+    x_mov_rr(text, RCX, R13)
+    v3_call_iat(text, iat_patches, "iat_heapalloc")
+    x_mov_mi32(text, RAX, 0, 8)
+    x_add_ri(text, RAX, 8)
+    x_mov_rr(text, RSP, RBP)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, cold2, text.len, pr2, 32, true, [])
+    return fn_start
+
+// Helper cmp reg, [base+disp] via R10
+fn x_cmp_mr_via_reg(b: ByteBuf, reg: int, base: int, disp: int) -> int:
+    x_mov_rm(b, R10, base, disp)
+    return x_cmp_rr(b, reg, R10)
+
+// v3_slab_free(rcx = ptr) -> 4 instructions O(1) !
+fn v3_emit_rt_slab_free(text: ByteBuf, iat_patches, pdata_entries, rt_table) -> int:
+    let fn_start: int = text.len
+    rt_table["v3_slab_free"] = fn_start
+    x_test_rr(text, RCX, RCX)
+    let jz_done: int = x_jcc_ph(text, CC_E)
+    x_mov_rm(text, RDX, RCX, -8)
+    x_cmp_ri(text, RDX, 8)
+    let jae_heap: int = x_jcc_ph(text, CC_AE)
+    x_mov_rm_idx(text, RAX, R15, RDX, 3, 0)
+    x_mov_mr(text, RCX, 0, RAX)
+    x_mov_mr_idx(text, R15, RDX, 3, 0, RCX)
+    x_patch_here(text, jz_done)
+    x_ret(text)
+
+    x_patch_here(text, jae_heap)
+    let c_hf: int = text.len
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_sub_ri(text, RSP, 32)
+    let pr: int = text.len - c_hf
+    x_lea_rm(text, R8, RCX, -8)
+    x_xor_r32r32(text, RDX, RDX)
+    x_mov_rr(text, RCX, R13)
+    v3_call_iat(text, iat_patches, "iat_heapfree")
+    x_mov_rr(text, RSP, RBP)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, c_hf, text.len, pr, 32, true, [])
+    return fn_start
+
+// Arenes : struct { [0]=cur, [8]=end, [16]=base }
+fn v3_emit_rt_arena(text: ByteBuf, iat_patches, pdata_entries, rt_table) -> int:
+    // v3_arena_new(rcx = cap) -> rax = arena_ptr
+    let f1: int = text.len
+    rt_table["v3_arena_new"] = f1
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_b: int = text.len - f1
+    x_sub_ri(text, RSP, 40)
+    let pr1: int = text.len - f1
+    x_mov_rr(text, RBX, RCX)
+    x_lea_rm(text, R8, RCX, 32)
+    x_xor_r32r32(text, RDX, RDX)
+    x_mov_rr(text, RCX, R13)
+    v3_call_iat(text, iat_patches, "iat_heapalloc")
+    x_lea_rm(text, RDX, RAX, 32)
+    x_mov_mr(text, RAX, 0, RDX)       // cur = base
+    x_mov_mr(text, RAX, 16, RDX)      // base
+    x_lea_rm_idx(text, R8, RDX, RBX, 0, 0)
+    x_mov_mr(text, RAX, 8, R8)        // end
+    x_lea_rm(text, RSP, RBP, -8)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, f1, text.len, pr1, 40, true, [[p_b, RBX]])
+
+    // v3_arena_alloc(rcx = arena, rdx = size) -> rax = ptr (aligne 8o, 6 instructions!)
+    let f2: int = text.len
+    rt_table["v3_arena_alloc"] = f2
+    x_add_ri(text, RDX, 7)
+    x_and_ri(text, RDX, -8)
+    x_mov_rm(text, RAX, RCX, 0)
+    x_lea_rm_idx(text, R8, RAX, RDX, 0, 0)
+    x_mov_mr(text, RCX, 0, R8)
+    x_ret(text)
+
+    // v3_arena_reset(rcx = arena) -> 2 instructions O(1)!
+    let f3: int = text.len
+    rt_table["v3_arena_reset"] = f3
+    x_mov_rm(text, RAX, RCX, 16)
+    x_mov_mr(text, RCX, 0, RAX)
+    x_ret(text)
+
+    // v3_arena_free(rcx = arena)
+    let f4: int = text.len
+    rt_table["v3_arena_free"] = f4
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_sub_ri(text, RSP, 32)
+    let pr4: int = text.len - f4
+    x_mov_rr(text, R8, RCX)
+    x_xor_r32r32(text, RDX, RDX)
+    x_mov_rr(text, RCX, R13)
+    v3_call_iat(text, iat_patches, "iat_heapfree")
+    x_mov_rr(text, RSP, RBP)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, f4, text.len, pr4, 32, true, [])
+    return f1
+
+// ===================================================================
+// 4. CHAINES HAUTE VITESSE V3Str (FNV-1a cache + SSE2 eq/replace/split)
+// ===================================================================
+
+// v3_str_hash(rcx = s) -> rax = hash32 (1 load si cache!)
+fn v3_emit_rt_str_hash(text: ByteBuf, rt_table) -> int:
+    let fn_start: int = text.len
+    rt_table["v3_str_hash"] = fn_start
+    x_mov_rm(text, RAX, RCX, -16)
+    x_test_rr(text, RAX, RAX)
+    let jz_calc: int = x_jcc_ph(text, CC_E)
+    x_ret(text)
+
+    x_patch_here(text, jz_calc)
+    x_mov_rm(text, R8, RCX, -8)      // len
+    x_mov_ri64(text, RAX, 2166136261)
+    x_xor_r32r32(text, R9, R9)       // i = 0
+    let lp: int = text.len
+    x_cmp_rr(text, R9, R8)
+    let jge_done: int = x_jcc_ph(text, CC_GE)
+    x_movzx_mb_idx(text, R10, RCX, R9, 0, 0)
+    x_xor_rr(text, RAX, R10)
+    x_imul_rri(text, RAX, RAX, 16777619)
+    x_mov_ri64(text, R10, 4294967295)
+    x_and_rr(text, RAX, R10)
+    x_inc_r(text, R9)
+    x_jmp_to(text, lp)
+    x_patch_here(text, jge_done)
+    x_or_ri(text, RAX, 1)
+    x_mov_mr(text, RCX, -16, RAX)    // cache !
+    x_ret(text)
+    return fn_start
+
+// v3_str_eq(rcx = a, rdx = b) -> rax = 0/1 (ptr eq -> len eq -> SSE2 16o/iter!)
+fn v3_emit_rt_str_eq(text: ByteBuf, rt_table) -> int:
+    let fn_start: int = text.len
+    rt_table["v3_str_eq"] = fn_start
+    x_cmp_rr(text, RCX, RDX)
+    let je_true1: int = x_jcc_ph(text, CC_E)
+    x_mov_rm(text, R8, RCX, -8)
+    x_mov_rm(text, R9, RDX, -8)
+    x_cmp_rr(text, R8, R9)
+    let jne_false1: int = x_jcc_ph(text, CC_NE)
+
+    x_xor_r32r32(text, R9, R9) // i = 0
+    // Boucle SSE2 16 octets / iter
+    let lp16: int = text.len
+    x_lea_rm(text, R10, R9, 16)
+    x_cmp_rr(text, R10, R8)
+    let jg_tail: int = x_jcc_ph(text, CC_G)
+    x_movdqu_xm_idx(text, XMM0, RCX, R9, 0, 0)
+    x_movdqu_xm_idx(text, XMM1, RDX, R9, 0, 0)
+    x_pcmpeqb_rr(text, XMM0, XMM1)
+    x_pmovmskb_rx(text, RAX, XMM0)
+    x_cmp_ri(text, RAX, 65535)
+    let jne_false2: int = x_jcc_ph(text, CC_NE)
+    x_add_ri(text, R9, 16)
+    x_jmp_to(text, lp16)
+
+    // Queue scalaire (8o puis 1o)
+    x_patch_here(text, jg_tail)
+    let lp1: int = text.len
+    x_cmp_rr(text, R9, R8)
+    let jge_true2: int = x_jcc_ph(text, CC_GE)
+    x_movzx_mb_idx(text, RAX, RCX, R9, 0, 0)
+    x_movzx_mb_idx(text, R10, RDX, R9, 0, 0)
+    x_cmp_rr(text, RAX, R10)
+    let jne_false3: int = x_jcc_ph(text, CC_NE)
+    x_inc_r(text, R9)
+    x_jmp_to(text, lp1)
+
+    x_patch_here(text, je_true1)
+    x_patch_here(text, jge_true2)
+    x_mov_ri64(text, RAX, 1)
+    x_ret(text)
+
+    x_patch_here(text, jne_false1)
+    x_patch_here(text, jne_false2)
+    x_patch_here(text, jne_false3)
+    x_xor_r32r32(text, RAX, RAX)
+    x_ret(text)
+    return fn_start
+
+// v3_str_from_i64(rcx = signed i64) -> rax = V3Str (Slab 48o, 0 HeapAlloc!)
+fn v3_emit_rt_str_from_i64(text: ByteBuf, pdata_entries, rt_table) -> int:
+    let fn_start: int = text.len
+    rt_table["v3_str_from_i64"] = fn_start
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_b: int = text.len - fn_start
+    x_push(text, RSI)
+    let p_s: int = text.len - fn_start
+    x_push(text, RDI)
+    let p_d: int = text.len - fn_start
+    x_sub_ri(text, RSP, 72) // 3 pushes(24) + 72 = 96 -> 16B aligned!
+    let pr: int = text.len - fn_start
+
+    x_mov_rr(text, RAX, RCX)
+    x_xor_r32r32(text, RBX, RBX)
+    x_cmp_ri(text, RAX, 0)
+    let jge_p: int = x_jcc_ph(text, CC_GE)
+    x_mov_ri64(text, RBX, 1)
+    x_neg_r(text, RAX)
+    x_patch_here(text, jge_p)
+
+    x_lea_rm(text, RDI, RSP, 68)
+    x_xor_r32r32(text, RSI, RSI) // len = 0
+    x_mov_ri64(text, R9, 10)
+    let lp: int = text.len
+    x_xor_r32r32(text, RDX, RDX)
+    x_div_r(text, R9)
+    x_add_ri(text, RDX, 48)
+    x_dec_r(text, RDI)
+    x_mov_mb_r(text, RDI, 0, RDX)
+    x_inc_r(text, RSI)
+    x_test_rr(text, RAX, RAX)
+    x_jcc_to(text, CC_NE, lp)
+
+    x_test_rr(text, RBX, RBX)
+    let jz_ns: int = x_jcc_ph(text, CC_E)
+    x_dec_r(text, RDI)
+    x_mov_m8i(text, RDI, 0, 45)
+    x_inc_r(text, RSI)
+    x_patch_here(text, jz_ns)
+
+    // Allouer 48o depuis Slab (header 16o + max 21 chars + '\0' = 38o <= 48o!)
+    x_mov_rr(text, RBX, RDI) // save src ptr
+    x_mov_ri64(text, RCX, 48)
+    let sa: int = rt_table["v3_slab_alloc"]
+    x_call_rel32(text, sa - (text.len + 5))
+    x_mov_mi32(text, RAX, 0, 0)   // hash = 0 (lazy)
+    x_mov_mr(text, RAX, 8, RSI)   // len
+    x_add_ri(text, RAX, 16)
+    // Copier RSI octets de RBX -> RAX
+    x_mov_rr(text, RDI, RAX)
+    x_mov_rr(text, RCX, RSI)
+    x_mov_rr(text, RSI, RBX)
+    x_rep_movsb(text)
+    x_mov_m8i(text, RDI, 0, 0)
+
+    x_lea_rm(text, RSP, RBP, -24)
+    x_pop(text, RDI)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, fn_start, text.len, pr, 72, true, [[p_b, RBX], [p_s, RSI], [p_d, RDI]])
+    return fn_start
+
+// v3_str_concat(rcx = a, rdx = b) -> rax = V3Str (Slab si <= 495o!)
+fn v3_emit_rt_str_concat(text: ByteBuf, pdata_entries, rt_table) -> int:
+    let fn_start: int = text.len
+    rt_table["v3_str_concat"] = fn_start
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_b: int = text.len - fn_start
+    x_push(text, RSI)
+    let p_s: int = text.len - fn_start
+    x_push(text, RDI)
+    let p_d: int = text.len - fn_start
+    x_push(text, R14)
+    let p_14: int = text.len - fn_start
+    x_sub_ri(text, RSP, 32)
+    let pr: int = text.len - fn_start
+
+    x_mov_rr(text, RBX, RCX)      // a
+    x_mov_rr(text, R14, RDX)      // b
+    x_mov_rm(text, RSI, RBX, -8)  // len_a
+    x_mov_rm(text, RDI, R14, -8)  // len_b
+    x_lea_rm_idx(text, RCX, RSI, RDI, 0, 17) // 16 + len_a + len_b + 1
+    let sa: int = rt_table["v3_slab_alloc"]
+    x_call_rel32(text, sa - (text.len + 5))
+    x_lea_rm_idx(text, R8, RSI, RDI, 0, 0) // total_len
+    x_mov_mi32(text, RAX, 0, 0)
+    x_mov_mr(text, RAX, 8, R8)
+    x_add_ri(text, RAX, 16)
+    x_mov_rr(text, R8, RAX) // save result ptr
+    x_mov_rr(text, R9, RDI) // save len_b
+    // Copier a
+    x_mov_rr(text, RDI, RAX)
+    x_mov_rr(text, RCX, RSI)
+    x_mov_rr(text, RSI, RBX)
+    x_rep_movsb(text)
+    // Copier b
+    x_mov_rr(text, RCX, R9)
+    x_mov_rr(text, RSI, R14)
+    x_rep_movsb(text)
+    x_mov_m8i(text, RDI, 0, 0)
+    x_mov_rr(text, RAX, R8)
+
+    x_lea_rm(text, RSP, RBP, -32)
+    x_pop(text, R14)
+    x_pop(text, RDI)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, fn_start, text.len, pr, 32, true, [[p_b, RBX], [p_s, RSI], [p_d, RDI], [p_14, R14]])
+    return fn_start
+
+// v3_str_concat_n(rcx = ptr_array[], rdx = count) -> rax = V3Str (1 seule alloc Slab!)
+fn v3_emit_rt_str_concat_n(text: ByteBuf, pdata_entries, rt_table) -> int:
+    let fn_start: int = text.len
+    rt_table["v3_str_concat_n"] = fn_start
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_b: int = text.len - fn_start
+    x_push(text, RSI)
+    let p_s: int = text.len - fn_start
+    x_push(text, RDI)
+    let p_d: int = text.len - fn_start
+    x_push(text, R14)
+    let p_14: int = text.len - fn_start
+    x_sub_ri(text, RSP, 32)
+    let pr: int = text.len - fn_start
+
+    x_mov_rr(text, RBX, RCX) // arr
+    x_mov_rr(text, R14, RDX) // count
+    // Pass 1 : somme des longueurs
+    x_xor_r32r32(text, R8, R8) // total
+    x_xor_r32r32(text, R9, R9) // i
+    let lp1: int = text.len
+    x_cmp_rr(text, R9, R14)
+    let jge1: int = x_jcc_ph(text, CC_GE)
+    x_mov_rm_idx(text, RAX, RBX, R9, 3, 0)
+    x_mov_rm(text, R10, RAX, -8)
+    x_add_rr(text, R8, R10)
+    x_inc_r(text, R9)
+    x_jmp_to(text, lp1)
+    x_patch_here(text, jge1)
+
+    x_mov_rr(text, RSI, R8) // save total
+    x_lea_rm(text, RCX, R8, 17)
+    let sa: int = rt_table["v3_slab_alloc"]
+    x_call_rel32(text, sa - (text.len + 5))
+    x_mov_mi32(text, RAX, 0, 0)
+    x_mov_mr(text, RAX, 8, RSI)
+    x_add_ri(text, RAX, 16)
+    x_mov_rr(text, R8, RAX) // result ptr
+    x_mov_rr(text, RDI, RAX) // write cursor
+
+    // Pass 2 : copier les N chaines
+    x_xor_r32r32(text, R9, R9)
+    let lp2: int = text.len
+    x_cmp_rr(text, R9, R14)
+    let jge2: int = x_jcc_ph(text, CC_GE)
+    x_mov_rm_idx(text, RSI, RBX, R9, 3, 0)
+    x_mov_rm(text, RCX, RSI, -8)
+    x_rep_movsb(text)
+    x_inc_r(text, R9)
+    x_jmp_to(text, lp2)
+    x_patch_here(text, jge2)
+    x_mov_m8i(text, RDI, 0, 0)
+    x_mov_rr(text, RAX, R8)
+
+    x_lea_rm(text, RSP, RBP, -32)
+    x_pop(text, R14)
+    x_pop(text, RDI)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, fn_start, text.len, pr, 32, true, [[p_b, RBX], [p_s, RSI], [p_d, RDI], [p_14, R14]])
+    return fn_start
+
+// v3_str_replace(rcx = s, rdx = old, r8 = new) -> rax = V3Str (SSE2 pcmpeqb 16o/iter!)
+fn v3_emit_rt_str_replace(text: ByteBuf, pdata_entries, rt_table) -> int:
+    let fn_start: int = text.len
+    rt_table["v3_str_replace"] = fn_start
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_b: int = text.len - fn_start
+    x_push(text, RSI)
+    let p_s: int = text.len - fn_start
+    x_push(text, RDI)
+    let p_d: int = text.len - fn_start
+    x_push(text, R14)
+    let p_14: int = text.len - fn_start
+    x_sub_ri(text, RSP, 96) // shadow(32) + locals[rbp-40..-88](64) -> 32+96=128 aligned!
+    let pr: int = text.len - fn_start
+
+    x_mov_mr(text, RBP, -40, RCX)
+    x_mov_mr(text, RBP, -48, RDX)
+    x_mov_mr(text, RBP, -56, R8)
+    x_mov_rm(text, R9, RCX, -8)
+    x_mov_mr(text, RBP, -64, R9)
+    x_mov_rm(text, R10, RDX, -8)
+    x_mov_mr(text, RBP, -72, R10)
+    x_mov_rm(text, R11, R8, -8)
+    x_mov_mr(text, RBP, -80, R11)
+
+    // Si old_len == 0 -> retourner s directement
+    x_test_rr(text, R10, R10)
+    let jnz_ok: int = x_jcc_ph(text, CC_NE)
+    x_mov_rr(text, RAX, RCX)
+    let jmp_end0: int = x_jmp_ph(text)
+    x_patch_here(text, jnz_ok)
+
+    // Fast-path ULTRA-RAPIDE : old_len == new_len -> 1 alloc + copie + patch SSE2 pcmpeqb en place !
+    x_cmp_rr(text, R10, R11)
+    let jne_gen: int = x_jcc_ph(text, CC_NE)
+
+    x_lea_rm(text, RCX, R9, 17)
+    let sa: int = rt_table["v3_slab_alloc"]
+    x_call_rel32(text, sa - (text.len + 5))
+    x_mov_rm(text, R9, RBP, -64)
+    x_mov_mi32(text, RAX, 0, 0)
+    x_mov_mr(text, RAX, 8, R9)
+    x_add_ri(text, RAX, 16)
+    x_mov_mr(text, RBP, -88, RAX)
+    x_mov_rr(text, RDI, RAX)
+    x_mov_rm(text, RSI, RBP, -40)
+    x_mov_rr(text, RCX, R9)
+    x_rep_movsb(text)
+    x_mov_m8i(text, RDI, 0, 0)
+
+    // Broadcaster old[0] dans XMM2
+    x_mov_rm(text, RDX, RBP, -48) // old
+    x_movzx_rmb(text, RAX, RDX, 0)
+    x_movq_xr(text, XMM2, RAX)
+    x_punpcklbw_rr(text, XMM2, XMM2)
+    x_punpcklwd_rr(text, XMM2, XMM2)
+    x_pshufd_rri(text, XMM2, XMM2, 0)
+
+    x_mov_rm(text, RBX, RBP, -88) // out
+    x_mov_rm(text, R14, RBP, -64) // s_len
+    x_mov_rm(text, R10, RBP, -72) // old_len
+    x_sub_rr(text, R14, R10)      // limit = s_len - old_len
+    x_xor_r32r32(text, R8, R8)    // pos = 0
+
+    // Boucle SSE2 16 octets/iter
+    let lp_s16: int = text.len
+    x_lea_rm(text, R9, R8, 16)
+    x_cmp_rr(text, R9, R14)
+    let jg_stail: int = x_jcc_ph(text, CC_G)
+    x_movdqu_xm_idx(text, XMM0, RBX, R8, 0, 0)
+    x_pcmpeqb_rr(text, XMM0, XMM2)
+    x_pmovmskb_rx(text, R9, XMM0)
+    x_test_rr(text, R9, R9)
+    let jnz_hit: int = x_jcc_ph(text, CC_NE)
+    x_add_ri(text, R8, 16)
+    x_jmp_to(text, lp_s16)
+
+    // Verifier chaque bit candidat dans R9
+    x_patch_here(text, jnz_hit)
+    let lp_bit: int = text.len
+    x_bsf_rr(text, RAX, R9)
+    x_lea_rm_idx(text, R11, R8, RAX, 0, 0) // cand = pos + bit
+    // Comparer old[1..old_len-1] avec out[cand+1..]
+    x_mov_rm(text, RDX, RBP, -48)
+    x_mov_ri64(text, RCX, 1)
+    let lp_mc: int = text.len
+    x_cmp_rr(text, RCX, R10)
+    let jge_m_ok: int = x_jcc_ph(text, CC_GE)
+    x_lea_rm_idx(text, RSI, R11, RCX, 0, 0)
+    x_movzx_mb_idx(text, RDI, RBX, RSI, 0, 0)
+    x_movzx_mb_idx(text, RAX, RDX, RCX, 0, 0)
+    x_cmp_rr(text, RDI, RAX)
+    let jne_m_no: int = x_jcc_ph(text, CC_NE)
+    x_inc_r(text, RCX)
+    x_jmp_to(text, lp_mc)
+
+    x_patch_here(text, jge_m_ok)
+    // Match ! Ecraser out[cand..] avec new[0..old_len-1]
+    x_lea_rm_idx(text, RDI, RBX, R11, 0, 0)
+    x_mov_rm(text, RSI, RBP, -56)
+    x_mov_rr(text, RCX, R10)
+    x_rep_movsb(text)
+    x_lea_rm_idx(text, R8, R11, R10, 0, 0) // pos = cand + old_len
+    x_jmp_to(text, lp_s16)
+
+    x_patch_here(text, jne_m_no)
+    // Effacer bit bas de R9 : r9 = r9 & (r9 - 1)
+    x_lea_rm(text, RAX, R9, -1)
+    x_and_rr(text, R9, RAX)
+    x_test_rr(text, R9, R9)
+    x_jcc_to(text, CC_NE, lp_bit)
+    x_add_ri(text, R8, 16)
+    x_jmp_to(text, lp_s16)
+
+    // Queue scalaire fast-path
+    x_patch_here(text, jg_stail)
+    let lp_sq: int = text.len
+    x_cmp_rr(text, R8, R14)
+    let jg_s_done: int = x_jcc_ph(text, CC_G)
+    x_mov_rm(text, RDX, RBP, -48)
+    x_xor_r32r32(text, RCX, RCX)
+    let lp_sc: int = text.len
+    x_cmp_rr(text, RCX, R10)
+    let jge_sm_ok: int = x_jcc_ph(text, CC_GE)
+    x_lea_rm_idx(text, RSI, R8, RCX, 0, 0)
+    x_movzx_mb_idx(text, RDI, RBX, RSI, 0, 0)
+    x_movzx_mb_idx(text, RAX, RDX, RCX, 0, 0)
+    x_cmp_rr(text, RDI, RAX)
+    let jne_sm_no: int = x_jcc_ph(text, CC_NE)
+    x_inc_r(text, RCX)
+    x_jmp_to(text, lp_sc)
+    x_patch_here(text, jge_sm_ok)
+    x_lea_rm_idx(text, RDI, RBX, R8, 0, 0)
+    x_mov_rm(text, RSI, RBP, -56)
+    x_mov_rr(text, RCX, R10)
+    x_rep_movsb(text)
+    x_add_rr(text, R8, R10)
+    x_jmp_to(text, lp_sq)
+    x_patch_here(text, jne_sm_no)
+    x_inc_r(text, R8)
+    x_jmp_to(text, lp_sq)
+
+    x_patch_here(text, jg_s_done)
+    x_mov_rm(text, RAX, RBP, -88)
+    let jmp_end1: int = x_jmp_ph(text)
+
+    // Chemin general (old_len != new_len) : pass 1 count, pass 2 build
+    x_patch_here(text, jne_gen)
+    x_mov_rm(text, RBX, RBP, -40) // s
+    x_mov_rm(text, R14, RBP, -64) // s_len
+    x_mov_rm(text, R10, RBP, -72) // old_len
+    x_sub_rr(text, R14, R10)      // limit
+    x_xor_r32r32(text, R8, R8)    // pos
+    x_xor_r32r32(text, R9, R9)    // matches = 0
+    let lp_g1: int = text.len
+    x_cmp_rr(text, R8, R14)
+    let jg_g1d: int = x_jcc_ph(text, CC_G)
+    x_mov_rm(text, RDX, RBP, -48)
+    x_xor_r32r32(text, RCX, RCX)
+    let lp_g1c: int = text.len
+    x_cmp_rr(text, RCX, R10)
+    let jge_g1m: int = x_jcc_ph(text, CC_GE)
+    x_lea_rm_idx(text, RSI, R8, RCX, 0, 0)
+    x_movzx_mb_idx(text, RDI, RBX, RSI, 0, 0)
+    x_movzx_mb_idx(text, RAX, RDX, RCX, 0, 0)
+    x_cmp_rr(text, RDI, RAX)
+    let jne_g1n: int = x_jcc_ph(text, CC_NE)
+    x_inc_r(text, RCX)
+    x_jmp_to(text, lp_g1c)
+    x_patch_here(text, jge_g1m)
+    x_inc_r(text, R9)
+    x_add_rr(text, R8, R10)
+    x_jmp_to(text, lp_g1)
+    x_patch_here(text, jne_g1n)
+    x_inc_r(text, R8)
+    x_jmp_to(text, lp_g1)
+    x_patch_here(text, jg_g1d)
+
+    // out_len = s_len + matches * (new_len - old_len)
+    x_mov_rm(text, RAX, RBP, -80)
+    x_sub_rr(text, RAX, R10)
+    x_imul_rr(text, RAX, R9)
+    x_mov_rm(text, RDX, RBP, -64)
+    x_add_rr(text, RAX, RDX)
+    x_mov_rr(text, R14, RAX) // out_len
+    x_lea_rm(text, RCX, R14, 17)
+    x_call_rel32(text, sa - (text.len + 5))
+    x_mov_mi32(text, RAX, 0, 0)
+    x_mov_mr(text, RAX, 8, R14)
+    x_add_ri(text, RAX, 16)
+    x_mov_mr(text, RBP, -88, RAX)
+    x_mov_rr(text, RDI, RAX) // write cursor
+    x_mov_rm(text, RBX, RBP, -40)
+    x_mov_rm(text, R10, RBP, -72)
+    x_mov_rm(text, R14, RBP, -64)
+    x_xor_r32r32(text, R8, R8) // pos
+    let lp_g2: int = text.len
+    x_cmp_rr(text, R8, R14)
+    let jge_g2d: int = x_jcc_ph(text, CC_GE)
+    x_lea_rm_idx(text, R9, R8, R10, 0, 0)
+    x_cmp_rr(text, R9, R14)
+    let jg_g2n: int = x_jcc_ph(text, CC_G)
+    x_mov_rm(text, RDX, RBP, -48)
+    x_xor_r32r32(text, RCX, RCX)
+    let lp_g2c: int = text.len
+    x_cmp_rr(text, RCX, R10)
+    let jge_g2m: int = x_jcc_ph(text, CC_GE)
+    x_lea_rm_idx(text, RSI, R8, RCX, 0, 0)
+    x_movzx_mb_idx(text, RAX, RBX, RSI, 0, 0)
+    x_movzx_mb_idx(text, R11, RDX, RCX, 0, 0)
+    x_cmp_rr(text, RAX, R11)
+    let jne_g2n2: int = x_jcc_ph(text, CC_NE)
+    x_inc_r(text, RCX)
+    x_jmp_to(text, lp_g2c)
+    x_patch_here(text, jge_g2m)
+    x_mov_rm(text, RSI, RBP, -56)
+    x_mov_rm(text, RCX, RBP, -80)
+    x_rep_movsb(text)
+    x_add_rr(text, R8, R10)
+    x_jmp_to(text, lp_g2)
+    x_patch_here(text, jg_g2n)
+    x_patch_here(text, jne_g2n2)
+    x_movzx_mb_idx(text, RAX, RBX, R8, 0, 0)
+    x_mov_mb_r(text, RDI, 0, RAX)
+    x_inc_r(text, RDI)
+    x_inc_r(text, R8)
+    x_jmp_to(text, lp_g2)
+    x_patch_here(text, jge_g2d)
+    x_mov_m8i(text, RDI, 0, 0)
+    x_mov_rm(text, RAX, RBP, -88)
+
+    x_patch_here(text, jmp_end0)
+    x_patch_here(text, jmp_end1)
+    x_lea_rm(text, RSP, RBP, -32)
+    x_pop(text, R14)
+    x_pop(text, RDI)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, fn_start, text.len, pr, 96, true, [[p_b, RBX], [p_s, RSI], [p_d, RDI], [p_14, R14]])
+    return fn_start
+
+// ===================================================================
+// 5. LIST[T] MONOMORPHISE (raw contiguous array, inline add fast-path!)
+// ===================================================================
+
+// v3_list_new(rcx = init_cap) -> rax = lst { [0]=data, [8]=len=0, [16]=cap }
+fn v3_emit_rt_list_new(text: ByteBuf, iat_patches, pdata_entries, rt_table) -> int:
+    let fn_start: int = text.len
+    rt_table["v3_list_new"] = fn_start
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_b: int = text.len - fn_start
+    x_push(text, RSI)
+    let p_s: int = text.len - fn_start
+    x_sub_ri(text, RSP, 32)
+    let pr: int = text.len - fn_start
+
+    x_cmp_ri(text, RCX, 16)
+    let jge_c: int = x_jcc_ph(text, CC_GE)
+    x_mov_ri64(text, RCX, 16)
+    x_patch_here(text, jge_c)
+    x_mov_rr(text, RBX, RCX) // cap
+
+    x_mov_ri64(text, RCX, 32)
+    let sa: int = rt_table["v3_slab_alloc"]
+    x_call_rel32(text, sa - (text.len + 5))
+    x_mov_rr(text, RSI, RAX) // lst ptr
+
+    x_mov_rr(text, R8, RBX)
+    x_shl_ri(text, R8, 3)
+    x_xor_r32r32(text, RDX, RDX)
+    x_mov_rr(text, RCX, R13)
+    v3_call_iat(text, iat_patches, "iat_heapalloc")
+    x_mov_mr(text, RSI, 0, RAX)
+    x_mov_mi32(text, RSI, 8, 0)
+    x_mov_mr(text, RSI, 16, RBX)
+    x_mov_rr(text, RAX, RSI)
+
+    x_lea_rm(text, RSP, RBP, -16)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, fn_start, text.len, pr, 32, true, [[p_b, RBX], [p_s, RSI]])
+    return fn_start
+
+// v3_list_grow(rcx = lst) -> double cap via HeapReAlloc (in-place quand possible!)
+fn v3_emit_rt_list_grow(text: ByteBuf, iat_patches, pdata_entries, rt_table) -> int:
+    let fn_start: int = text.len
+    rt_table["v3_list_grow"] = fn_start
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_b: int = text.len - fn_start
+    x_push(text, RSI)
+    let p_s: int = text.len - fn_start
+    x_sub_ri(text, RSP, 32)
+    let pr: int = text.len - fn_start
+
+    x_mov_rr(text, RBX, RCX)
+    x_mov_rm(text, RSI, RBX, 16)
+    x_add_rr(text, RSI, RSI) // new_cap = cap * 2
+    x_mov_rr(text, R9, RSI)
+    x_shl_ri(text, R9, 3)    // dwBytes = new_cap * 8
+    x_mov_rm(text, R8, RBX, 0) // lpMem = old data
+    x_xor_r32r32(text, RDX, RDX) // dwFlags = 0
+    x_mov_rr(text, RCX, R13)     // hHeap
+    v3_call_iat(text, iat_patches, "iat_heaprealloc")
+    x_mov_mr(text, RBX, 0, RAX)
+    x_mov_mr(text, RBX, 16, RSI)
+
+    x_lea_rm(text, RSP, RBP, -16)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, fn_start, text.len, pr, 32, true, [[p_b, RBX], [p_s, RSI]])
+    return fn_start
+
+// v3_list_add(rcx = lst, rdx = val) -> helper appele depuis split/args (inline dans IR!)
+fn v3_emit_rt_list_add(text: ByteBuf, pdata_entries, rt_table) -> int:
+    let fn_start: int = text.len
+    rt_table["v3_list_add"] = fn_start
+    x_mov_rm(text, R8, RCX, 8)  // len
+    x_mov_rm(text, R9, RCX, 16) // cap
+    x_cmp_rr(text, R8, R9)
+    let jae_g: int = x_jcc_ph(text, CC_AE)
+    x_mov_rm(text, RAX, RCX, 0)
+    x_mov_mr_idx(text, RAX, R8, 3, 0, RDX)
+    x_inc_r(text, R8)
+    x_mov_mr(text, RCX, 8, R8)
+    x_ret(text)
+
+    x_patch_here(text, jae_g)
+    let cg: int = text.len
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_b: int = text.len - cg
+    x_push(text, RSI)
+    let p_s: int = text.len - cg
+    x_sub_ri(text, RSP, 32)
+    let pr: int = text.len - cg
+    x_mov_rr(text, RBX, RCX)
+    x_mov_rr(text, RSI, RDX)
+    let lg: int = rt_table["v3_list_grow"]
+    x_call_rel32(text, lg - (text.len + 5))
+    x_mov_rm(text, R8, RBX, 8)
+    x_mov_rm(text, RAX, RBX, 0)
+    x_mov_mr_idx(text, RAX, R8, 3, 0, RSI)
+    x_inc_r(text, R8)
+    x_mov_mr(text, RBX, 8, R8)
+    x_lea_rm(text, RSP, RBP, -16)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, cg, text.len, pr, 32, true, [[p_b, RBX], [p_s, RSI]])
+    return fn_start
+
+// v3_list_join(rcx = lst, rdx = sep) -> rax = V3Str (2 passes, 1 alloc exacte!)
+fn v3_emit_rt_list_join(text: ByteBuf, pdata_entries, rt_table) -> int:
+    let fn_start: int = text.len
+    rt_table["v3_list_join"] = fn_start
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_b: int = text.len - fn_start
+    x_push(text, RSI)
+    let p_s: int = text.len - fn_start
+    x_push(text, RDI)
+    let p_d: int = text.len - fn_start
+    x_push(text, R14)
+    let p_14: int = text.len - fn_start
+    x_sub_ri(text, RSP, 64) // shadow(32) + locals[rbp-40..-56] -> 96 aligned!
+    let pr: int = text.len - fn_start
+
+    x_mov_rm(text, RBX, RCX, 0)  // data
+    x_mov_rm(text, R14, RCX, 8)  // n
+    x_mov_mr(text, RBP, -40, RDX)
+    x_mov_rm(text, R8, RDX, -8)
+    x_mov_mr(text, RBP, -48, R8)
+
+    // Pass 1 : total_len = sum(s[i].len) + max(0, n-1)*sep_len
+    x_xor_r32r32(text, R9, R9)   // total
+    x_xor_r32r32(text, R10, R10) // i
+    let lp1: int = text.len
+    x_cmp_rr(text, R10, R14)
+    let jge1: int = x_jcc_ph(text, CC_GE)
+    x_mov_rm_idx(text, RAX, RBX, R10, 3, 0)
+    x_mov_rm(text, R11, RAX, -8)
+    x_add_rr(text, R9, R11)
+    x_inc_r(text, R10)
+    x_jmp_to(text, lp1)
+    x_patch_here(text, jge1)
+
+    x_cmp_ri(text, R14, 1)
+    let jle_ns: int = x_jcc_ph(text, CC_LE)
+    x_lea_rm(text, RAX, R14, -1)
+    x_imul_rr(text, RAX, R8)
+    x_add_rr(text, R9, RAX)
+    x_patch_here(text, jle_ns)
+
+    x_mov_rr(text, RSI, R9) // save total_len
+    x_lea_rm(text, RCX, R9, 17)
+    let sa: int = rt_table["v3_slab_alloc"]
+    x_call_rel32(text, sa - (text.len + 5))
+    x_mov_mi32(text, RAX, 0, 0)
+    x_mov_mr(text, RAX, 8, RSI)
+    x_add_ri(text, RAX, 16)
+    x_mov_mr(text, RBP, -56, RAX)
+    x_mov_rr(text, RDI, RAX) // cursor
+
+    // Pass 2 : copie directe
+    x_xor_r32r32(text, R10, R10)
+    let lp2: int = text.len
+    x_cmp_rr(text, R10, R14)
+    let jge2: int = x_jcc_ph(text, CC_GE)
+    x_test_rr(text, R10, R10)
+    let jz_first: int = x_jcc_ph(text, CC_E)
+    x_mov_rm(text, RSI, RBP, -40)
+    x_mov_rm(text, RCX, RBP, -48)
+    x_rep_movsb(text)
+    x_patch_here(text, jz_first)
+    x_mov_rm_idx(text, RSI, RBX, R10, 3, 0)
+    x_mov_rm(text, RCX, RSI, -8)
+    x_rep_movsb(text)
+    x_inc_r(text, R10)
+    x_jmp_to(text, lp2)
+    x_patch_here(text, jge2)
+    x_mov_m8i(text, RDI, 0, 0)
+    x_mov_rm(text, RAX, RBP, -56)
+
+    x_lea_rm(text, RSP, RBP, -32)
+    x_pop(text, R14)
+    x_pop(text, RDI)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, fn_start, text.len, pr, 64, true, [[p_b, RBX], [p_s, RSI], [p_d, RDI], [p_14, R14]])
+    return fn_start
+
+// v3_str_split(rcx = s, rdx = sep) -> rax = List[str] (SSE2 pcmpeqb + Slab bump!)
+fn v3_emit_rt_str_split(text: ByteBuf, pdata_entries, rt_table) -> int:
+    let fn_start: int = text.len
+    rt_table["v3_str_split"] = fn_start
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_b: int = text.len - fn_start
+    x_push(text, RSI)
+    let p_s: int = text.len - fn_start
+    x_push(text, RDI)
+    let p_d: int = text.len - fn_start
+    x_push(text, R14)
+    let p_14: int = text.len - fn_start
+    x_sub_ri(text, RSP, 80) // shadow(32) + locals[rbp-40..-80](48) -> 112 aligned!
+    let pr: int = text.len - fn_start
+
+    x_mov_mr(text, RBP, -40, RCX)
+    x_mov_rm(text, R8, RCX, -8)
+    x_mov_mr(text, RBP, -48, R8)
+    x_movzx_rmb(text, RAX, RDX, 0)
+    x_mov_mr(text, RBP, -56, RAX)
+
+    // Pre-allouer List avec capacite estimee (64)
+    x_mov_ri64(text, RCX, 64)
+    let ln_off: int = rt_table["v3_list_new"]
+    x_call_rel32(text, ln_off - (text.len + 5))
+    x_mov_mr(text, RBP, -64, RAX)
+
+    x_mov_rm(text, RBX, RBP, -40) // s
+    x_mov_rm(text, R14, RBP, -48) // s_len
+    x_mov_mi32(text, RBP, -72, 0) // tok_start = 0
+    x_xor_r32r32(text, R8, R8)    // pos = 0
+
+    let sa: int = rt_table["v3_slab_alloc"]
+    let la: int = rt_table["v3_list_add"]
+
+    // Boucle SSE2 16o/iter : trouver prochain separateur sep_byte
+    let lp_find: int = text.len
+    x_mov_rm(text, RAX, RBP, -56)
+    x_movq_xr(text, XMM2, RAX)
+    x_punpcklbw_rr(text, XMM2, XMM2)
+    x_punpcklwd_rr(text, XMM2, XMM2)
+    x_pshufd_rri(text, XMM2, XMM2, 0)
+
+    let lp16: int = text.len
+    x_lea_rm(text, R9, R8, 16)
+    x_cmp_rr(text, R9, R14)
+    let jg_tail: int = x_jcc_ph(text, CC_G)
+    x_movdqu_xm_idx(text, XMM0, RBX, R8, 0, 0)
+    x_pcmpeqb_rr(text, XMM0, XMM2)
+    x_pmovmskb_rx(text, R9, XMM0)
+    x_test_rr(text, R9, R9)
+    let jnz_found16: int = x_jcc_ph(text, CC_NE)
+    x_add_ri(text, R8, 16)
+    x_jmp_to(text, lp16)
+
+    x_patch_here(text, jnz_found16)
+    x_bsf_rr(text, RAX, R9)
+    x_add_rr(text, R8, RAX) // pos = sep index!
+    let jmp_emit_tok: int = x_jmp_ph(text)
+
+    // Queue scalaire
+    x_patch_here(text, jg_tail)
+    x_mov_rm(text, R10, RBP, -56)
+    let lp1: int = text.len
+    x_cmp_rr(text, R8, R14)
+    let jge_eof: int = x_jcc_ph(text, CC_GE)
+    x_movzx_mb_idx(text, RAX, RBX, R8, 0, 0)
+    x_cmp_rr(text, RAX, R10)
+    let je_found1: int = x_jcc_ph(text, CC_E)
+    x_inc_r(text, R8)
+    x_jmp_to(text, lp1)
+
+    // Emettre token [tok_start .. pos) puis avancer pos += 1
+    x_patch_here(text, jmp_emit_tok)
+    x_patch_here(text, je_found1)
+    x_mov_rm(text, R11, RBP, -72) // tok_start
+    x_mov_rr(text, RSI, R8)
+    x_sub_rr(text, RSI, R11)      // tok_len = pos - tok_start
+    x_mov_mr(text, RBP, -80, R8)  // save pos
+    x_lea_rm(text, RCX, RSI, 17)
+    x_call_rel32(text, sa - (text.len + 5))
+    x_mov_mi32(text, RAX, 0, 0)
+    x_mov_mr(text, RAX, 8, RSI)
+    x_add_ri(text, RAX, 16)
+    x_mov_rr(text, RDI, RAX)
+    x_mov_rr(text, RDX, RAX)      // save tok_ptr
+    x_mov_rm(text, R11, RBP, -72)
+    x_mov_rr(text, RCX, RSI)
+    x_lea_rm_idx(text, RSI, RBX, R11, 0, 0)
+    x_rep_movsb(text)
+    x_mov_m8i(text, RDI, 0, 0)
+    x_mov_rm(text, RCX, RBP, -64) // lst
+    x_call_rel32(text, la - (text.len + 5))
+    x_mov_rm(text, R8, RBP, -80)
+    x_inc_r(text, R8)             // pos = sep_pos + 1
+    x_mov_mr(text, RBP, -72, R8)  // tok_start = pos
+    x_jmp_to(text, lp_find)
+
+    // Dernier token [tok_start .. s_len)
+    x_patch_here(text, jge_eof)
+    x_mov_rm(text, R11, RBP, -72)
+    x_mov_rr(text, RSI, R14)
+    x_sub_rr(text, RSI, R11)
+    x_lea_rm(text, RCX, RSI, 17)
+    x_call_rel32(text, sa - (text.len + 5))
+    x_mov_mi32(text, RAX, 0, 0)
+    x_mov_mr(text, RAX, 8, RSI)
+    x_add_ri(text, RAX, 16)
+    x_mov_rr(text, RDI, RAX)
+    x_mov_rr(text, RDX, RAX)
+    x_mov_rm(text, R11, RBP, -72)
+    x_mov_rr(text, RCX, RSI)
+    x_lea_rm_idx(text, RSI, RBX, R11, 0, 0)
+    x_rep_movsb(text)
+    x_mov_m8i(text, RDI, 0, 0)
+    x_mov_rm(text, RCX, RBP, -64)
+    x_call_rel32(text, la - (text.len + 5))
+
+    x_mov_rm(text, RAX, RBP, -64)
+    x_lea_rm(text, RSP, RBP, -32)
+    x_pop(text, R14)
+    x_pop(text, RDI)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, fn_start, text.len, pr, 80, true, [[p_b, RBX], [p_s, RSI], [p_d, RDI], [p_14, R14]])
+    return fn_start
+
+// ===================================================================
+// 6. SWISSTABLE SIMD SSE2 DICT[str, i64] (16 slots/instruction !)
+//    Struct (40o Slab 48o): [0]=ctrl, [8]=slots, [16]=mask, [24]=len, [32]=growth_left
+//    Ctrl bytes : 0x00=EMPTY, 0x01=DELETED, 0x80..0xFF=FULL (H2=(h>>25)|0x80)
+// ===================================================================
+
+fn v3_emit_rt_dict(text: ByteBuf, iat_patches, pdata_entries, rt_table) -> int:
+    let sa: int = rt_table["v3_slab_alloc"]
+    let sh: int = rt_table["v3_str_hash"]
+    let seq: int = rt_table["v3_str_eq"]
+
+    // --- v3_dict_new() -> rax = dict (init cap = 32) ---
+    let f_new: int = text.len
+    rt_table["v3_dict_new"] = f_new
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_nb: int = text.len - f_new
+    x_sub_ri(text, RSP, 40)
+    let pr_n: int = text.len - f_new
+    x_mov_ri64(text, RCX, 48)
+    x_call_rel32(text, sa - (text.len + 5))
+    x_mov_rr(text, RBX, RAX)
+    // ctrl = HeapAlloc(HEAP_ZERO_MEMORY, 32 + 16)
+    x_mov_rr(text, RCX, R13)
+    x_mov_ri64(text, RDX, 8)
+    x_mov_ri64(text, R8, 48)
+    v3_call_iat(text, iat_patches, "iat_heapalloc")
+    x_mov_mr(text, RBX, 0, RAX)
+    // slots = HeapAlloc(0, 32 * 16 = 512)
+    x_mov_rr(text, RCX, R13)
+    x_xor_r32r32(text, RDX, RDX)
+    x_mov_ri64(text, R8, 512)
+    v3_call_iat(text, iat_patches, "iat_heapalloc")
+    x_mov_mr(text, RBX, 8, RAX)
+    x_mov_mi32(text, RBX, 16, 31)  // mask = 31
+    x_mov_mi32(text, RBX, 24, 0)   // len = 0
+    x_mov_mi32(text, RBX, 32, 28)  // growth_left = 28 (87.5%)
+    x_mov_rr(text, RAX, RBX)
+    x_lea_rm(text, RSP, RBP, -8)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, f_new, text.len, pr_n, 40, true, [[p_nb, RBX]])
+
+    // --- v3_dict_get(rcx = d, rdx = key) -> rax = val (0 si absent) ---
+    let f_get: int = text.len
+    rt_table["v3_dict_get"] = f_get
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_gb: int = text.len - f_get
+    x_push(text, RSI)
+    let p_gs: int = text.len - f_get
+    x_push(text, RDI)
+    let p_gd: int = text.len - f_get
+    x_push(text, R14)
+    let p_g14: int = text.len - f_get
+    x_sub_ri(text, RSP, 64) // shadow(32) + locals[rbp-40..-64](32) -> 96 aligned!
+    let pr_g: int = text.len - f_get
+
+    x_mov_rm(text, RBX, RCX, 0)   // ctrl
+    x_mov_rm(text, RAX, RCX, 8)
+    x_mov_mr(text, RBP, -40, RAX) // slots
+    x_mov_rm(text, R14, RCX, 16)  // mask
+    x_mov_mr(text, RBP, -48, R14)
+    x_mov_mr(text, RBP, -56, RDX) // key
+
+    // 1) h = [key - 16] (1 load si cache !)
+    x_mov_rm(text, RAX, RDX, -16)
+    x_test_rr(text, RAX, RAX)
+    let jnz_gh: int = x_jcc_ph(text, CC_NE)
+    x_mov_rr(text, RCX, RDX)
+    x_call_rel32(text, sh - (text.len + 5))
+    x_patch_here(text, jnz_gh)
+
+    // 2) h2 = ((h >> 25) & 127) | 128 -> broadcast 16x dans XMM2 ; XMM3 = 0 (EMPTY)
+    x_mov_rr(text, R8, RAX)
+    x_shr_ri(text, R8, 25)
+    x_or_ri(text, R8, 128)
+    x_movq_xr(text, XMM2, R8)
+    x_punpcklbw_rr(text, XMM2, XMM2)
+    x_punpcklwd_rr(text, XMM2, XMM2)
+    x_pshufd_rri(text, XMM2, XMM2, 0)
+    x_pxor_rr(text, XMM3, XMM3)
+
+    // 3) Sonde par groupes de 16 slots : idx = h & mask
+    x_mov_rr(text, RSI, RAX)
+    x_and_rr(text, RSI, R14)
+    let lp_gp: int = text.len
+    x_movdqu_xm_idx(text, XMM0, RBX, RSI, 0, 0)
+    x_movdqa_rr(text, XMM1, XMM0)
+    x_pcmpeqb_rr(text, XMM1, XMM2)
+    x_pmovmskb_rx(text, RDI, XMM1) // bitmask H2 matches!
+    x_test_rr(text, RDI, RDI)
+    let jz_gempty: int = x_jcc_ph(text, CC_E)
+
+    // Tester les candidats H2
+    let lp_gm: int = text.len
+    x_bsf_rr(text, RAX, RDI)
+    x_lea_rm_idx(text, R8, RSI, RAX, 0, 0)
+    x_and_rr(text, R8, R14)         // slot_idx = (idx + bit) & mask
+    x_shl_ri(text, R8, 4)           // * 16
+    x_mov_rm(text, R9, RBP, -40)    // slots
+    x_mov_rm_idx(text, RCX, R9, R8, 0, 0) // slot.key
+    x_mov_rm(text, RDX, RBP, -56)         // key
+    x_cmp_rr(text, RCX, RDX)
+    let je_gfound: int = x_jcc_ph(text, CC_E)
+    // Sauver R8 (slot_off) sur pile avant appel str_eq
+    x_mov_mr(text, RBP, -64, R8)
+    x_call_rel32(text, seq - (text.len + 5))
+    x_test_rr(text, RAX, RAX)
+    let jnz_gfound2: int = x_jcc_ph(text, CC_NE)
+    // Effacer bit bas de RDI
+    x_lea_rm(text, RAX, RDI, -1)
+    x_and_rr(text, RDI, RAX)
+    x_test_rr(text, RDI, RDI)
+    x_jcc_to(text, CC_NE, lp_gm)
+    // Recharger XMM0 (str_eq a utilise XMM0/XMM1) pour check EMPTY
+    x_movdqu_xm_idx(text, XMM0, RBX, RSI, 0, 0)
+
+    x_patch_here(text, jz_gempty)
+    x_pcmpeqb_rr(text, XMM0, XMM3)
+    x_pmovmskb_rx(text, RAX, XMM0)
+    x_test_rr(text, RAX, RAX)
+    let jnz_gmiss: int = x_jcc_ph(text, CC_NE)
+    x_add_ri(text, RSI, 16)
+    x_and_rr(text, RSI, R14)
+    x_jmp_to(text, lp_gp)
+
+    x_patch_here(text, jnz_gfound2)
+    x_mov_rm(text, R8, RBP, -64)
+    x_patch_here(text, je_gfound)
+    x_mov_rm(text, R9, RBP, -40)
+    x_mov_rm_idx(text, RAX, R9, R8, 0, 8) // slot.val !
+    let jmp_gret: int = x_jmp_ph(text)
+
+    x_patch_here(text, jnz_gmiss)
+    x_xor_r32r32(text, RAX, RAX)
+
+    x_patch_here(text, jmp_gret)
+    x_lea_rm(text, RSP, RBP, -32)
+    x_pop(text, R14)
+    x_pop(text, RDI)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, f_get, text.len, pr_g, 64, true, [[p_gb, RBX], [p_gs, RSI], [p_gd, RDI], [p_g14, R14]])
+
+    // --- v3_dict_set(rcx = d, rdx = key, r8 = val) (avec rehash 87.5% auto!) ---
+    let f_set: int = text.len
+    rt_table["v3_dict_set"] = f_set
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_sb: int = text.len - f_set
+    x_push(text, RSI)
+    let p_ss: int = text.len - f_set
+    x_push(text, RDI)
+    let p_sd: int = text.len - f_set
+    x_push(text, R14)
+    let p_s14: int = text.len - f_set
+    x_sub_ri(text, RSP, 80) // shadow(32) + locals[rbp-40..-80](48) -> 112 aligned!
+    let pr_s: int = text.len - f_set
+
+    x_mov_mr(text, RBP, -40, RCX)
+    x_mov_mr(text, RBP, -48, RDX)
+    x_mov_mr(text, RBP, -56, R8)
+
+    // Rehash si growth_left == 0 !
+    x_mov_rm(text, RAX, RCX, 32)
+    x_test_rr(text, RAX, RAX)
+    let jnz_no_rh: int = x_jcc_ph(text, CC_NE)
+    let call_rh: int = x_call_rel32(text, 0) // patched vers v3_dict_rehash!
+    x_patch_here(text, jnz_no_rh)
+
+    x_mov_rm(text, RCX, RBP, -40)
+    x_mov_rm(text, RDX, RBP, -48)
+    x_mov_rm(text, RBX, RCX, 0)   // ctrl
+    x_mov_rm(text, R14, RCX, 16)  // mask
+
+    x_mov_rm(text, RAX, RDX, -16)
+    x_test_rr(text, RAX, RAX)
+    let jnz_sh: int = x_jcc_ph(text, CC_NE)
+    x_mov_rr(text, RCX, RDX)
+    x_call_rel32(text, sh - (text.len + 5))
+    x_patch_here(text, jnz_sh)
+
+    x_mov_rr(text, R8, RAX)
+    x_shr_ri(text, R8, 25)
+    x_or_ri(text, R8, 128)
+    x_mov_mr(text, RBP, -64, R8)
+    x_movq_xr(text, XMM2, R8)
+    x_punpcklbw_rr(text, XMM2, XMM2)
+    x_punpcklwd_rr(text, XMM2, XMM2)
+    x_pshufd_rri(text, XMM2, XMM2, 0)
+    x_pxor_rr(text, XMM3, XMM3)
+
+    x_mov_ri64(text, R9, -1)
+    x_mov_mr(text, RBP, -72, R9) // first_del = -1
+    x_mov_rr(text, RSI, RAX)
+    x_and_rr(text, RSI, R14)
+
+    let lp_sp: int = text.len
+    x_movdqu_xm_idx(text, XMM0, RBX, RSI, 0, 0)
+    x_movdqa_rr(text, XMM1, XMM0)
+    x_pcmpeqb_rr(text, XMM1, XMM2)
+    x_pmovmskb_rx(text, RDI, XMM1)
+    x_test_rr(text, RDI, RDI)
+    let jz_sempty: int = x_jcc_ph(text, CC_E)
+
+    let lp_sm: int = text.len
+    x_bsf_rr(text, RAX, RDI)
+    x_lea_rm_idx(text, R8, RSI, RAX, 0, 0)
+    x_and_rr(text, R8, R14)
+    x_shl_ri(text, R8, 4)
+    x_mov_rm(text, R9, RBP, -40)
+    x_mov_rm(text, R9, R9, 8) // slots
+    x_mov_rm_idx(text, RCX, R9, R8, 0, 0)
+    x_mov_rm(text, RDX, RBP, -48)
+    x_cmp_rr(text, RCX, RDX)
+    let je_supd: int = x_jcc_ph(text, CC_E)
+    x_mov_mr(text, RBP, -80, R8)
+    x_call_rel32(text, seq - (text.len + 5))
+    x_test_rr(text, RAX, RAX)
+    let jnz_supd2: int = x_jcc_ph(text, CC_NE)
+    x_lea_rm(text, RAX, RDI, -1)
+    x_and_rr(text, RDI, RAX)
+    x_test_rr(text, RDI, RDI)
+    x_jcc_to(text, CC_NE, lp_sm)
+    x_movdqu_xm_idx(text, XMM0, RBX, RSI, 0, 0)
+
+    x_patch_here(text, jz_sempty)
+    // Chercher EMPTY (0x00)
+    x_pcmpeqb_rr(text, XMM0, XMM3)
+    x_pmovmskb_rx(text, RAX, XMM0)
+    x_test_rr(text, RAX, RAX)
+    let jnz_sins: int = x_jcc_ph(text, CC_NE)
+    x_add_ri(text, RSI, 16)
+    x_and_rr(text, RSI, R14)
+    x_jmp_to(text, lp_sp)
+
+    // Update existant
+    x_patch_here(text, jnz_supd2)
+    x_mov_rm(text, R8, RBP, -80)
+    x_patch_here(text, je_supd)
+    x_mov_rm(text, R9, RBP, -40)
+    x_mov_rm(text, R9, R9, 8)
+    x_mov_rm(text, RAX, RBP, -56)
+    x_mov_mr_idx(text, R9, R8, 0, 8, RAX)
+    let jmp_sret1: int = x_jmp_ph(text)
+
+    // Inserer dans slot EMPTY = (rsi + bsf(rax)) & mask
+    x_patch_here(text, jnz_sins)
+    x_bsf_rr(text, RDX, RAX)
+    x_lea_rm_idx(text, R8, RSI, RDX, 0, 0)
+    x_and_rr(text, R8, R14) // slot_idx
+    x_mov_rm(text, R9, RBP, -64) // h2
+    x_mov_mb_idx(text, RBX, R8, 0, 0, R9)
+    // Miroir si slot_idx < 16 : ctrl[cap + slot_idx] = h2
+    x_cmp_ri(text, R8, 16)
+    let jae_nomir: int = x_jcc_ph(text, CC_AE)
+    x_lea_rm_idx(text, R10, R8, R14, 0, 1) // slot_idx + mask + 1 = slot_idx + cap
+    x_mov_mb_idx(text, RBX, R10, 0, 0, R9)
+    x_patch_here(text, jae_nomir)
+
+    x_mov_rm(text, RCX, RBP, -40) // d
+    x_mov_rm(text, R10, RCX, 8)   // slots
+    x_shl_ri(text, R8, 4)
+    x_mov_rm(text, RAX, RBP, -48) // key
+    x_mov_mr_idx(text, R10, R8, 0, 0, RAX)
+    x_mov_rm(text, RAX, RBP, -56) // val
+    x_mov_mr_idx(text, R10, R8, 0, 8, RAX)
+    // len += 1, growth_left -= 1
+    x_mov_rm(text, RAX, RCX, 24)
+    x_inc_r(text, RAX)
+    x_mov_mr(text, RCX, 24, RAX)
+    x_mov_rm(text, RAX, RCX, 32)
+    x_dec_r(text, RAX)
+    x_mov_mr(text, RCX, 32, RAX)
+
+    x_patch_here(text, jmp_sret1)
+    x_lea_rm(text, RSP, RBP, -32)
+    x_pop(text, R14)
+    x_pop(text, RDI)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, f_set, text.len, pr_s, 80, true, [[p_sb, RBX], [p_ss, RSI], [p_sd, RDI], [p_s14, R14]])
+
+    // --- v3_dict_rehash(rcx = d) ---
+    let f_rh: int = text.len
+    bb_patch_u32(text, call_rh + 1, f_rh - (call_rh + 5))
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_rb: int = text.len - f_rh
+    x_push(text, RSI)
+    let p_rs: int = text.len - f_rh
+    x_push(text, RDI)
+    let p_rd: int = text.len - f_rh
+    x_push(text, R14)
+    let p_r14: int = text.len - f_rh
+    x_sub_ri(text, RSP, 64) // shadow(32) + locals[rbp-40..-56] -> 96 aligned!
+    let pr_r: int = text.len - f_rh
+
+    x_mov_rr(text, RBX, RCX) // d
+    x_mov_rm(text, RAX, RBX, 0)
+    x_mov_mr(text, RBP, -40, RAX)
+    x_mov_rm(text, RAX, RBX, 8)
+    x_mov_mr(text, RBP, -48, RAX)
+    x_mov_rm(text, R14, RBX, 16)
+    x_inc_r(text, R14)            // old_cap
+    x_mov_mr(text, RBP, -56, R14)
+    x_mov_rr(text, RSI, R14)
+    x_add_rr(text, RSI, RSI)      // new_cap = old_cap * 2
+
+    // Allouer new_ctrl (new_cap + 16, zeroed) & new_slots (new_cap * 16)
+    x_mov_rr(text, RCX, R13)
+    x_mov_ri64(text, RDX, 8)
+    x_lea_rm(text, R8, RSI, 16)
+    v3_call_iat(text, iat_patches, "iat_heapalloc")
+    x_mov_mr(text, RBX, 0, RAX)
+
+    x_mov_rr(text, RCX, R13)
+    x_xor_r32r32(text, RDX, RDX)
+    x_mov_rr(text, R8, RSI)
+    x_shl_ri(text, R8, 4)
+    v3_call_iat(text, iat_patches, "iat_heapalloc")
+    x_mov_mr(text, RBX, 8, RAX)
+
+    x_lea_rm(text, RAX, RSI, -1)
+    x_mov_mr(text, RBX, 16, RAX) // new mask
+    x_mov_mi32(text, RBX, 24, 0) // len = 0
+    // growth_left = (new_cap * 7) >> 3
+    x_imul_rri(text, RAX, RSI, 7)
+    x_shr_ri(text, RAX, 3)
+    x_mov_mr(text, RBX, 32, RAX)
+
+    // Reinserer toutes les entrees FULL (old_ctrl[i] >= 128)
+    x_xor_r32r32(text, RDI, RDI)
+    let lp_rh: int = text.len
+    x_cmp_rr(text, RDI, R14)
+    let jge_rhd: int = x_jcc_ph(text, CC_GE)
+    x_mov_rm(text, R8, RBP, -40)
+    x_movzx_mb_idx(text, RAX, R8, RDI, 0, 0)
+    x_cmp_ri(text, RAX, 128)
+    let jb_rhn: int = x_jcc_ph(text, CC_B)
+    x_mov_rm(text, R9, RBP, -48)
+    x_mov_rr(text, R10, RDI)
+    x_shl_ri(text, R10, 4)
+    x_mov_rm_idx(text, RDX, R9, R10, 0, 0) // key
+    x_mov_rm_idx(text, R8, R9, R10, 0, 8)  // val
+    x_mov_rr(text, RCX, RBX)               // d
+    x_call_rel32(text, f_set - (text.len + 5))
+    x_patch_here(text, jb_rhn)
+    x_inc_r(text, RDI)
+    x_jmp_to(text, lp_rh)
+    x_patch_here(text, jge_rhd)
+
+    // Liberer old_ctrl & old_slots
+    x_mov_rr(text, RCX, R13)
+    x_xor_r32r32(text, RDX, RDX)
+    x_mov_rm(text, R8, RBP, -40)
+    v3_call_iat(text, iat_patches, "iat_heapfree")
+    x_mov_rr(text, RCX, R13)
+    x_xor_r32r32(text, RDX, RDX)
+    x_mov_rm(text, R8, RBP, -48)
+    v3_call_iat(text, iat_patches, "iat_heapfree")
+
+    x_lea_rm(text, RSP, RBP, -32)
+    x_pop(text, R14)
+    x_pop(text, RDI)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, f_rh, text.len, pr_r, 64, true, [[p_rb, RBX], [p_rs, RSI], [p_rd, RDI], [p_r14, R14]])
+
+    // --- v3_dict_remove(rcx = d, rdx = key) ---
+    let f_rem: int = text.len
+    rt_table["v3_dict_remove"] = f_rem
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_db: int = text.len - f_rem
+    x_push(text, RSI)
+    let p_ds: int = text.len - f_rem
+    x_push(text, RDI)
+    let p_dd: int = text.len - f_rem
+    x_push(text, R14)
+    let p_d14: int = text.len - f_rem
+    x_sub_ri(text, RSP, 64) // shadow(32) + locals[rbp-40..-56] -> 96 aligned!
+    let pr_d: int = text.len - f_rem
+
+    x_mov_mr(text, RBP, -40, RCX)
+    x_mov_mr(text, RBP, -48, RDX)
+    x_mov_rm(text, RBX, RCX, 0)
+    x_mov_rm(text, R14, RCX, 16)
+
+    x_mov_rm(text, RAX, RDX, -16)
+    x_test_rr(text, RAX, RAX)
+    let jnz_dh: int = x_jcc_ph(text, CC_NE)
+    x_mov_rr(text, RCX, RDX)
+    x_call_rel32(text, sh - (text.len + 5))
+    x_patch_here(text, jnz_dh)
+
+    x_mov_rr(text, R8, RAX)
+    x_shr_ri(text, R8, 25)
+    x_or_ri(text, R8, 128)
+    x_movq_xr(text, XMM2, R8)
+    x_punpcklbw_rr(text, XMM2, XMM2)
+    x_punpcklwd_rr(text, XMM2, XMM2)
+    x_pshufd_rri(text, XMM2, XMM2, 0)
+    x_pxor_rr(text, XMM3, XMM3)
+
+    x_mov_rr(text, RSI, RAX)
+    x_and_rr(text, RSI, R14)
+    let lp_dp: int = text.len
+    x_movdqu_xm_idx(text, XMM0, RBX, RSI, 0, 0)
+    x_movdqa_rr(text, XMM1, XMM0)
+    x_pcmpeqb_rr(text, XMM1, XMM2)
+    x_pmovmskb_rx(text, RDI, XMM1)
+    x_test_rr(text, RDI, RDI)
+    let jz_dempty: int = x_jcc_ph(text, CC_E)
+
+    let lp_dm: int = text.len
+    x_bsf_rr(text, RAX, RDI)
+    x_lea_rm_idx(text, R8, RSI, RAX, 0, 0)
+    x_and_rr(text, R8, R14) // slot_idx
+    x_mov_mr(text, RBP, -56, R8)
+    x_shl_ri(text, R8, 4)
+    x_mov_rm(text, R9, RBP, -40)
+    x_mov_rm(text, R9, R9, 8)
+    x_mov_rm_idx(text, RCX, R9, R8, 0, 0)
+    x_mov_rm(text, RDX, RBP, -48)
+    x_cmp_rr(text, RCX, RDX)
+    let je_dfound: int = x_jcc_ph(text, CC_E)
+    x_call_rel32(text, seq - (text.len + 5))
+    x_test_rr(text, RAX, RAX)
+    let jnz_dfound2: int = x_jcc_ph(text, CC_NE)
+    x_lea_rm(text, RAX, RDI, -1)
+    x_and_rr(text, RDI, RAX)
+    x_test_rr(text, RDI, RDI)
+    x_jcc_to(text, CC_NE, lp_dm)
+    x_movdqu_xm_idx(text, XMM0, RBX, RSI, 0, 0)
+
+    x_patch_here(text, jz_dempty)
+    x_pcmpeqb_rr(text, XMM0, XMM3)
+    x_pmovmskb_rx(text, RAX, XMM0)
+    x_test_rr(text, RAX, RAX)
+    let jnz_ddone: int = x_jcc_ph(text, CC_NE)
+    x_add_ri(text, RSI, 16)
+    x_and_rr(text, RSI, R14)
+    x_jmp_to(text, lp_dp)
+
+    x_patch_here(text, je_dfound)
+    x_patch_here(text, jnz_dfound2)
+    x_mov_rm(text, R8, RBP, -56)
+    x_mov_ri64(text, R9, 1) // DELETED tombstone
+    x_mov_mb_idx(text, RBX, R8, 0, 0, R9)
+    x_cmp_ri(text, R8, 16)
+    let jae_dnomir: int = x_jcc_ph(text, CC_AE)
+    x_lea_rm_idx(text, R10, R8, R14, 0, 1)
+    x_mov_mb_idx(text, RBX, R10, 0, 0, R9)
+    x_patch_here(text, jae_dnomir)
+    x_mov_rm(text, RCX, RBP, -40)
+    x_mov_rm(text, RAX, RCX, 24)
+    x_dec_r(text, RAX)
+    x_mov_mr(text, RCX, 24, RAX)
+
+    x_patch_here(text, jnz_ddone)
+    x_lea_rm(text, RSP, RBP, -32)
+    x_pop(text, R14)
+    x_pop(text, RDI)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, f_rem, text.len, pr_d, 64, true, [[p_db, RBX], [p_ds, RSI], [p_dd, RDI], [p_d14, R14]])
+    return f_new
+
+// ===================================================================
+// 7. CLI `args` (GetCommandLineA -> List[str] dans [R15+80]) & FILE I/O
+// ===================================================================
+
+fn v3_emit_rt_init_args(text: ByteBuf, iat_patches, pdata_entries, rt_table) -> int:
+    let fn_start: int = text.len
+    rt_table["v3_init_args"] = fn_start
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_b: int = text.len - fn_start
+    x_push(text, RSI)
+    let p_s: int = text.len - fn_start
+    x_push(text, RDI)
+    let p_d: int = text.len - fn_start
+    x_push(text, R14)
+    let p_14: int = text.len - fn_start
+    x_sub_ri(text, RSP, 64) // shadow(32) + locals[rbp-40..-48] -> 96 aligned!
+    let pr: int = text.len - fn_start
+
+    x_mov_ri64(text, RCX, 16)
+    let ln: int = rt_table["v3_list_new"]
+    x_call_rel32(text, ln - (text.len + 5))
+    x_mov_mr(text, RBP, -40, RAX)
+    x_mov_mr(text, R15, 80, RAX)
+
+    v3_call_iat(text, iat_patches, "iat_getcmdline")
+    x_mov_rr(text, RBX, RAX) // p
+
+    let sa: int = rt_table["v3_slab_alloc"]
+    let la: int = rt_table["v3_list_add"]
+
+    let lp_arg: int = text.len
+    // Sauter espaces / tabs
+    let lp_sp: int = text.len
+    x_movzx_rmb(text, RAX, RBX, 0)
+    x_test_rr(text, RAX, RAX)
+    let jz_done: int = x_jcc_ph(text, CC_E)
+    x_cmp_ri(text, RAX, 32)
+    let je_sk1: int = x_jcc_ph(text, CC_E)
+    x_cmp_ri(text, RAX, 9)
+    let jne_tok: int = x_jcc_ph(text, CC_NE)
+    x_patch_here(text, je_sk1)
+    x_inc_r(text, RBX)
+    x_jmp_to(text, lp_sp)
+
+    x_patch_here(text, jne_tok)
+    x_xor_r32r32(text, R14, R14) // in_quote = 0
+    x_cmp_ri(text, RAX, 34)
+    let jne_nq: int = x_jcc_ph(text, CC_NE)
+    x_mov_ri64(text, R14, 1)
+    x_inc_r(text, RBX)
+    x_patch_here(text, jne_nq)
+    x_mov_rr(text, RSI, RBX) // tok_start
+
+    let lp_end: int = text.len
+    x_movzx_rmb(text, RAX, RBX, 0)
+    x_test_rr(text, RAX, RAX)
+    let jz_tok_end: int = x_jcc_ph(text, CC_E)
+    x_test_rr(text, R14, R14)
+    let jz_unq: int = x_jcc_ph(text, CC_E)
+    x_cmp_ri(text, RAX, 34)
+    let je_qend: int = x_jcc_ph(text, CC_E)
+    x_inc_r(text, RBX)
+    x_jmp_to(text, lp_end)
+    x_patch_here(text, jz_unq)
+    x_cmp_ri(text, RAX, 32)
+    let je_uend: int = x_jcc_ph(text, CC_E)
+    x_cmp_ri(text, RAX, 9)
+    let je_uend2: int = x_jcc_ph(text, CC_E)
+    x_inc_r(text, RBX)
+    x_jmp_to(text, lp_end)
+
+    x_patch_here(text, jz_tok_end)
+    x_patch_here(text, je_qend)
+    x_patch_here(text, je_uend)
+    x_patch_here(text, je_uend2)
+    x_mov_rr(text, R8, RBX)
+    x_sub_rr(text, R8, RSI) // tok_len
+    x_cmp_ri(text, RAX, 34)
+    let jne_noinc: int = x_jcc_ph(text, CC_NE)
+    x_inc_r(text, RBX)
+    x_patch_here(text, jne_noinc)
+
+    // Allouer V3Str (16 + tok_len + 1)
+    x_mov_mr(text, RBP, -48, R8)
+    x_lea_rm(text, RCX, R8, 17)
+    x_call_rel32(text, sa - (text.len + 5))
+    x_mov_rm(text, R8, RBP, -48)
+    x_mov_mi32(text, RAX, 0, 0)
+    x_mov_mr(text, RAX, 8, R8)
+    x_add_ri(text, RAX, 16)
+    x_mov_rr(text, RDI, RAX)
+    x_mov_rr(text, RDX, RAX) // tok ptr
+    x_mov_rr(text, RCX, R8)
+    x_rep_movsb(text)
+    x_mov_m8i(text, RDI, 0, 0)
+    x_mov_rm(text, RCX, RBP, -40)
+    x_call_rel32(text, la - (text.len + 5))
+    x_jmp_to(text, lp_arg)
+
+    x_patch_here(text, jz_done)
+    x_lea_rm(text, RSP, RBP, -32)
+    x_pop(text, R14)
+    x_pop(text, RDI)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, fn_start, text.len, pr, 64, true, [[p_b, RBX], [p_s, RSI], [p_d, RDI], [p_14, R14]])
+    return fn_start
+
+// File I/O binaire Win32 direct (0 copie intermediaire !)
+fn v3_emit_rt_file_io(text: ByteBuf, iat_patches, pdata_entries, rt_table) -> int:
+    // v3_file_write_bytes(rcx = path, rdx = buf) -> rax = bytes_written
+    let f_w: int = text.len
+    rt_table["v3_file_write_bytes"] = f_w
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_wb: int = text.len - f_w
+    x_push(text, RSI)
+    let p_ws: int = text.len - f_w
+    x_sub_ri(text, RSP, 80) // shadow(32) + args 5..7(24) + written(8) -> aligned
+    let pr_w: int = text.len - f_w
+
+    x_mov_rr(text, RBX, RDX) // buf
+    // CreateFileA(path, GENERIC_WRITE=0x40000000, 0, 0, CREATE_ALWAYS=2, FILE_ATTRIBUTE_NORMAL=128, 0)
+    x_mov_ri64(text, RDX, 1073741824)
+    x_xor_r32r32(text, R8, R8)
+    x_xor_r32r32(text, R9, R9)
+    x_mov_mi32(text, RSP, 32, 2)
+    x_mov_mi32(text, RSP, 40, 128)
+    x_mov_mi32(text, RSP, 48, 0)
+    v3_call_iat(text, iat_patches, "iat_createfile")
+    x_mov_rr(text, RSI, RAX) // hFile
+    x_cmp_ri(text, RSI, -1)
+    let je_werr: int = x_jcc_ph(text, CC_E)
+    // WriteFile(hFile, buf, [buf-8], &written, 0)
+    x_mov_rr(text, RCX, RSI)
+    x_mov_rr(text, RDX, RBX)
+    x_mov_rm(text, R8, RBX, -8)
+    x_lea_rm(text, R9, RSP, 64)
+    x_mov_mi32(text, RSP, 32, 0)
+    v3_call_iat(text, iat_patches, "iat_write")
+    x_mov_rr(text, RCX, RSI)
+    v3_call_iat(text, iat_patches, "iat_closehandle")
+    x_mov_r32m(text, RAX, RSP, 64)
+    let jmp_wd: int = x_jmp_ph(text)
+    x_patch_here(text, je_werr)
+    x_xor_r32r32(text, RAX, RAX)
+    x_patch_here(text, jmp_wd)
+    x_lea_rm(text, RSP, RBP, -16)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, f_w, text.len, pr_w, 80, true, [[p_wb, RBX], [p_ws, RSI]])
+
+    // v3_file_read_bytes(rcx = path) -> rax = bytes buffer
+    let f_r: int = text.len
+    rt_table["v3_file_read_bytes"] = f_r
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_rb: int = text.len - f_r
+    x_push(text, RSI)
+    let p_rs: int = text.len - f_r
+    x_push(text, RDI)
+    let p_rd: int = text.len - f_r
+    x_sub_ri(text, RSP, 88) // 3 pushes(24) + 88 = 112 -> 16B aligned!
+    let pr_r: int = text.len - f_r
+
+    // CreateFileA(path, GENERIC_READ=0x80000000, FILE_SHARE_READ=1, 0, OPEN_EXISTING=3, 128, 0)
+    x_mov_ri64(text, RDX, 2147483648)
+    x_mov_ri64(text, R8, 1)
+    x_xor_r32r32(text, R9, R9)
+    x_mov_mi32(text, RSP, 32, 3)
+    x_mov_mi32(text, RSP, 40, 128)
+    x_mov_mi32(text, RSP, 48, 0)
+    v3_call_iat(text, iat_patches, "iat_createfile")
+    x_mov_rr(text, RSI, RAX)
+    x_cmp_ri(text, RSI, -1)
+    let je_rerr: int = x_jcc_ph(text, CC_E)
+    // GetFileSize(hFile, 0)
+    x_mov_rr(text, RCX, RSI)
+    x_xor_r32r32(text, RDX, RDX)
+    v3_call_iat(text, iat_patches, "iat_getfilesize")
+    x_mov_rr(text, RDI, RAX) // sz (32-bit zero-extended in RAX)
+    // Allouer bytes(sz) direct (sans zero-fill pour ReadFile -> 2x plus rapide !)
+    x_lea_rm(text, R8, RDI, 16)
+    x_xor_r32r32(text, RDX, RDX)
+    x_mov_rr(text, RCX, R13)
+    v3_call_iat(text, iat_patches, "iat_heapalloc")
+    x_mov_mr(text, RAX, 8, RDI)
+    x_add_ri(text, RAX, 16)
+    x_mov_rr(text, RBX, RAX) // buf
+    // ReadFile(hFile, buf, sz, &rd, 0)
+    x_mov_rr(text, RCX, RSI)
+    x_mov_rr(text, RDX, RBX)
+    x_mov_rr(text, R8, RDI)
+    x_lea_rm(text, R9, RSP, 64)
+    x_mov_mi32(text, RSP, 32, 0)
+    v3_call_iat(text, iat_patches, "iat_readfile")
+    x_mov_rr(text, RCX, RSI)
+    v3_call_iat(text, iat_patches, "iat_closehandle")
+    x_mov_rr(text, RAX, RBX)
+    let jmp_rd: int = x_jmp_ph(text)
+    x_patch_here(text, je_rerr)
+    x_xor_r32r32(text, RCX, RCX)
+    x_mov_ri64(text, RDX, 1)
+    let bn: int = rt_table["v3_buf_new"]
+    x_call_rel32(text, bn - (text.len + 5))
+    x_patch_here(text, jmp_rd)
+    x_lea_rm(text, RSP, RBP, -24)
+    x_pop(text, RDI)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, f_r, text.len, pr_r, 88, true, [[p_rb, RBX], [p_rs, RSI], [p_rd, RDI]])
+
+    // v3_file_remove(rcx = path) -> rax = 0/1
+    let f_rm: int = text.len
+    rt_table["v3_file_remove"] = f_rm
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_sub_ri(text, RSP, 32)
+    let pr_rm: int = text.len - f_rm
+    v3_call_iat(text, iat_patches, "iat_deletefile")
+    x_mov_rr(text, RSP, RBP)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, f_rm, text.len, pr_rm, 32, true, [])
+
+    // v3_file_exists(rcx = path) -> rax = 0/1
+    let f_ex: int = text.len
+    rt_table["v3_file_exists"] = f_ex
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_sub_ri(text, RSP, 32)
+    let pr_ex: int = text.len - f_ex
+    v3_call_iat(text, iat_patches, "iat_getfileattr")
+    x_mov_ri64(text, RDX, 4294967295) // INVALID_FILE_ATTRIBUTES (DWORD 0xFFFFFFFF)
+    x_cmp_rr(text, RAX, RDX)
+    x_setcc_al(text, CC_NE)
+    x_movzx_r_al(text, RAX)
+    x_mov_rr(text, RSP, RBP)
+    x_pop(text, RBP)
+    x_ret(text)
+    v3_add_pdata(pdata_entries, f_ex, text.len, pr_ex, 32, true, [])
+    return f_w

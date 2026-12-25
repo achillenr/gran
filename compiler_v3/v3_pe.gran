@@ -20,6 +20,7 @@ fn v3_pe_builtin_specs():
                 ["iat_qpf", "QueryPerformanceFrequency"],
                 ["iat_getheap", "GetProcessHeap"],
                 ["iat_heapalloc", "HeapAlloc"],
+                ["iat_heaprealloc", "HeapReAlloc"],
                 ["iat_heapfree", "HeapFree"],
                 ["iat_getcmdline", "GetCommandLineA"],
                 ["iat_createfile", "CreateFileA"],

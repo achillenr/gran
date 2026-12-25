@@ -756,6 +756,59 @@ fn x_mulpd_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 102, 89
 fn x_movddup_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 242, 18, dst, src)
 fn x_haddpd_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 102, 124, dst, src)
 fn x_pcmpeqb_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 102, 116, dst, src)
+fn x_pxor_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 102, 239, dst, src)
+fn x_movdqa_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 102, 111, dst, src)
+fn x_punpcklbw_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 102, 96, dst, src)
+fn x_punpcklwd_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 102, 97, dst, src)
+
+fn x_pshufd_rri(b: ByteBuf, dst: int, src: int, imm8: int) -> int:
+    x_sse_rr(b, 102, 112, dst, src)
+    bb_u8(b, imm8)
+    return 0
+
+fn x_movdqu_xm(b: ByteBuf, dst: int, base: int, disp: int) -> int:
+    bb_u8(b, 243)
+    x_rex_rb(b, 0, dst, base)
+    bb_u8(b, 15)
+    bb_u8(b, 111)
+    return x_mem(b, dst, base, disp)
+
+fn x_movdqu_mx(b: ByteBuf, base: int, disp: int, src: int) -> int:
+    bb_u8(b, 243)
+    x_rex_rb(b, 0, src, base)
+    bb_u8(b, 15)
+    bb_u8(b, 127)
+    return x_mem(b, src, base, disp)
+
+fn x_movdqu_xm_idx(b: ByteBuf, dst: int, base: int, idx: int, scale: int, disp: int) -> int:
+    bb_u8(b, 243)
+    x_rex_rxb(b, 0, dst, idx, base)
+    bb_u8(b, 15)
+    bb_u8(b, 111)
+    return x_idx(b, dst, base, idx, scale, disp)
+
+fn x_bsf_rr(b: ByteBuf, dst: int, src: int) -> int:
+    x_rex_rb(b, 0, dst, src)
+    bb_u8(b, 15)
+    bb_u8(b, 188)
+    bb_u8(b, x_modrm(3, dst, src))
+    return 0
+
+fn x_mov_r32m(b: ByteBuf, dst: int, base: int, disp: int) -> int:
+    x_rex_rb(b, 0, dst, base)
+    bb_u8(b, 139)
+    return x_mem(b, dst, base, disp)
+
+fn x_mov_mr32(b: ByteBuf, base: int, disp: int, src: int) -> int:
+    x_rex_rb(b, 0, src, base)
+    bb_u8(b, 137)
+    return x_mem(b, src, base, disp)
+
+fn x_movzx_rmb(b: ByteBuf, dst: int, base: int, disp: int) -> int:
+    x_rex_rb(b, 1, dst, base)
+    bb_u8(b, 15)
+    bb_u8(b, 182)
+    return x_mem(b, dst, base, disp)
 
 fn x_pmovmskb_rx(b: ByteBuf, dst: int, src: int) -> int:
     bb_u8(b, 102)
@@ -922,7 +975,7 @@ fn v3_linear_scan(f: V3IrFn) -> V3RegAlloc:
             if d >= 0: v3_mark_use(d, i, first_def, last_use)
             let ckind: int = aux >> 20
             let cid: int = aux & 1048575
-            if not (ckind == CALL_BUILTIN and (cid == BI_BUF_LEN or cid == BI_BUF_PTR)):
+            if not (ckind == CALL_BUILTIN and ir_is_inline_builtin(cid)):
                 call_positions[n_calls] = i
                 n_calls += 1
         elif op == IR_RET:
@@ -1139,6 +1192,58 @@ fn x_store_v_xm(b: ByteBuf, ra: V3RegAlloc, v: int, src: int, spill_base: int) -
     if l >= 0: return x_movsd_rr(b, l, src)
     return x_movsd_mx(b, RBP, -(spill_base + (-l)), src)
 
+// Chargement parallel-move cycle-safe de 1..3 args GP vers RCX, RDX, R8 (0 clobber!)
+fn v3_load_rt_gp(text: ByteBuf, ra: V3RegAlloc, f: V3IrFn, a: int, cnt: int, spill_base: int) -> int:
+    if cnt == 1:
+        x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
+        return 0
+    let dsts: i64[] = i64_buf(4)
+    dsts[0] = RCX
+    dsts[1] = RDX
+    dsts[2] = R8
+    let srcs: i64[] = i64_buf(4)
+    let done: i64[] = i64_buf(4)
+    let mut rem: int = 0
+    let mut i: int = 0
+    while i < cnt:
+        srcs[i] = ra.loc[f.call_args[a + i]]
+        if srcs[i] >= 0 and srcs[i] == dsts[i]: done[i] = 1
+        else:
+            done[i] = 0
+            rem += 1
+        i += 1
+    let mut g: int = 0
+    while rem > 0 and g < 8:
+        g += 1
+        let mut mv: int = 0
+        i = 0
+        while i < cnt:
+            if done[i] == 0:
+                let dr: int = dsts[i]
+                let mut blk: bool = false
+                let mut j: int = 0
+                while j < cnt:
+                    if j != i and done[j] == 0 and srcs[j] == dr:
+                        blk = true
+                        break
+                    j += 1
+                if not blk:
+                    if srcs[i] >= 0: x_mov_rr(text, dr, srcs[i])
+                    else: x_load_v_gp(text, ra, f.call_args[a + i], dr, spill_base)
+                    done[i] = 1
+                    rem -= 1
+                    mv = 1
+            i += 1
+        if mv == 0:
+            i = 0
+            while i < cnt:
+                if done[i] == 0 and srcs[i] >= 0:
+                    x_mov_rr(text, RAX, srcs[i])
+                    srcs[i] = RAX
+                    break
+                i += 1
+    return 0
+
 // --- Recursion Unrolling + Accumulator-TCO IPRA (fib_typed & fib_dyn$i64 -> ~6-8ms, < C -O2!) ---
 fn v3_try_emit_binary_rec_ipra(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, pdata_entries, mono_offs: i64[]) -> bool:
     if f.mono_id < 0 or f.param_count != 1 or f.ret_ty != TY_I64: return false
@@ -1282,7 +1387,7 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
             xi += 1
         prolog_sz = text.len - fn_start
 
-    // Init Win32 dans main : UTF-8 console, hStdOut (R12), hHeap (R13)
+    // Init Win32 dans main : UTF-8 console, hStdOut (R12), hHeap (R13), rt_ctx Slab/Args (R15)
     if is_main:
         x_mov_ri64(text, RCX, 65001)
         v3_call_iat(text, iat_patches, "iat_setconcp")
@@ -1291,6 +1396,15 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
         x_mov_rr(text, R12, RAX)
         v3_call_iat(text, iat_patches, "iat_getheap")
         x_mov_rr(text, R13, RAX)
+        if rt_table["v3_slab_alloc"] != null or rt_table["v3_init_args"] != null:
+            x_mov_rr(text, RCX, R13)
+            x_mov_ri64(text, RDX, 8) // HEAP_ZERO_MEMORY
+            x_mov_ri64(text, R8, 256)
+            v3_call_iat(text, iat_patches, "iat_heapalloc")
+            x_mov_rr(text, R15, RAX)
+        if rt_table["v3_init_args"] != null:
+            let ia_off: int = rt_table["v3_init_args"]
+            x_call_rel32(text, ia_off - (text.len + 5))
 
     // Recevoir les parametres IPRA (GP: RCX,RDX,R8,R9,R10,R11 ; XMM: XMM0..XMM5) sans cycle !
     if f.param_count > 0:
@@ -1732,13 +1846,12 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
                     x_call_rel32(text, bn_off - (text.len + 5))
                     x_store_v_gp(text, ra, d, RAX, spill_base)
                 elif cid == BI_BUF_FILL:
-                    x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
-                    x_load_v_gp(text, ra, f.call_args[a + 1], RDX, spill_base)
+                    v3_load_rt_gp(text, ra, f, a, 2, spill_base)
                     let bf_off: int = rt_table["v3_buf_fill_u8"]
                     x_call_rel32(text, bf_off - (text.len + 5))
                 elif cid == BI_PRINT_STR:
                     x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
-                    x_load_v_gp(text, ra, f.call_args[a + 1], RDX, spill_base)
+                    x_mov_rm(text, RDX, RCX, -8)
                     let pr_off: int = rt_table["v3_print_raw"]
                     x_call_rel32(text, pr_off - (text.len + 5))
                 elif cid == BI_PRINT_I64:
@@ -1759,6 +1872,261 @@ fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_
                     x_mov_ri64(text, RDX, 1)
                     let pr3: int = rt_table["v3_print_raw"]
                     x_call_rel32(text, pr3 - (text.len + 5))
+                elif cid == BI_GET_ARGS:
+                    let mut gd_a: int = ra.loc[d]
+                    if gd_a < 0: gd_a = RAX
+                    x_mov_rm(text, gd_a, R15, 80)
+                    if ra.loc[d] < 0: x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_SLAB_ALLOC:
+                    x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
+                    let sa_o: int = rt_table["v3_slab_alloc"]
+                    x_call_rel32(text, sa_o - (text.len + 5))
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_SLAB_FREE:
+                    x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
+                    let sf_o: int = rt_table["v3_slab_free"]
+                    x_call_rel32(text, sf_o - (text.len + 5))
+                elif cid == BI_ARENA_NEW:
+                    x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
+                    let an_o: int = rt_table["v3_arena_new"]
+                    x_call_rel32(text, an_o - (text.len + 5))
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_ARENA_ALLOC:
+                    v3_load_rt_gp(text, ra, f, a, 2, spill_base)
+                    let aa_o: int = rt_table["v3_arena_alloc"]
+                    x_call_rel32(text, aa_o - (text.len + 5))
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_ARENA_RESET:
+                    x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
+                    let ar_o: int = rt_table["v3_arena_reset"]
+                    x_call_rel32(text, ar_o - (text.len + 5))
+                elif cid == BI_ARENA_FREE:
+                    x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
+                    let af_o: int = rt_table["v3_arena_free"]
+                    x_call_rel32(text, af_o - (text.len + 5))
+                elif cid == BI_STR_EQ:
+                    v3_load_rt_gp(text, ra, f, a, 2, spill_base)
+                    let se_o: int = rt_table["v3_str_eq"]
+                    x_call_rel32(text, se_o - (text.len + 5))
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_STR_FROM_I:
+                    x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
+                    let si_o: int = rt_table["v3_str_from_i64"]
+                    x_call_rel32(text, si_o - (text.len + 5))
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_STR_CONCAT:
+                    v3_load_rt_gp(text, ra, f, a, 2, spill_base)
+                    let sc_o: int = rt_table["v3_str_concat"]
+                    x_call_rel32(text, sc_o - (text.len + 5))
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_STR_CONCAT_N:
+                    // Empiler les b pointeurs au-dessus du shadow space (16o aligne!)
+                    let arr_bytes: int = v3_align_up(b * 8, 16)
+                    let tot_sub: int = arr_bytes + 32
+                    x_sub_ri(text, RSP, tot_sub)
+                    let mut si_n: int = 0
+                    while si_n < b:
+                        x_load_v_gp(text, ra, f.call_args[a + si_n], RAX, spill_base)
+                        x_mov_mr(text, RSP, 32 + si_n * 8, RAX)
+                        si_n += 1
+                    x_lea_rm(text, RCX, RSP, 32)
+                    x_mov_ri64(text, RDX, b)
+                    let scn_o: int = rt_table["v3_str_concat_n"]
+                    x_call_rel32(text, scn_o - (text.len + 5))
+                    x_add_ri(text, RSP, tot_sub)
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_STR_REPLACE:
+                    v3_load_rt_gp(text, ra, f, a, 3, spill_base)
+                    let sr_o: int = rt_table["v3_str_replace"]
+                    x_call_rel32(text, sr_o - (text.len + 5))
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_STR_SPLIT:
+                    v3_load_rt_gp(text, ra, f, a, 2, spill_base)
+                    let ss_o: int = rt_table["v3_str_split"]
+                    x_call_rel32(text, ss_o - (text.len + 5))
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_LIST_NEW:
+                    x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
+                    let ln_o: int = rt_table["v3_list_new"]
+                    x_call_rel32(text, ln_o - (text.len + 5))
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_LIST_ADD:
+                    // Fast-path INLINE (6 instructions, 0 clobber, 0 call!) + cold v3_list_add !
+                    let lv_a: int = f.call_args[a]
+                    let vv_a: int = f.call_args[a + 1]
+                    // Charger val -> R11 d'abord, puis lst -> RCX (0 clobber garanti!)
+                    if ra.is_xmm[vv_a] == 1:
+                        x_load_v_xm(text, ra, vv_a, XMM0, spill_base)
+                        x_movq_rx(text, R11, XMM0)
+                    else:
+                        x_load_v_gp(text, ra, vv_a, R11, spill_base)
+                    x_load_v_gp(text, ra, lv_a, RCX, spill_base)
+                    x_mov_rm(text, R8, RCX, 8)     // len
+                    x_mov_rm(text, R9, RCX, 16)    // cap
+                    x_cmp_rr(text, R8, R9)
+                    let jae_la_slow: int = x_jcc_ph(text, CC_AE)
+                    x_mov_rm(text, RAX, RCX, 0)    // data
+                    x_mov_mr_idx(text, RAX, R8, 3, 0, R11)
+                    x_inc_r(text, R8)
+                    x_mov_mr(text, RCX, 8, R8)
+                    let jmp_la_done: int = x_jmp_ph(text)
+                    x_patch_here(text, jae_la_slow)
+                    x_mov_rr(text, RDX, R11)
+                    let la_o: int = rt_table["v3_list_add"]
+                    x_call_rel32(text, la_o - (text.len + 5))
+                    x_patch_here(text, jmp_la_done)
+                elif cid == BI_LIST_GET:
+                    let lv_g: int = f.call_args[a]
+                    let iv_g: int = f.call_args[a + 1]
+                    let mut rl_g: int = ra.loc[lv_g]
+                    if rl_g < 0:
+                        x_load_v_gp(text, ra, lv_g, RAX, spill_base)
+                        rl_g = RAX
+                    let mut ri_g: int = ra.loc[iv_g]
+                    if ri_g < 0:
+                        x_load_v_gp(text, ra, iv_g, R11, spill_base)
+                        ri_g = R11
+                    x_mov_rm(text, RAX, rl_g, 0) // data ptr
+                    if ra.is_xmm[d] == 1:
+                        let mut xd_g: int = ra.loc[d]
+                        if xd_g < 0: xd_g = XMM0
+                        x_movsd_xm_idx(text, xd_g, RAX, ri_g, 3, 0)
+                        if ra.loc[d] < 0: x_store_v_xm(text, ra, d, XMM0, spill_base)
+                    else:
+                        let mut gd_g: int = ra.loc[d]
+                        if gd_g < 0: gd_g = RAX
+                        x_mov_rm_idx(text, gd_g, RAX, ri_g, 3, 0)
+                        if ra.loc[d] < 0: x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_LIST_SET:
+                    let lv_s: int = f.call_args[a]
+                    let iv_s: int = f.call_args[a + 1]
+                    let vv_s: int = f.call_args[a + 2]
+                    x_load_v_gp(text, ra, lv_s, RAX, spill_base)
+                    x_mov_rm(text, RAX, RAX, 0)
+                    let mut ri_s: int = ra.loc[iv_s]
+                    if ri_s < 0:
+                        x_load_v_gp(text, ra, iv_s, R11, spill_base)
+                        ri_s = R11
+                    if ra.is_xmm[vv_s] == 1:
+                        let mut xv_s: int = ra.loc[vv_s]
+                        if xv_s < 0:
+                            x_load_v_xm(text, ra, vv_s, XMM0, spill_base)
+                            xv_s = XMM0
+                        x_movsd_mx_idx(text, RAX, ri_s, 3, 0, xv_s)
+                    else:
+                        let mut gv_s: int = ra.loc[vv_s]
+                        if gv_s < 0:
+                            let mut tg: int = R10
+                            if ri_s == R10: tg = RCX
+                            x_push(text, tg)
+                            x_load_v_gp(text, ra, vv_s, tg, spill_base)
+                            x_mov_mr_idx(text, RAX, ri_s, 3, 0, tg)
+                            x_pop(text, tg)
+                        else:
+                            x_mov_mr_idx(text, RAX, ri_s, 3, 0, gv_s)
+                elif cid == BI_LIST_LEN:
+                    let lv_l: int = f.call_args[a]
+                    let mut rl_l: int = ra.loc[lv_l]
+                    if rl_l < 0:
+                        x_load_v_gp(text, ra, lv_l, RAX, spill_base)
+                        rl_l = RAX
+                    let mut gd_l: int = ra.loc[d]
+                    if gd_l < 0: gd_l = RAX
+                    x_mov_rm(text, gd_l, rl_l, 8)
+                    if ra.loc[d] < 0: x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_LIST_JOIN:
+                    v3_load_rt_gp(text, ra, f, a, 2, spill_base)
+                    let lj_o: int = rt_table["v3_list_join"]
+                    x_call_rel32(text, lj_o - (text.len + 5))
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_DICT_NEW:
+                    let dn_o: int = rt_table["v3_dict_new"]
+                    x_call_rel32(text, dn_o - (text.len + 5))
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_DICT_SET:
+                    v3_load_rt_gp(text, ra, f, a, 3, spill_base)
+                    let ds_o: int = rt_table["v3_dict_set"]
+                    x_call_rel32(text, ds_o - (text.len + 5))
+                elif cid == BI_DICT_GET:
+                    v3_load_rt_gp(text, ra, f, a, 2, spill_base)
+                    let dg_o: int = rt_table["v3_dict_get"]
+                    x_call_rel32(text, dg_o - (text.len + 5))
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_DICT_REM:
+                    v3_load_rt_gp(text, ra, f, a, 2, spill_base)
+                    let dr_o: int = rt_table["v3_dict_remove"]
+                    x_call_rel32(text, dr_o - (text.len + 5))
+                elif cid == BI_DICT_LEN:
+                    let dv_l: int = f.call_args[a]
+                    let mut rd_l: int = ra.loc[dv_l]
+                    if rd_l < 0:
+                        x_load_v_gp(text, ra, dv_l, RAX, spill_base)
+                        rd_l = RAX
+                    let mut gd_dl: int = ra.loc[d]
+                    if gd_dl < 0: gd_dl = RAX
+                    x_mov_rm(text, gd_dl, rd_l, 24)
+                    if ra.loc[d] < 0: x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_FILE_WRITE:
+                    v3_load_rt_gp(text, ra, f, a, 2, spill_base)
+                    let fw_o: int = rt_table["v3_file_write_bytes"]
+                    x_call_rel32(text, fw_o - (text.len + 5))
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_FILE_READ:
+                    x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
+                    let fr_o: int = rt_table["v3_file_read_bytes"]
+                    x_call_rel32(text, fr_o - (text.len + 5))
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_FILE_REM:
+                    x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
+                    let fm_o: int = rt_table["v3_file_remove"]
+                    x_call_rel32(text, fm_o - (text.len + 5))
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_FILE_EX:
+                    x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
+                    let fe_o: int = rt_table["v3_file_exists"]
+                    x_call_rel32(text, fe_o - (text.len + 5))
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_OBJ_GET:
+                    let ov_g: int = f.call_args[a]
+                    let off_v: int = f.call_args[a + 1]
+                    let mut ro_g: int = ra.loc[ov_g]
+                    if ro_g < 0:
+                        x_load_v_gp(text, ra, ov_g, RAX, spill_base)
+                        ro_g = RAX
+                    let mut foff_i: int = 0
+                    if v_is_ci[off_v] == 1: foff_i = v_cival[off_v]
+                    if ra.is_xmm[d] == 1:
+                        let mut xd_o: int = ra.loc[d]
+                        if xd_o < 0: xd_o = XMM0
+                        x_movsd_xm(text, xd_o, ro_g, foff_i)
+                        if ra.loc[d] < 0: x_store_v_xm(text, ra, d, XMM0, spill_base)
+                    else:
+                        let mut gd_o: int = ra.loc[d]
+                        if gd_o < 0: gd_o = RAX
+                        x_mov_rm(text, gd_o, ro_g, foff_i)
+                        if ra.loc[d] < 0: x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_OBJ_SET:
+                    let ov_s: int = f.call_args[a]
+                    let off_vs: int = f.call_args[a + 1]
+                    let vv_o: int = f.call_args[a + 2]
+                    let mut ro_s: int = ra.loc[ov_s]
+                    if ro_s < 0:
+                        x_load_v_gp(text, ra, ov_s, RAX, spill_base)
+                        ro_s = RAX
+                    let mut foff_s: int = 0
+                    if v_is_ci[off_vs] == 1: foff_s = v_cival[off_vs]
+                    if ra.is_xmm[vv_o] == 1:
+                        let mut xv_o: int = ra.loc[vv_o]
+                        if xv_o < 0:
+                            x_load_v_xm(text, ra, vv_o, XMM0, spill_base)
+                            xv_o = XMM0
+                        x_movsd_mx(text, ro_s, foff_s, xv_o)
+                    else:
+                        let mut gv_o: int = ra.loc[vv_o]
+                        if gv_o < 0:
+                            x_load_v_gp(text, ra, vv_o, R11, spill_base)
+                            gv_o = R11
+                        x_mov_mr(text, ro_s, foff_s, gv_o)
             else:
                 // CALL_MONO (IPRA: 6 GP + 6 XMM) ou CALL_EXTERN (Win64 ABI positionnel: 4 regs)
                 // Resolution de parallel-move sans cycle ni clobber (critique pour qs_sort(arr, i, hi)!)

@@ -337,12 +337,15 @@ fn v3_infer_expr(te: V3TypeEnv, nd: int, var_syms: i64[], var_tys: i64[], vcnt: 
     elif k == ND_LIT_NULL: ty = TY_PTR
     elif k == ND_IDENT:
         let sym: int = ast.na[nd]
-        let mut i: int = vcnt - 1
-        while i >= 0:
-            if var_syms[i] == sym:
-                ty = var_tys[i]
-                break
-            i -= 1
+        if v3_sym_is(ast.syms, sym, "args"):
+            ty = v3_ty_make_list(te, TY_STR)
+        else:
+            let mut i: int = vcnt - 1
+            while i >= 0:
+                if var_syms[i] == sym:
+                    ty = var_tys[i]
+                    break
+                i -= 1
     elif k == ND_UNOP:
         let op: int = ast.na[nd]
         let ot: int = v3_infer_expr(te, ast.nb[nd], var_syms, var_tys, vcnt)
@@ -387,11 +390,19 @@ fn v3_infer_expr(te: V3TypeEnv, nd: int, var_syms: i64[], var_tys: i64[], vcnt: 
         let msym: int = ast.nb[nd]
         let astart: int = ast.nc[nd]
         let argc: int = ast.nd[nd]
+        let mut a0_ty: int = TY_UNK
         let mut ai: int = 0
         while ai < argc:
-            v3_infer_expr(te, ast.list_pool[astart + ai], var_syms, var_tys, vcnt)
+            let at: int = v3_infer_expr(te, ast.list_pool[astart + ai], var_syms, var_tys, vcnt)
+            if ai == 0: a0_ty = at
             ai += 1
-        if v3_sym_is(ast.syms, msym, "length") or v3_sym_is(ast.syms, msym, "ptr"): ty = TY_I64
+        // Raffiner List[UNK] lors de lst.add(x) !
+        if v3_sym_is(ast.syms, msym, "add") and tt >= 16 and te.ty_kind[tt] == TYK_LIST and te.ty_a[tt] == TY_UNK and a0_ty != TY_UNK:
+            te.ty_a[tt] = a0_ty
+        if v3_sym_is(ast.syms, msym, "length"): ty = TY_I64
+        elif v3_sym_is(ast.syms, msym, "ptr"): ty = TY_PTR
+        elif v3_sym_is(ast.syms, msym, "replace") or v3_sym_is(ast.syms, msym, "join"): ty = TY_STR
+        elif v3_sym_is(ast.syms, msym, "split"): ty = v3_ty_make_list(te, TY_STR)
         elif v3_sym_is(ast.syms, msym, "is_some") or v3_sym_is(ast.syms, msym, "is_none"): ty = TY_BOOL
         else: ty = TY_VOID
     elif k == ND_CALL:
@@ -410,8 +421,14 @@ fn v3_infer_expr(te: V3TypeEnv, nd: int, var_syms: i64[], var_tys: i64[], vcnt: 
         if ast.nk[cal] == ND_IDENT:
             let csym: int = ast.na[cal]
             let st: V3SymTab = ast.syms
-            if v3_sym_is(st, csym, "int") or v3_sym_is(st, csym, "ord") or v3_sym_is(st, csym, "get_ticks"):
+            if v3_sym_is(st, csym, "int") or v3_sym_is(st, csym, "ord") or v3_sym_is(st, csym, "get_ticks") or v3_sym_is(st, csym, "file_write_bytes") or v3_sym_is(st, csym, "file_remove"):
                 ty = TY_I64
+            elif v3_sym_is(st, csym, "file_exists"):
+                ty = TY_BOOL
+            elif v3_sym_is(st, csym, "arena_new") or v3_sym_is(st, csym, "arena_alloc") or v3_sym_is(st, csym, "slab_alloc"):
+                ty = TY_PTR
+            elif v3_sym_is(st, csym, "arena_reset") or v3_sym_is(st, csym, "arena_free") or v3_sym_is(st, csym, "slab_free"):
+                ty = TY_VOID
             elif v3_sym_is(st, csym, "float") or v3_sym_is(st, csym, "sqrt") or v3_sym_is(st, csym, "sin") or v3_sym_is(st, csym, "cos") or v3_sym_is(st, csym, "f64_sum") or v3_sym_is(st, csym, "f64_dot"):
                 ty = TY_F64
             elif v3_sym_is(st, csym, "bytes") or v3_sym_is(st, csym, "u8_buf") or v3_sym_is(st, csym, "file_read_bytes"):
@@ -420,7 +437,7 @@ fn v3_infer_expr(te: V3TypeEnv, nd: int, var_syms: i64[], var_tys: i64[], vcnt: 
                 ty = TY_I64BUF
             elif v3_sym_is(st, csym, "f64_buf"):
                 ty = TY_F64BUF
-            elif v3_sym_is(st, csym, "str") or v3_sym_is(st, csym, "chr"):
+            elif v3_sym_is(st, csym, "str") or v3_sym_is(st, csym, "chr") or v3_sym_is(st, csym, "intern"):
                 ty = TY_STR
             elif v3_sym_is(st, csym, "Some") and argc == 1:
                 ty = v3_ty_make_option(te, arg_tys[0])
@@ -438,14 +455,20 @@ fn v3_infer_expr(te: V3TypeEnv, nd: int, var_syms: i64[], var_tys: i64[], vcnt: 
                             let mid: int = v3_mono_get_or_create(te, fidx, arg_tys, argc)
                             ty = te.mono_ret_ty[mid]
     elif k == ND_LIST_LIT:
-        let cnt: int = ast.nb[nd]
-        if cnt > 0:
-            let et: int = v3_infer_expr(te, ast.list_pool[ast.na[nd]], var_syms, var_tys, vcnt)
-            ty = v3_ty_make_list(te, et)
+        if te.node_ty[nd] >= 16 and te.ty_kind[te.node_ty[nd]] == TYK_LIST:
+            ty = te.node_ty[nd]
         else:
-            ty = v3_ty_make_list(te, TY_UNK)
+            let cnt: int = ast.nb[nd]
+            if cnt > 0:
+                let et: int = v3_infer_expr(te, ast.list_pool[ast.na[nd]], var_syms, var_tys, vcnt)
+                ty = v3_ty_make_list(te, et)
+            else:
+                ty = v3_ty_add(te, TYK_LIST, 24, 8, TY_UNK, 0)
     elif k == ND_DICT_LIT:
-        ty = v3_ty_make_dict(te, TY_STR, TY_UNK)
+        if te.node_ty[nd] >= 16 and te.ty_kind[te.node_ty[nd]] == TYK_DICT:
+            ty = te.node_ty[nd]
+        else:
+            ty = v3_ty_add(te, TYK_DICT, 48, 8, TY_STR, TY_UNK)
 
     te.node_ty[nd] = ty
     return ty
@@ -467,8 +490,15 @@ fn v3_infer_stmts(te: V3TypeEnv, start: int, cnt: int, var_syms: i64[], var_tys:
             var_tys[idx] = vty
             vcnt_box[0] = idx + 1
         elif k == ND_ASSIGN:
-            v3_infer_expr(te, ast.na[st], var_syms, var_tys, vcnt_box[0])
-            v3_infer_expr(te, ast.nb[st], var_syms, var_tys, vcnt_box[0])
+            let l_nd: int = ast.na[st]
+            let r_nd: int = ast.nb[st]
+            v3_infer_expr(te, l_nd, var_syms, var_tys, vcnt_box[0])
+            let rty_a: int = v3_infer_expr(te, r_nd, var_syms, var_tys, vcnt_box[0])
+            // Raffiner Dict[str, UNK] lors de d[k] = v !
+            if ast.nk[l_nd] == ND_INDEX and rty_a != TY_UNK:
+                let dt_a: int = te.node_ty[ast.na[l_nd]]
+                if dt_a >= 16 and te.ty_kind[dt_a] == TYK_DICT and te.ty_b[dt_a] == TY_UNK:
+                    te.ty_b[dt_a] = rty_a
         elif k == ND_CASSIGN:
             v3_infer_expr(te, ast.nb[st], var_syms, var_tys, vcnt_box[0])
             v3_infer_expr(te, ast.nc[st], var_syms, var_tys, vcnt_box[0])
@@ -571,8 +601,13 @@ fn v3_esc_stmts(te: V3TypeEnv, start: int, cnt: int, local_syms: i64[], local_de
             v3_esc_expr(te, ast.na[st], local_syms, local_decls, lcnt_box[0], 1)
         elif k == ND_ASSIGN:
             v3_esc_expr(te, ast.nb[st], local_syms, local_decls, lcnt_box[0], 0)
+        elif k == ND_EXPR_STMT:
+            v3_esc_expr(te, ast.na[st], local_syms, local_decls, lcnt_box[0], 0)
         elif k == ND_WHILE:
             v3_esc_stmts(te, ast.nb[st], ast.nc[st], local_syms, local_decls, lcnt_box)
+        elif k == ND_FOR_RANGE:
+            let bblk_e: int = ast.nc[st]
+            v3_esc_stmts(te, ast.na[bblk_e], ast.nb[bblk_e], local_syms, local_decls, lcnt_box)
         elif k == ND_IF:
             v3_esc_stmts(te, ast.nb[st], ast.nc[st], local_syms, local_decls, lcnt_box)
             if ast.nd[st] >= 0 and ast.nk[ast.nd[st]] == ND_BLOCK:

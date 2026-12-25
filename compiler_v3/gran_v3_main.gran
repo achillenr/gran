@@ -91,7 +91,9 @@ fn v3_dump_analysis(te: V3TypeEnv) -> int:
     return 0
 
 fn v3_scan_ir_rt_needs(f: V3IrFn, needs: i64[]) -> int:
-    // needs[0]=print_raw, [1]=print_i64, [2]=print_f64, [3]=buf_new, [4]=buf_fill
+    // 0:print_raw 1:print_i64 2:print_f64 3:buf_new 4:buf_fill
+    // 5:slab 6:arena 7:str_eq 8:str_from_i 9:str_concat 10:str_concat_n
+    // 11:str_replace 12:list 13:list_join 14:str_split 15:dict 16:args 17:file_io
     let mut i: int = 0
     while i < f.icount:
         if f.op[i] == IR_CALL:
@@ -111,6 +113,45 @@ fn v3_scan_ir_rt_needs(f: V3IrFn, needs: i64[]) -> int:
                     needs[3] = 1
                 elif cid == BI_BUF_FILL:
                     needs[4] = 1
+                elif cid == BI_SLAB_ALLOC or cid == BI_SLAB_FREE:
+                    needs[5] = 1
+                elif cid == BI_ARENA_NEW or cid == BI_ARENA_ALLOC or cid == BI_ARENA_RESET or cid == BI_ARENA_FREE:
+                    needs[6] = 1
+                elif cid == BI_STR_EQ:
+                    needs[7] = 1
+                elif cid == BI_STR_FROM_I:
+                    needs[5] = 1
+                    needs[8] = 1
+                elif cid == BI_STR_CONCAT:
+                    needs[5] = 1
+                    needs[9] = 1
+                elif cid == BI_STR_CONCAT_N:
+                    needs[5] = 1
+                    needs[10] = 1
+                elif cid == BI_STR_REPLACE:
+                    needs[5] = 1
+                    needs[11] = 1
+                elif cid == BI_LIST_NEW or cid == BI_LIST_ADD:
+                    needs[5] = 1
+                    needs[12] = 1
+                elif cid == BI_LIST_JOIN:
+                    needs[5] = 1
+                    needs[13] = 1
+                elif cid == BI_STR_SPLIT:
+                    needs[5] = 1
+                    needs[12] = 1
+                    needs[14] = 1
+                elif cid == BI_DICT_NEW or cid == BI_DICT_SET or cid == BI_DICT_GET or cid == BI_DICT_REM:
+                    needs[5] = 1
+                    needs[7] = 1
+                    needs[15] = 1
+                elif cid == BI_GET_ARGS:
+                    needs[5] = 1
+                    needs[12] = 1
+                    needs[16] = 1
+                elif cid == BI_FILE_WRITE or cid == BI_FILE_READ or cid == BI_FILE_REM or cid == BI_FILE_EX:
+                    needs[3] = 1
+                    needs[17] = 1
         i += 1
     return 0
 
@@ -150,15 +191,15 @@ fn v3_compile_program(src_bytes: bytes, out_path: string, release_mode: bool, av
         mi += 1
 
     // 3. Tree-shaking strict du runtime a la demande
-    let needs: i64[] = i64_buf(8)
+    let needs: i64[] = i64_buf(24)
     v3_scan_ir_rt_needs(main_ir, needs)
     mi = 0
     while mi < mono_irs.length():
         v3_scan_ir_rt_needs(mono_irs[mi], needs)
         mi += 1
 
-    let text: ByteBuf = bb_new(16384)
-    let rdata: ByteBuf = bb_new(4096)
+    let text: ByteBuf = bb_new(32768)
+    let rdata: ByteBuf = bb_new(8192)
     let rdata_patches = []
     let pdata_entries = []
     let iat_patches = []
@@ -183,6 +224,36 @@ fn v3_compile_program(src_bytes: bytes, out_path: string, release_mode: bool, av
         v3_emit_rt_buf_new(text, iat_patches, pdata_entries, rt_table)
     if needs[4] == 1:
         v3_emit_rt_buf_fill_u8(text, rt_table)
+    if needs[5] == 1:
+        v3_emit_rt_slab_alloc(text, iat_patches, pdata_entries, rt_table)
+        v3_emit_rt_slab_free(text, iat_patches, pdata_entries, rt_table)
+    if needs[6] == 1:
+        v3_emit_rt_arena(text, iat_patches, pdata_entries, rt_table)
+    if needs[7] == 1:
+        v3_emit_rt_str_eq(text, rt_table)
+    if needs[8] == 1:
+        v3_emit_rt_str_from_i64(text, pdata_entries, rt_table)
+    if needs[9] == 1:
+        v3_emit_rt_str_concat(text, pdata_entries, rt_table)
+    if needs[10] == 1:
+        v3_emit_rt_str_concat_n(text, pdata_entries, rt_table)
+    if needs[11] == 1:
+        v3_emit_rt_str_replace(text, pdata_entries, rt_table)
+    if needs[12] == 1:
+        v3_emit_rt_list_new(text, iat_patches, pdata_entries, rt_table)
+        v3_emit_rt_list_grow(text, iat_patches, pdata_entries, rt_table)
+        v3_emit_rt_list_add(text, pdata_entries, rt_table)
+    if needs[13] == 1:
+        v3_emit_rt_list_join(text, pdata_entries, rt_table)
+    if needs[14] == 1:
+        v3_emit_rt_str_split(text, pdata_entries, rt_table)
+    if needs[15] == 1:
+        v3_emit_rt_str_hash(text, rt_table)
+        v3_emit_rt_dict(text, iat_patches, pdata_entries, rt_table)
+    if needs[16] == 1:
+        v3_emit_rt_init_args(text, iat_patches, pdata_entries, rt_table)
+    if needs[17] == 1:
+        v3_emit_rt_file_io(text, iat_patches, pdata_entries, rt_table)
 
     // 4. Emettre toutes les fonctions monomorphisees (IPRA + Linear Scan + x86-64)
     mi = 0
