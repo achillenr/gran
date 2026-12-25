@@ -1,0 +1,736 @@
+// ===================================================================
+// COMPILER_V3/V3_FRONTEND.GRAN
+// Lexer 100% sur `bytes` (0 allocation chaine 1-caractere) +
+// Parser vers AST plat en arene contigue (tableaux `i64[]`, 0 dict/noeud!)
+// ===================================================================
+
+// --- Token kinds (entiers plats) ---
+const TK_EOF      = 0
+const TK_NEWLINE  = 1
+const TK_INDENT   = 2
+const TK_DEDENT   = 3
+const TK_IDENT    = 4
+const TK_INT      = 5
+const TK_FLOAT    = 6
+const TK_STR      = 7
+const TK_COLON    = 8
+const TK_COMMA    = 9
+const TK_LPAREN   = 10
+const TK_RPAREN   = 11
+const TK_LBRACK   = 12
+const TK_RBRACK   = 13
+const TK_LBRACE   = 14
+const TK_RBRACE   = 15
+const TK_DOT      = 16
+const TK_DOTDOT   = 17
+const TK_ARROW    = 18
+const TK_FATARROW = 19
+const TK_QUEST    = 20
+const TK_PLUS     = 21
+const TK_MINUS    = 22
+const TK_STAR     = 23
+const TK_SLASH    = 24
+const TK_PERCENT  = 25
+const TK_EQ       = 26
+const TK_EQEQ     = 27
+const TK_NEQ      = 28
+const TK_LT       = 29
+const TK_LTE      = 30
+const TK_GT       = 31
+const TK_GTE      = 32
+const TK_AMP      = 33
+const TK_PIPE     = 34
+const TK_CARET    = 35
+const TK_TILDE    = 36
+const TK_SHL      = 37
+const TK_SHR      = 38
+const TK_PLUSEQ   = 39
+const TK_MINUSEQ  = 40
+const TK_STAREQ   = 41
+const TK_SLASHEQ  = 42
+
+// Keywords (50..89)
+const KW_GRAN     = 50
+const KW_FN       = 51
+const KW_PRINT    = 52
+const KW_LET      = 53
+const KW_MUT      = 54
+const KW_VAR      = 55
+const KW_CONST    = 56
+const KW_RETURN   = 57
+const KW_IF       = 58
+const KW_ELIF     = 59
+const KW_ELSE     = 60
+const KW_WHILE    = 61
+const KW_FOR      = 62
+const KW_IN       = 63
+const KW_BREAK    = 64
+const KW_CONTINUE = 65
+const KW_TRUE     = 66
+const KW_FALSE    = 67
+const KW_NULL     = 68
+const KW_AND      = 69
+const KW_OR       = 70
+const KW_NOT      = 71
+const KW_STRUCT   = 72
+const KW_ENTITY   = 73
+const KW_ENUM     = 74
+const KW_MATCH    = 75
+const KW_DEFER    = 76
+const KW_EXTERN   = 77
+const KW_IMPORT   = 78
+const KW_TRAIT    = 79
+const KW_IMPL     = 80
+const KW_COMPTIME = 81
+const KW_PAR      = 82
+const KW_SOA      = 83
+const KW_STEP     = 84
+
+// --- AST Node kinds (entiers plats en arene, 0 dict par noeud !) ---
+const ND_PROGRAM  = 1  // a=list_start, b=list_len
+const ND_GRANMAIN = 2  // a=body_start, b=body_len
+const ND_PRINT    = 3  // a=args_start, b=args_len
+const ND_LIT_INT  = 4  // a=raw_int_val
+const ND_LIT_STR  = 5  // a=str_pool_off, b=str_pool_len
+const ND_LIT_BOOL = 6  // a=0|1
+const ND_LIT_NULL = 7
+const ND_IDENT    = 8  // a=src_pos, b=src_len
+const ND_BINOP    = 9  // a=op_tk, b=left_nd, c=right_nd
+const ND_UNOP     = 10 // a=op_tk, b=operand_nd
+const ND_RETURN   = 11 // a=expr_nd (-1 if void)
+
+struct V3Lex {
+    src: bytes,
+    src_len: int,
+    tk_kind: i64[],
+    tk_pos: i64[],
+    tk_len: i64[],
+    tk_line: i64[],
+    tk_count: int,
+    tk_cap: int,
+    err_count: int
+}
+
+struct V3Ast {
+    src: bytes,
+    nk: i64[],
+    na: i64[],
+    nb: i64[],
+    nc: i64[],
+    nd: i64[],
+    nline: i64[],
+    ncount: int,
+    ncap: int,
+    list_pool: i64[],
+    lcount: int,
+    lcap: int,
+    str_pool: ByteBuf,
+    err_count: int
+}
+
+fn v3_is_alpha(c: int) -> bool:
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+
+fn v3_is_digit(c: int) -> bool:
+    return c >= 48 and c <= 57
+
+fn v3_is_alnum(c: int) -> bool:
+    return v3_is_alpha(c) or v3_is_digit(c)
+
+fn v3_bytes_eq_lit(src: bytes, pos: int, n: int, lit: string) -> bool:
+    if n != lit.length(): return false
+    let mut i: int = 0
+    while i < n:
+        if src[pos + i] != ord(lit[i]): return false
+        i += 1
+    return true
+
+fn v3_match_keyword(src: bytes, pos: int, n: int) -> int:
+    if n < 2 or n > 8: return TK_IDENT
+    let c0: int = src[pos]
+    if c0 == 103: // 'g'
+        if v3_bytes_eq_lit(src, pos, n, "gran"): return KW_GRAN
+    elif c0 == 102: // 'f'
+        if n == 2 and src[pos + 1] == 110: return KW_FN
+        if v3_bytes_eq_lit(src, pos, n, "for"): return KW_FOR
+        if v3_bytes_eq_lit(src, pos, n, "false"): return KW_FALSE
+    elif c0 == 112: // 'p'
+        if v3_bytes_eq_lit(src, pos, n, "print"): return KW_PRINT
+        if v3_bytes_eq_lit(src, pos, n, "par"): return KW_PAR
+    elif c0 == 108: // 'l'
+        if v3_bytes_eq_lit(src, pos, n, "let"): return KW_LET
+    elif c0 == 109: // 'm'
+        if v3_bytes_eq_lit(src, pos, n, "mut"): return KW_MUT
+        if v3_bytes_eq_lit(src, pos, n, "match"): return KW_MATCH
+    elif c0 == 118: // 'v'
+        if v3_bytes_eq_lit(src, pos, n, "var"): return KW_VAR
+    elif c0 == 99: // 'c'
+        if v3_bytes_eq_lit(src, pos, n, "const"): return KW_CONST
+        if v3_bytes_eq_lit(src, pos, n, "continue"): return KW_CONTINUE
+        if v3_bytes_eq_lit(src, pos, n, "comptime"): return KW_COMPTIME
+    elif c0 == 114: // 'r'
+        if v3_bytes_eq_lit(src, pos, n, "return"): return KW_RETURN
+    elif c0 == 105: // 'i'
+        if n == 2 and src[pos + 1] == 102: return KW_IF
+        if n == 2 and src[pos + 1] == 110: return KW_IN
+        if v3_bytes_eq_lit(src, pos, n, "impl"): return KW_IMPL
+        if v3_bytes_eq_lit(src, pos, n, "import"): return KW_IMPORT
+    elif c0 == 101: // 'e'
+        if v3_bytes_eq_lit(src, pos, n, "elif"): return KW_ELIF
+        if v3_bytes_eq_lit(src, pos, n, "else"): return KW_ELSE
+        if v3_bytes_eq_lit(src, pos, n, "enum"): return KW_ENUM
+        if v3_bytes_eq_lit(src, pos, n, "entity"): return KW_ENTITY
+        if v3_bytes_eq_lit(src, pos, n, "extern"): return KW_EXTERN
+    elif c0 == 119: // 'w'
+        if v3_bytes_eq_lit(src, pos, n, "while"): return KW_WHILE
+    elif c0 == 98: // 'b'
+        if v3_bytes_eq_lit(src, pos, n, "break"): return KW_BREAK
+    elif c0 == 116: // 't'
+        if v3_bytes_eq_lit(src, pos, n, "true"): return KW_TRUE
+        if v3_bytes_eq_lit(src, pos, n, "trait"): return KW_TRAIT
+    elif c0 == 110: // 'n'
+        if v3_bytes_eq_lit(src, pos, n, "null"): return KW_NULL
+        if v3_bytes_eq_lit(src, pos, n, "not"): return KW_NOT
+    elif c0 == 97: // 'a'
+        if v3_bytes_eq_lit(src, pos, n, "and"): return KW_AND
+    elif c0 == 111: // 'o'
+        if n == 2 and src[pos + 1] == 114: return KW_OR
+    elif c0 == 115: // 's'
+        if v3_bytes_eq_lit(src, pos, n, "struct"): return KW_STRUCT
+        if v3_bytes_eq_lit(src, pos, n, "soa"): return KW_SOA
+        if v3_bytes_eq_lit(src, pos, n, "step"): return KW_STEP
+    elif c0 == 100: // 'd'
+        if v3_bytes_eq_lit(src, pos, n, "defer"): return KW_DEFER
+    return TK_IDENT
+
+fn v3_lex_push(lx: V3Lex, kind: int, pos: int, n: int, ln: int) -> int:
+    if lx.tk_count >= lx.tk_cap:
+        let ncap: int = lx.tk_cap * 2
+        let nk: i64[] = i64_buf(ncap)
+        let np: i64[] = i64_buf(ncap)
+        let nl: i64[] = i64_buf(ncap)
+        let nln: i64[] = i64_buf(ncap)
+        let ok: i64[] = lx.tk_kind
+        let op: i64[] = lx.tk_pos
+        let ol: i64[] = lx.tk_len
+        let oln: i64[] = lx.tk_line
+        let cnt: int = lx.tk_count
+        let mut i: int = 0
+        while i < cnt:
+            nk[i] = ok[i]
+            np[i] = op[i]
+            nl[i] = ol[i]
+            nln[i] = oln[i]
+            i += 1
+        lx.tk_kind = nk
+        lx.tk_pos = np
+        lx.tk_len = nl
+        lx.tk_line = nln
+        lx.tk_cap = ncap
+    let idx: int = lx.tk_count
+    let kbuf: i64[] = lx.tk_kind
+    let pbuf: i64[] = lx.tk_pos
+    let lbuf: i64[] = lx.tk_len
+    let lnbuf: i64[] = lx.tk_line
+    kbuf[idx] = kind
+    pbuf[idx] = pos
+    lbuf[idx] = n
+    lnbuf[idx] = ln
+    lx.tk_count = idx + 1
+    return idx
+
+fn v3_tokenize(src: bytes) -> V3Lex:
+    let slen: int = src.length()
+    let mut cap: int = (slen >> 1) + 64
+    if cap < 256: cap = 256
+    let lx: V3Lex = V3Lex(src, slen, i64_buf(cap), i64_buf(cap), i64_buf(cap), i64_buf(cap), 0, cap, 0)
+
+    let ind_stack: i64[] = i64_buf(128)
+    ind_stack[0] = 0
+    let mut ind_top: int = 0
+    let mut paren_depth: int = 0
+    let mut pos: int = 0
+    let mut line: int = 1
+    let mut at_bol: int = 1
+
+    // Ignorer BOM UTF-8 eventuel
+    if slen >= 3 and src[0] == 239 and src[1] == 187 and src[2] == 191:
+        pos = 3
+
+    while pos < slen:
+        if at_bol == 1:
+            let mut ind: int = 0
+            while pos < slen:
+                let cb: int = src[pos]
+                if cb == 32:
+                    ind += 1
+                    pos += 1
+                elif cb == 9:
+                    ind += 4
+                    pos += 1
+                else:
+                    break
+            if pos >= slen:
+                break
+            let c_chk: int = src[pos]
+            if c_chk == 13:
+                pos += 1
+                continue
+            if c_chk == 10:
+                line += 1
+                pos += 1
+                continue
+            if c_chk == 47 and pos + 1 < slen and src[pos + 1] == 47:
+                while pos < slen and src[pos] != 10:
+                    pos += 1
+                continue
+            at_bol = 0
+            if paren_depth == 0:
+                if ind > ind_stack[ind_top]:
+                    ind_top += 1
+                    ind_stack[ind_top] = ind
+                    v3_lex_push(lx, TK_INDENT, pos, 0, line)
+                else:
+                    while ind_top > 0 and ind < ind_stack[ind_top]:
+                        ind_top -= 1
+                        v3_lex_push(lx, TK_DEDENT, pos, 0, line)
+
+        let c: int = src[pos]
+        if c == 32 or c == 9 or c == 13:
+            pos += 1
+            continue
+        if c == 10:
+            if paren_depth == 0 and lx.tk_count > 0:
+                let prev_k: int = lx.tk_kind[lx.tk_count - 1]
+                if prev_k != TK_NEWLINE and prev_k != TK_INDENT and prev_k != TK_DEDENT:
+                    v3_lex_push(lx, TK_NEWLINE, pos, 1, line)
+            line += 1
+            pos += 1
+            at_bol = 1
+            continue
+        if c == 47 and pos + 1 < slen and src[pos + 1] == 47:
+            while pos < slen and src[pos] != 10:
+                pos += 1
+            continue
+        if c == 34: // '"'
+            let st: int = pos
+            pos += 1
+            while pos < slen and src[pos] != 34:
+                if src[pos] == 92 and pos + 1 < slen:
+                    pos += 2
+                else:
+                    if src[pos] == 10: line += 1
+                    pos += 1
+            if pos < slen: pos += 1
+            else:
+                print("Erreur [Ligne " + str(line) + "] : Chaine non terminee")
+                lx.err_count = lx.err_count + 1
+            v3_lex_push(lx, TK_STR, st, pos - st, line)
+            continue
+        if v3_is_digit(c):
+            let st: int = pos
+            let mut is_fl: int = 0
+            if c == 48 and pos + 1 < slen and (src[pos + 1] == 120 or src[pos + 1] == 88):
+                pos += 2
+                while pos < slen and (v3_is_digit(src[pos]) or (src[pos] >= 65 and src[pos] <= 70) or (src[pos] >= 97 and src[pos] <= 102)):
+                    pos += 1
+            else:
+                while pos < slen and (v3_is_digit(src[pos]) or src[pos] == 95):
+                    pos += 1
+                if pos + 1 < slen and src[pos] == 46 and v3_is_digit(src[pos + 1]):
+                    is_fl = 1
+                    pos += 1
+                    while pos < slen and v3_is_digit(src[pos]):
+                        pos += 1
+            if is_fl == 1: v3_lex_push(lx, TK_FLOAT, st, pos - st, line)
+            else: v3_lex_push(lx, TK_INT, st, pos - st, line)
+            continue
+        if v3_is_alpha(c):
+            let st: int = pos
+            pos += 1
+            while pos < slen and v3_is_alnum(src[pos]):
+                pos += 1
+            let n: int = pos - st
+            let kw: int = v3_match_keyword(src, st, n)
+            v3_lex_push(lx, kw, st, n, line)
+            continue
+
+        // Operateurs & ponctuation (1 ou 2 octets)
+        let mut c2: int = 0
+        if pos + 1 < slen: c2 = src[pos + 1]
+        if c == 40:
+            paren_depth += 1
+            v3_lex_push(lx, TK_LPAREN, pos, 1, line)
+            pos += 1
+        elif c == 41:
+            if paren_depth > 0: paren_depth -= 1
+            v3_lex_push(lx, TK_RPAREN, pos, 1, line)
+            pos += 1
+        elif c == 91:
+            paren_depth += 1
+            v3_lex_push(lx, TK_LBRACK, pos, 1, line)
+            pos += 1
+        elif c == 93:
+            if paren_depth > 0: paren_depth -= 1
+            v3_lex_push(lx, TK_RBRACK, pos, 1, line)
+            pos += 1
+        elif c == 123:
+            paren_depth += 1
+            v3_lex_push(lx, TK_LBRACE, pos, 1, line)
+            pos += 1
+        elif c == 125:
+            if paren_depth > 0: paren_depth -= 1
+            v3_lex_push(lx, TK_RBRACE, pos, 1, line)
+            pos += 1
+        elif c == 58:
+            v3_lex_push(lx, TK_COLON, pos, 1, line)
+            pos += 1
+        elif c == 44:
+            v3_lex_push(lx, TK_COMMA, pos, 1, line)
+            pos += 1
+        elif c == 63:
+            v3_lex_push(lx, TK_QUEST, pos, 1, line)
+            pos += 1
+        elif c == 126:
+            v3_lex_push(lx, TK_TILDE, pos, 1, line)
+            pos += 1
+        elif c == 38:
+            v3_lex_push(lx, TK_AMP, pos, 1, line)
+            pos += 1
+        elif c == 124:
+            v3_lex_push(lx, TK_PIPE, pos, 1, line)
+            pos += 1
+        elif c == 94:
+            v3_lex_push(lx, TK_CARET, pos, 1, line)
+            pos += 1
+        elif c == 37:
+            v3_lex_push(lx, TK_PERCENT, pos, 1, line)
+            pos += 1
+        elif c == 46:
+            if c2 == 46:
+                v3_lex_push(lx, TK_DOTDOT, pos, 2, line)
+                pos += 2
+            else:
+                v3_lex_push(lx, TK_DOT, pos, 1, line)
+                pos += 1
+        elif c == 43:
+            if c2 == 61:
+                v3_lex_push(lx, TK_PLUSEQ, pos, 2, line)
+                pos += 2
+            else:
+                v3_lex_push(lx, TK_PLUS, pos, 1, line)
+                pos += 1
+        elif c == 45:
+            if c2 == 62:
+                v3_lex_push(lx, TK_ARROW, pos, 2, line)
+                pos += 2
+            elif c2 == 61:
+                v3_lex_push(lx, TK_MINUSEQ, pos, 2, line)
+                pos += 2
+            else:
+                v3_lex_push(lx, TK_MINUS, pos, 1, line)
+                pos += 1
+        elif c == 42:
+            if c2 == 61:
+                v3_lex_push(lx, TK_STAREQ, pos, 2, line)
+                pos += 2
+            else:
+                v3_lex_push(lx, TK_STAR, pos, 1, line)
+                pos += 1
+        elif c == 47:
+            if c2 == 61:
+                v3_lex_push(lx, TK_SLASHEQ, pos, 2, line)
+                pos += 2
+            else:
+                v3_lex_push(lx, TK_SLASH, pos, 1, line)
+                pos += 1
+        elif c == 61:
+            if c2 == 61:
+                v3_lex_push(lx, TK_EQEQ, pos, 2, line)
+                pos += 2
+            elif c2 == 62:
+                v3_lex_push(lx, TK_FATARROW, pos, 2, line)
+                pos += 2
+            else:
+                v3_lex_push(lx, TK_EQ, pos, 1, line)
+                pos += 1
+        elif c == 33 and c2 == 61:
+            v3_lex_push(lx, TK_NEQ, pos, 2, line)
+            pos += 2
+        elif c == 60:
+            if c2 == 61:
+                v3_lex_push(lx, TK_LTE, pos, 2, line)
+                pos += 2
+            elif c2 == 60:
+                v3_lex_push(lx, TK_SHL, pos, 2, line)
+                pos += 2
+            else:
+                v3_lex_push(lx, TK_LT, pos, 1, line)
+                pos += 1
+        elif c == 62:
+            if c2 == 61:
+                v3_lex_push(lx, TK_GTE, pos, 2, line)
+                pos += 2
+            elif c2 == 62:
+                v3_lex_push(lx, TK_SHR, pos, 2, line)
+                pos += 2
+            else:
+                v3_lex_push(lx, TK_GT, pos, 1, line)
+                pos += 1
+        else:
+            pos += 1
+
+    if lx.tk_count > 0:
+        let lk: int = lx.tk_kind[lx.tk_count - 1]
+        if lk != TK_NEWLINE and lk != TK_DEDENT:
+            v3_lex_push(lx, TK_NEWLINE, slen, 0, line)
+    while ind_top > 0:
+        ind_top -= 1
+        v3_lex_push(lx, TK_DEDENT, slen, 0, line)
+    v3_lex_push(lx, TK_EOF, slen, 0, line)
+    return lx
+
+// --- Constructeur AST plat en arene ---
+fn v3_ast_new(src: bytes) -> V3Ast:
+    let cap: int = 256
+    return V3Ast(src, i64_buf(cap), i64_buf(cap), i64_buf(cap), i64_buf(cap), i64_buf(cap), i64_buf(cap), 0, cap, i64_buf(cap), 0, cap, bb_new(256), 0)
+
+fn v3_ast_node(ast: V3Ast, k: int, a: int, b: int, c: int, d: int, ln: int) -> int:
+    if ast.ncount >= ast.ncap:
+        let ncap: int = ast.ncap * 2
+        let nk2: i64[] = i64_buf(ncap)
+        let na2: i64[] = i64_buf(ncap)
+        let nb2: i64[] = i64_buf(ncap)
+        let nc2: i64[] = i64_buf(ncap)
+        let nd2: i64[] = i64_buf(ncap)
+        let nl2: i64[] = i64_buf(ncap)
+        let ok: i64[] = ast.nk
+        let oa: i64[] = ast.na
+        let ob: i64[] = ast.nb
+        let oc: i64[] = ast.nc
+        let od: i64[] = ast.nd
+        let ol: i64[] = ast.nline
+        let n: int = ast.ncount
+        let mut i: int = 0
+        while i < n:
+            nk2[i] = ok[i]
+            na2[i] = oa[i]
+            nb2[i] = ob[i]
+            nc2[i] = oc[i]
+            nd2[i] = od[i]
+            nl2[i] = ol[i]
+            i += 1
+        ast.nk = nk2
+        ast.na = na2
+        ast.nb = nb2
+        ast.nc = nc2
+        ast.nd = nd2
+        ast.nline = nl2
+        ast.ncap = ncap
+    let id: int = ast.ncount
+    ast.nk[id] = k
+    ast.na[id] = a
+    ast.nb[id] = b
+    ast.nc[id] = c
+    ast.nd[id] = d
+    ast.nline[id] = ln
+    ast.ncount = id + 1
+    return id
+
+fn v3_ast_commit_list(ast: V3Ast, tmp: i64[], n: int) -> int:
+    let start: int = ast.lcount
+    if start + n > ast.lcap:
+        let mut ncap: int = ast.lcap * 2
+        while ncap < start + n: ncap = ncap * 2
+        let np: i64[] = i64_buf(ncap)
+        let op: i64[] = ast.list_pool
+        let mut i: int = 0
+        while i < start:
+            np[i] = op[i]
+            i += 1
+        ast.list_pool = np
+        ast.lcap = ncap
+    let lp: i64[] = ast.list_pool
+    let mut j: int = 0
+    while j < n:
+        lp[start + j] = tmp[j]
+        j += 1
+    ast.lcount = start + n
+    return start
+
+fn v3_decode_str_lit(ast: V3Ast, pos: int, raw_len: int) -> int:
+    let src: bytes = ast.src
+    let sp: ByteBuf = ast.str_pool
+    let out_off: int = sp.len
+    let mut i: int = pos + 1
+    let end: int = pos + raw_len - 1
+    while i < end:
+        let c: int = src[i]
+        if c == 92 and i + 1 < end:
+            let esc: int = src[i + 1]
+            if esc == 110: bb_u8(sp, 10)
+            elif esc == 114: bb_u8(sp, 13)
+            elif esc == 116: bb_u8(sp, 9)
+            elif esc == 48: bb_u8(sp, 0)
+            else: bb_u8(sp, esc)
+            i += 2
+        else:
+            bb_u8(sp, c)
+            i += 1
+    return out_off
+
+fn v3_parse_int_bytes(src: bytes, pos: int, n: int) -> int:
+    let mut v: int = 0
+    let mut i: int = 0
+    if n > 2 and src[pos] == 48 and (src[pos + 1] == 120 or src[pos + 1] == 88):
+        i = 2
+        while i < n:
+            let c: int = src[pos + i]
+            let mut d: int = 0
+            if c >= 48 and c <= 57: d = c - 48
+            elif c >= 65 and c <= 70: d = c - 55
+            else: d = c - 87
+            v = (v << 4) | d
+            i += 1
+        return v
+    while i < n:
+        let c: int = src[pos + i]
+        if c != 95:
+            v = (v * 10) + (c - 48)
+        i += 1
+    return v
+
+struct V3Parser { lx: V3Lex, ast: V3Ast, cur: int }
+
+fn p_kind(p: V3Parser) -> int:
+    return p.lx.tk_kind[p.cur]
+
+fn p_line(p: V3Parser) -> int:
+    return p.lx.tk_line[p.cur]
+
+fn p_skip_nl(p: V3Parser) -> int:
+    while p_kind(p) == TK_NEWLINE:
+        p.cur = p.cur + 1
+    return 0
+
+fn p_parse_primary(p: V3Parser) -> int:
+    let k: int = p_kind(p)
+    let ln: int = p_line(p)
+    let pos: int = p.lx.tk_pos[p.cur]
+    let n: int = p.lx.tk_len[p.cur]
+    if k == TK_STR:
+        p.cur = p.cur + 1
+        let soff: int = v3_decode_str_lit(p.ast, pos, n)
+        let slen: int = p.ast.str_pool.len - soff
+        return v3_ast_node(p.ast, ND_LIT_STR, soff, slen, 0, 0, ln)
+    if k == TK_INT:
+        p.cur = p.cur + 1
+        let v: int = v3_parse_int_bytes(p.lx.src, pos, n)
+        return v3_ast_node(p.ast, ND_LIT_INT, v, 0, 0, 0, ln)
+    if k == KW_TRUE:
+        p.cur = p.cur + 1
+        return v3_ast_node(p.ast, ND_LIT_BOOL, 1, 0, 0, 0, ln)
+    if k == KW_FALSE:
+        p.cur = p.cur + 1
+        return v3_ast_node(p.ast, ND_LIT_BOOL, 0, 0, 0, 0, ln)
+    if k == KW_NULL:
+        p.cur = p.cur + 1
+        return v3_ast_node(p.ast, ND_LIT_NULL, 0, 0, 0, 0, ln)
+    if k == TK_MINUS:
+        p.cur = p.cur + 1
+        let opd: int = p_parse_primary(p)
+        return v3_ast_node(p.ast, ND_UNOP, TK_MINUS, opd, 0, 0, ln)
+    if k == TK_LPAREN:
+        p.cur = p.cur + 1
+        let inner: int = p_parse_expr(p)
+        if p_kind(p) == TK_RPAREN: p.cur = p.cur + 1
+        return inner
+    if k == TK_IDENT:
+        p.cur = p.cur + 1
+        return v3_ast_node(p.ast, ND_IDENT, pos, n, 0, 0, ln)
+    p.cur = p.cur + 1
+    return v3_ast_node(p.ast, ND_LIT_NULL, 0, 0, 0, 0, ln)
+
+fn p_parse_mul(p: V3Parser) -> int:
+    let mut left: int = p_parse_primary(p)
+    while p_kind(p) == TK_STAR or p_kind(p) == TK_SLASH or p_kind(p) == TK_PERCENT:
+        let op: int = p_kind(p)
+        let ln: int = p_line(p)
+        p.cur = p.cur + 1
+        let right: int = p_parse_primary(p)
+        left = v3_ast_node(p.ast, ND_BINOP, op, left, right, 0, ln)
+    return left
+
+fn p_parse_expr(p: V3Parser) -> int:
+    let mut left: int = p_parse_mul(p)
+    while p_kind(p) == TK_PLUS or p_kind(p) == TK_MINUS:
+        let op: int = p_kind(p)
+        let ln: int = p_line(p)
+        p.cur = p.cur + 1
+        let right: int = p_parse_mul(p)
+        left = v3_ast_node(p.ast, ND_BINOP, op, left, right, 0, ln)
+    return left
+
+fn p_parse_stmt(p: V3Parser) -> int:
+    let k: int = p_kind(p)
+    let ln: int = p_line(p)
+    if k == KW_PRINT:
+        p.cur = p.cur + 1
+        if p_kind(p) == TK_LPAREN: p.cur = p.cur + 1
+        let args_tmp: i64[] = i64_buf(16)
+        let mut argc: int = 0
+        if p_kind(p) != TK_RPAREN and p_kind(p) != TK_EOF:
+            while true:
+                args_tmp[argc] = p_parse_expr(p)
+                argc += 1
+                if p_kind(p) == TK_COMMA:
+                    p.cur = p.cur + 1
+                else:
+                    break
+        if p_kind(p) == TK_RPAREN: p.cur = p.cur + 1
+        p_skip_nl(p)
+        let astart: int = v3_ast_commit_list(p.ast, args_tmp, argc)
+        return v3_ast_node(p.ast, ND_PRINT, astart, argc, 0, 0, ln)
+    if k == KW_RETURN:
+        p.cur = p.cur + 1
+        let mut ex: int = -1
+        if p_kind(p) != TK_NEWLINE and p_kind(p) != TK_DEDENT and p_kind(p) != TK_EOF:
+            ex = p_parse_expr(p)
+        p_skip_nl(p)
+        return v3_ast_node(p.ast, ND_RETURN, ex, 0, 0, 0, ln)
+    if k == KW_GRAN:
+        p.cur = p.cur + 1
+        if p_kind(p) == TK_COLON: p.cur = p.cur + 1
+        p_skip_nl(p)
+        let body_tmp: i64[] = i64_buf(256)
+        let mut bcnt: int = 0
+        if p_kind(p) == TK_INDENT:
+            p.cur = p.cur + 1
+            while p_kind(p) != TK_DEDENT and p_kind(p) != TK_EOF:
+                p_skip_nl(p)
+                if p_kind(p) == TK_DEDENT or p_kind(p) == TK_EOF: break
+                body_tmp[bcnt] = p_parse_stmt(p)
+                bcnt += 1
+            if p_kind(p) == TK_DEDENT: p.cur = p.cur + 1
+        let bstart: int = v3_ast_commit_list(p.ast, body_tmp, bcnt)
+        return v3_ast_node(p.ast, ND_GRANMAIN, bstart, bcnt, 0, 0, ln)
+    // Skip unrecognized token line safely
+    while p_kind(p) != TK_NEWLINE and p_kind(p) != TK_DEDENT and p_kind(p) != TK_EOF:
+        p.cur = p.cur + 1
+    p_skip_nl(p)
+    return v3_ast_node(p.ast, ND_LIT_NULL, 0, 0, 0, 0, ln)
+
+fn v3_parse_program(lx: V3Lex) -> V3Ast:
+    let ast: V3Ast = v3_ast_new(lx.src)
+    ast.err_count = lx.err_count
+    let p: V3Parser = V3Parser(lx, ast, 0)
+    let top_tmp: i64[] = i64_buf(256)
+    let mut tcnt: int = 0
+    while p_kind(p) != TK_EOF:
+        p_skip_nl(p)
+        if p_kind(p) == TK_EOF: break
+        top_tmp[tcnt] = p_parse_stmt(p)
+        tcnt += 1
+    let tstart: int = v3_ast_commit_list(ast, top_tmp, tcnt)
+    v3_ast_node(ast, ND_PROGRAM, tstart, tcnt, 0, 0, 1)
+    return ast

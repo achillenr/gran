@@ -71,15 +71,15 @@ def bench_runs(cmd, runs: int):
     return check, statistics.median(times), min(times)
 
 
-def compile_targets(extra_gran_flags):
+def compile_targets(extra_gran_flags, compiler_path):
     gran_exe = BENCH_DIR / "_bench_gran.exe"
     hello_exe = BENCH_DIR / "_hello.exe"
     compute_exe = BENCH_DIR / "_bench_compute.exe"
     c_exe = BENCH_DIR / "_bench_c.exe"
 
-    run_cmd([str(GRAN_DIRECT), str(BENCH_DIR / "bench_suite.gran"), "-o", str(gran_exe)] + extra_gran_flags)
-    run_cmd([str(GRAN_DIRECT), str(BENCH_DIR / "hello.gran"), "-o", str(hello_exe)] + extra_gran_flags)
-    run_cmd([str(GRAN_DIRECT), str(BENCH_DIR / "bench_compute.gran"), "-o", str(compute_exe)] + extra_gran_flags)
+    run_cmd([str(compiler_path), str(BENCH_DIR / "bench_suite.gran"), "-o", str(gran_exe)] + extra_gran_flags)
+    run_cmd([str(compiler_path), str(BENCH_DIR / "hello.gran"), "-o", str(hello_exe)] + extra_gran_flags)
+    run_cmd([str(compiler_path), str(BENCH_DIR / "bench_compute.gran"), "-o", str(compute_exe)] + extra_gran_flags)
     run_cmd(["gcc", "-O2", str(BENCH_DIR / "bench_c.c"), "-lm", "-o", str(c_exe)])
     return gran_exe, hello_exe, compute_exe, c_exe
 
@@ -105,18 +105,21 @@ def measure_self_compile(runs: int):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--runs", type=int, default=5, help="Number of runs per benchmark (median)")
-    parser.add_argument("--save-baseline", action="store_true", help="Save results to baseline_v23.json")
+    parser.add_argument("--save-baseline", action="store_true", help="Save results to baseline file")
+    parser.add_argument("--baseline", default=str(BASELINE_PATH), help="Path to baseline JSON")
+    parser.add_argument("--compiler", default=str(GRAN_DIRECT), help="Path to Gran compiler executable")
     parser.add_argument("--skip-python", action="store_true", help="Skip Python runs (use baseline values)")
-    parser.add_argument("--gran-flag", action="append", default=[], help="Extra flag passed to gran_direct.exe")
+    parser.add_argument("--gran-flag", action="append", default=[], help="Extra flag passed to compiler")
     parser.add_argument("--only", nargs="*", help="Run only specific benchmarks")
     args = parser.parse_args()
 
+    base_path = Path(args.baseline)
     baseline = {}
-    if BASELINE_PATH.exists():
-        baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
+    if base_path.exists():
+        baseline = json.loads(base_path.read_text(encoding="utf-8"))
 
-    print(f"[build] Compiling Gran & C (-O2) benchmark binaries (flags: {args.gran_flag})...")
-    gran_exe, hello_exe, compute_exe, c_exe = compile_targets(args.gran_flag)
+    print(f"[build] Compiling Gran & C (-O2) benchmark binaries (compiler: {args.compiler}, flags: {args.gran_flag})...")
+    gran_exe, hello_exe, compute_exe, c_exe = compile_targets(args.gran_flag, Path(args.compiler))
 
     results = {"benchmarks": {}, "sizes": {}, "self_compile_ms": 0.0}
     selected = set(args.only) if args.only else None
@@ -186,8 +189,8 @@ def main():
         )
 
     if args.save_baseline:
-        BASELINE_PATH.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
-        print(f"\n[saved] Baseline written to {BASELINE_PATH}")
+        base_path.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+        print(f"\n[saved] Baseline written to {base_path}")
 
     # Clean temporary binaries
     for p in (gran_exe, hello_exe, compute_exe, c_exe):

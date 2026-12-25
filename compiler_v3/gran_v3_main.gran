@@ -1,0 +1,182 @@
+// ===================================================================
+// COMPILER_V3/GRAN_V3_MAIN.GRAN
+// Driver CLI du compilateur natif Gran v3.0 (100% pur machine PE32+)
+// ===================================================================
+
+import "v3_backend_x64.gran"
+import "v3_pe.gran"
+import "v3_frontend.gran"
+import "v3_rt.gran"
+
+fn v3_eval_const_int(ast: V3Ast, nd: int) -> int:
+    let k: int = ast.nk[nd]
+    if k == ND_LIT_INT: return ast.na[nd]
+    if k == ND_UNOP and ast.na[nd] == TK_MINUS:
+        return -v3_eval_const_int(ast, ast.nb[nd])
+    if k == ND_BINOP:
+        let op: int = ast.na[nd]
+        let l: int = v3_eval_const_int(ast, ast.nb[nd])
+        let r: int = v3_eval_const_int(ast, ast.nc[nd])
+        if op == TK_PLUS: return l + r
+        if op == TK_MINUS: return l - r
+        if op == TK_STAR: return l * r
+        if op == TK_SLASH and r != 0: return l / r
+        if op == TK_PERCENT and r != 0: return l % r
+    return 0
+
+fn v3_compile_jalon0(src_bytes: bytes, out_path: string) -> bool:
+    let lx: V3Lex = v3_tokenize(src_bytes)
+    let ast: V3Ast = v3_parse_program(lx)
+    if ast.err_count > 0:
+        return false
+
+    let text: ByteBuf = bb_new(4096)
+    let rdata: ByteBuf = bb_new(1024)
+    let rdata_patches = []
+    let pdata_entries = []
+    let iat_patches = []
+    let rt_table = {}
+
+    // Saut initial vers entry point main
+    let jmp_entry: int = x_jmp_ph(text)
+
+    // Determiner les helpers runtime necessaires (tree-shaking strict)
+    let prog_id: int = ast.ncount - 1
+    let p_start: int = ast.na[prog_id]
+    let p_len: int = ast.nb[prog_id]
+    let mut need_print: bool = false
+    let mut need_print_i64: bool = false
+    let mut pi: int = 0
+    while pi < p_len:
+        let st: int = ast.list_pool[p_start + pi]
+        if ast.nk[st] == ND_GRANMAIN:
+            let bs: int = ast.na[st]
+            let bl: int = ast.nb[st]
+            let mut bi: int = 0
+            while bi < bl:
+                let bst: int = ast.list_pool[bs + bi]
+                if ast.nk[bst] == ND_PRINT:
+                    need_print = true
+                    let as0: int = ast.na[bst]
+                    let al0: int = ast.nb[bst]
+                    let mut ai: int = 0
+                    while ai < al0:
+                        let a_nd: int = ast.list_pool[as0 + ai]
+                        if ast.nk[a_nd] != ND_LIT_STR:
+                            need_print_i64 = true
+                        ai += 1
+                bi += 1
+        pi += 1
+
+    if need_print:
+        v3_emit_rt_print_raw(text, rdata, iat_patches, pdata_entries, rt_table)
+    if need_print_i64:
+        v3_emit_rt_print_i64(text, iat_patches, pdata_entries, rt_table)
+
+    // Entry point Win64
+    x_patch_here(text, jmp_entry)
+    let main_start: int = text.len
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_sub_ri(text, RSP, 48)
+    let main_prolog: int = text.len - main_start
+
+    if need_print:
+        // SetConsoleOutputCP(65001) + R12 = GetStdHandle(-11)
+        x_mov_ri64(text, RCX, 65001)
+        v3_call_iat(text, iat_patches, "iat_setconcp")
+        x_mov_ri64(text, RCX, -11)
+        v3_call_iat(text, iat_patches, "iat_std")
+        x_mov_rr(text, R12, RAX)
+
+    let crlf_off: int = v3_rdata_add_cstr(rdata, "\r\n")
+    let sp_off: int = v3_rdata_add_cstr(rdata, " ")
+
+    pi = 0
+    while pi < p_len:
+        let st: int = ast.list_pool[p_start + pi]
+        if ast.nk[st] == ND_GRANMAIN:
+            let bs: int = ast.na[st]
+            let bl: int = ast.nb[st]
+            let mut bi: int = 0
+            while bi < bl:
+                let bst: int = ast.list_pool[bs + bi]
+                if ast.nk[bst] == ND_PRINT:
+                    let as0: int = ast.na[bst]
+                    let al0: int = ast.nb[bst]
+                    let pr_off: int = rt_table["v3_print_raw"]
+                    let mut ai: int = 0
+                    while ai < al0:
+                        if ai > 0:
+                            v3_lea_rdata(text, rdata_patches, RCX, sp_off)
+                            x_mov_ri64(text, RDX, 1)
+                            x_call_rel32(text, pr_off - (text.len + 5))
+                        let a_nd: int = ast.list_pool[as0 + ai]
+                        if ast.nk[a_nd] == ND_LIT_STR:
+                            let roff: int = v3_rdata_add_bytes(rdata, ast.str_pool.data, ast.na[a_nd], ast.nb[a_nd])
+                            v3_lea_rdata(text, rdata_patches, RCX, roff)
+                            x_mov_ri64(text, RDX, ast.nb[a_nd])
+                            x_call_rel32(text, pr_off - (text.len + 5))
+                        else:
+                            let iv: int = v3_eval_const_int(ast, a_nd)
+                            x_mov_ri64(text, RCX, iv)
+                            let pi64_off: int = rt_table["v3_print_i64"]
+                            x_call_rel32(text, pi64_off - (text.len + 5))
+                        ai += 1
+                    v3_lea_rdata(text, rdata_patches, RCX, crlf_off)
+                    x_mov_ri64(text, RDX, 2)
+                    x_call_rel32(text, pr_off - (text.len + 5))
+                elif ast.nk[bst] == ND_RETURN:
+                    let mut rc_val: int = 0
+                    if ast.na[bst] >= 0:
+                        rc_val = v3_eval_const_int(ast, ast.na[bst])
+                    x_mov_ri64(text, RCX, rc_val)
+                    v3_call_iat(text, iat_patches, "iat_exit")
+                bi += 1
+        pi += 1
+
+    x_xor_r32r32(text, RCX, RCX)
+    v3_call_iat(text, iat_patches, "iat_exit")
+
+    pdata_entries.add({
+        "begin_off": main_start,
+        "end_off": text.len,
+        "prolog_size": main_prolog,
+        "alloc_end_off": main_prolog,
+        "frame_size": 48,
+        "has_rbp": true,
+        "pushed_regs": [],
+        "saved_xmms": []
+    })
+
+    return v3_pe_build(out_path, text, rdata, rdata_patches, pdata_entries, iat_patches, [])
+
+gran:
+    if args.length() < 2:
+        print("Usage: gran_v3 <source.gran> [-o <out.exe>] [--release] [--avx2]")
+        return 1
+    let mut in_file = ""
+    let mut out_file = ""
+    let mut i: int = 1
+    while i < args.length():
+        let a = args[i]
+        if a == "-o" and i + 1 < args.length():
+            out_file = args[i + 1]
+            i += 2
+        elif a == "--release" or a == "--avx2":
+            i += 1
+        else:
+            in_file = a
+            i += 1
+    if in_file == "":
+        print("Erreur : fichier source manquant")
+        return 1
+    if out_file == "":
+        out_file = in_file + ".exe"
+    if not file_exists(in_file):
+        print("Erreur : fichier introuvable :", in_file)
+        return 1
+    let src_bytes: bytes = file_read_bytes(in_file)
+    if not v3_compile_jalon0(src_bytes, out_file):
+        return 1
+    return 0

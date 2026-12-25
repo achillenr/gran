@@ -1,0 +1,117 @@
+// ===================================================================
+// COMPILER_V3/V3_RT.GRAN
+// Runtime natif pur machine Gran v3.0 (tree-shaked a la demande)
+// Jalon 0 : I/O console minimal (0 HeapAlloc, 0 NaN-Boxing!)
+// ===================================================================
+
+fn v3_rdata_add_bytes(rdata: ByteBuf, src: bytes, off: int, n: int) -> int:
+    let pos: int = rdata.len
+    bb_write_bytes_slice(rdata, src, off, n)
+    bb_u8(rdata, 0)
+    return pos
+
+fn v3_rdata_add_cstr(rdata: ByteBuf, s: string) -> int:
+    return bb_write_str_z(rdata, s)
+
+fn v3_call_iat(text: ByteBuf, iat_patches, name: string) -> int:
+    let ph: int = x_call_iat_ph(text)
+    iat_patches.add([ph, name])
+    return ph
+
+fn v3_lea_rdata(text: ByteBuf, rdata_patches, dst: int, rdata_off: int) -> int:
+    let lp: int = x_lea_rip(text, dst, 0)
+    rdata_patches.add([lp, rdata_off])
+    return lp
+
+// rt_print_raw(rcx = ptr, rdx = len) - R12 = hStdOut, Win64 ABI strict (48o frame)
+fn v3_emit_rt_print_raw(text: ByteBuf, rdata: ByteBuf, iat_patches, pdata_entries, rt_table) -> int:
+    let fn_start: int = text.len
+    rt_table["v3_print_raw"] = fn_start
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_sub_ri(text, RSP, 48)
+    let prolog_sz: int = text.len - fn_start
+    // WriteFile(hStdOut=r12, lpBuf=rdx, nBytes=r8, lpWritten=r9, lpOverlapped=[rsp+32]=0)
+    x_mov_rr(text, R8, RDX)
+    x_mov_rr(text, RDX, RCX)
+    x_mov_rr(text, RCX, R12)
+    x_lea_rm(text, R9, RSP, 40)
+    x_mov_mi32(text, RSP, 32, 0)
+    v3_call_iat(text, iat_patches, "iat_write")
+    x_mov_rr(text, RSP, RBP)
+    x_pop(text, RBP)
+    x_ret(text)
+    pdata_entries.add({
+        "begin_off": fn_start,
+        "end_off": text.len,
+        "prolog_size": prolog_sz,
+        "alloc_end_off": prolog_sz,
+        "frame_size": 48,
+        "has_rbp": true,
+        "pushed_regs": [],
+        "saved_xmms": []
+    })
+    return fn_start
+
+// rt_print_i64(rcx = raw signed i64) -> formatte sur pile (0 HeapAlloc!)
+fn v3_emit_rt_print_i64(text: ByteBuf, iat_patches, pdata_entries, rt_table) -> int:
+    let fn_start: int = text.len
+    rt_table["v3_print_i64"] = fn_start
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_rbx: int = text.len - fn_start
+    x_push(text, RDI)
+    let p_rdi: int = text.len - fn_start
+    x_sub_ri(text, RSP, 80) // 16-byte aligned (2 pushes + rbp + ret = 32, +80 = 112 -> aligned!)
+    let prolog_sz: int = text.len - fn_start
+
+    x_mov_rr(text, RAX, RCX)
+    x_xor_r32r32(text, RBX, RBX) // neg = 0
+    x_cmp_ri(text, RAX, 0)
+    let jge_pos: int = x_jcc_ph(text, CC_GE)
+    x_mov_ri64(text, RBX, 1)
+    x_neg_r(text, RAX)
+    x_patch_here(text, jge_pos)
+
+    x_lea_rm(text, RDI, RSP, 79)
+    x_xor_r32r32(text, R8, R8) // len = 0
+    x_mov_ri64(text, R9, 10)
+    let loop_pos: int = text.len
+    x_xor_r32r32(text, RDX, RDX)
+    x_div_r(text, R9) // unsigned div (gere INT64_MIN!)
+    x_add_ri(text, RDX, 48)
+    x_dec_r(text, RDI)
+    x_mov_mb_r(text, RDI, 0, RDX)
+    x_inc_r(text, R8)
+    x_test_rr(text, RAX, RAX)
+    x_jcc_to(text, CC_NE, loop_pos)
+
+    x_test_rr(text, RBX, RBX)
+    let jz_ns: int = x_jcc_ph(text, CC_E)
+    x_dec_r(text, RDI)
+    x_mov_m8i(text, RDI, 0, 45) // '-'
+    x_inc_r(text, R8)
+    x_patch_here(text, jz_ns)
+
+    x_mov_rr(text, RCX, RDI)
+    x_mov_rr(text, RDX, R8)
+    let pr_off: int = rt_table["v3_print_raw"]
+    x_call_rel32(text, pr_off - (text.len + 5))
+
+    x_lea_rm(text, RSP, RBP, -16)
+    x_pop(text, RDI)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    pdata_entries.add({
+        "begin_off": fn_start,
+        "end_off": text.len,
+        "prolog_size": prolog_sz,
+        "alloc_end_off": prolog_sz,
+        "frame_size": 80,
+        "has_rbp": true,
+        "pushed_regs": [[p_rbx, RBX], [p_rdi, RDI]],
+        "saved_xmms": []
+    })
+    return fn_start

@@ -1,0 +1,468 @@
+// ===================================================================
+// COMPILER_V3/V3_BACKEND_X64.GRAN
+// Buffer binaire pur `bytes` (0 list 8o/octet, 0 floor/div) +
+// Encodeur x86-64 / SSE2 / AVX2 / FMA3 symbolique natif Gran v3.0
+// ===================================================================
+
+struct ByteBuf { data: bytes, len: int, cap: int }
+
+fn v3_align_up(val: int, align: int) -> int:
+    let mask: int = align - 1
+    return (val + mask) & (~mask)
+
+fn bb_new(cap: int) -> ByteBuf:
+    let mut c: int = cap
+    if c < 64: c = 64
+    return ByteBuf(bytes(c), 0, c)
+
+fn bb_ensure(b: ByteBuf, extra: int) -> int:
+    let need: int = b.len + extra
+    if need <= b.cap:
+        return 0
+    let mut ncap: int = b.cap * 2
+    while ncap < need:
+        ncap = ncap * 2
+    let nb: bytes = bytes(ncap)
+    let ob: bytes = b.data
+    let n: int = b.len
+    let mut i: int = 0
+    while i < n:
+        nb[i] = ob[i]
+        i += 1
+    b.data = nb
+    b.cap = ncap
+    return 0
+
+fn bb_u8(b: ByteBuf, v: int) -> int:
+    if b.len >= b.cap:
+        bb_ensure(b, 64)
+    let d: bytes = b.data
+    let p: int = b.len
+    d[p] = v & 255
+    b.len = p + 1
+    return p
+
+fn bb_u16(b: ByteBuf, v: int) -> int:
+    if b.len + 2 > b.cap:
+        bb_ensure(b, 64)
+    let d: bytes = b.data
+    let p: int = b.len
+    d[p] = v & 255
+    d[p + 1] = (v >> 8) & 255
+    b.len = p + 2
+    return p
+
+fn bb_u32(b: ByteBuf, v: int) -> int:
+    if b.len + 4 > b.cap:
+        bb_ensure(b, 64)
+    let d: bytes = b.data
+    let p: int = b.len
+    d[p] = v & 255
+    d[p + 1] = (v >> 8) & 255
+    d[p + 2] = (v >> 16) & 255
+    d[p + 3] = (v >> 24) & 255
+    b.len = p + 4
+    return p
+
+fn bb_u64(b: ByteBuf, lo: int, hi: int) -> int:
+    let p: int = bb_u32(b, lo)
+    bb_u32(b, hi)
+    return p
+
+fn bb_i64(b: ByteBuf, v: int) -> int:
+    if b.len + 8 > b.cap:
+        bb_ensure(b, 64)
+    let d: bytes = b.data
+    let p: int = b.len
+    d[p] = v & 255
+    d[p + 1] = (v >> 8) & 255
+    d[p + 2] = (v >> 16) & 255
+    d[p + 3] = (v >> 24) & 255
+    d[p + 4] = (v >> 32) & 255
+    d[p + 5] = (v >> 40) & 255
+    if v < 0:
+        d[p + 6] = 255
+        d[p + 7] = 255
+    else:
+        d[p + 6] = 0
+        d[p + 7] = 0
+    b.len = p + 8
+    return p
+
+fn bb_patch_u32(b: ByteBuf, pos: int, v: int) -> int:
+    let d: bytes = b.data
+    d[pos] = v & 255
+    d[pos + 1] = (v >> 8) & 255
+    d[pos + 2] = (v >> 16) & 255
+    d[pos + 3] = (v >> 24) & 255
+    return 0
+
+fn bb_pad_to(b: ByteBuf, target: int) -> int:
+    if target <= b.len:
+        return 0
+    bb_ensure(b, target - b.len)
+    let d: bytes = b.data
+    let mut i: int = b.len
+    while i < target:
+        d[i] = 0
+        i += 1
+    b.len = target
+    return 0
+
+fn bb_copy_from(dst: ByteBuf, src: ByteBuf) -> int:
+    let n: int = src.len
+    if n <= 0:
+        return 0
+    bb_ensure(dst, n)
+    let dd: bytes = dst.data
+    let sd: bytes = src.data
+    let base: int = dst.len
+    let mut i: int = 0
+    while i < n:
+        dd[base + i] = sd[i]
+        i += 1
+    dst.len = base + n
+    return 0
+
+fn bb_write_bytes_slice(b: ByteBuf, src: bytes, start: int, n: int) -> int:
+    if n <= 0:
+        return 0
+    bb_ensure(b, n)
+    let d: bytes = b.data
+    let base: int = b.len
+    let mut i: int = 0
+    while i < n:
+        d[base + i] = src[start + i]
+        i += 1
+    b.len = base + n
+    return base
+
+fn bb_write_str(b: ByteBuf, s: string) -> int:
+    let n: int = s.length()
+    bb_ensure(b, n)
+    let d: bytes = b.data
+    let base: int = b.len
+    let mut i: int = 0
+    while i < n:
+        d[base + i] = ord(s[i])
+        i += 1
+    b.len = base + n
+    return base
+
+fn bb_write_str_z(b: ByteBuf, s: string) -> int:
+    let p: int = bb_write_str(b, s)
+    bb_u8(b, 0)
+    return p
+
+fn bb_to_exact_bytes(b: ByteBuf) -> bytes:
+    let n: int = b.len
+    let out: bytes = bytes(n)
+    let d: bytes = b.data
+    let mut i: int = 0
+    while i < n:
+        out[i] = d[i]
+        i += 1
+    return out
+
+// --- Registres GP (0..15) & XMM/YMM (0..15) ---
+const RAX = 0
+const RCX = 1
+const RDX = 2
+const RBX = 3
+const RSP = 4
+const RBP = 5
+const RSI = 6
+const RDI = 7
+const R8  = 8
+const R9  = 9
+const R10 = 10
+const R11 = 11
+const R12 = 12
+const R13 = 13
+const R14 = 14
+const R15 = 15
+
+const XMM0 = 0
+const XMM1 = 1
+const XMM2 = 2
+const XMM3 = 3
+const XMM4 = 4
+const XMM5 = 5
+const XMM6 = 6
+const XMM7 = 7
+
+// Conditions Jcc / CMOVcc / SETcc (code bas 0..15 : Jcc=0x80+cc, CMOVcc=0x40+cc, SETcc=0x90+cc)
+const CC_O  = 0
+const CC_B  = 2
+const CC_AE = 3
+const CC_E  = 4
+const CC_NE = 5
+const CC_BE = 6
+const CC_A  = 7
+const CC_S  = 8
+const CC_NS = 9
+const CC_P  = 10
+const CC_NP = 11
+const CC_L  = 12
+const CC_GE = 13
+const CC_LE = 14
+const CC_G  = 15
+
+// --- Helpers REX / ModRM / SIB ---
+fn x_modrm(m: int, reg: int, rm: int) -> int:
+    return (m << 6) | ((reg & 7) << 3) | (rm & 7)
+
+fn x_sib(scale: int, idx: int, base: int) -> int:
+    return (scale << 6) | ((idx & 7) << 3) | (base & 7)
+
+fn x_rex_rb(b: ByteBuf, w: int, r: int, rm: int) -> int:
+    let mut rex: int = 64
+    if w != 0: rex = rex | 8
+    if r >= 8: rex = rex | 4
+    if rm >= 8: rex = rex | 1
+    if rex != 64:
+        bb_u8(b, rex)
+    return 0
+
+fn x_rex_rxb(b: ByteBuf, w: int, r: int, ix: int, base: int) -> int:
+    let mut rex: int = 64
+    if w != 0: rex = rex | 8
+    if r >= 8: rex = rex | 4
+    if ix >= 8: rex = rex | 2
+    if base >= 8: rex = rex | 1
+    if rex != 64:
+        bb_u8(b, rex)
+    return 0
+
+fn x_mem(b: ByteBuf, r: int, base: int, disp: int) -> int:
+    let bl: int = base & 7
+    if disp == 0 and bl != 5:
+        bb_u8(b, x_modrm(0, r, base))
+        if bl == 4: bb_u8(b, 36)
+    elif disp >= -128 and disp <= 127:
+        bb_u8(b, x_modrm(1, r, base))
+        if bl == 4: bb_u8(b, 36)
+        bb_u8(b, disp)
+    else:
+        bb_u8(b, x_modrm(2, r, base))
+        if bl == 4: bb_u8(b, 36)
+        bb_u32(b, disp)
+    return 0
+
+fn x_idx(b: ByteBuf, r: int, base: int, idx: int, scale: int, disp: int) -> int:
+    let bl: int = base & 7
+    if disp == 0 and bl != 5:
+        bb_u8(b, x_modrm(0, r, 4))
+        bb_u8(b, x_sib(scale, idx, base))
+    elif disp >= -128 and disp <= 127:
+        bb_u8(b, x_modrm(1, r, 4))
+        bb_u8(b, x_sib(scale, idx, base))
+        bb_u8(b, disp)
+    else:
+        bb_u8(b, x_modrm(2, r, 4))
+        bb_u8(b, x_sib(scale, idx, base))
+        bb_u32(b, disp)
+    return 0
+
+// --- Instructions GP ---
+fn x_mov_rr(b: ByteBuf, dst: int, src: int) -> int:
+    if dst == src: return 0
+    x_rex_rb(b, 1, src, dst)
+    bb_u8(b, 137) // 0x89
+    bb_u8(b, x_modrm(3, src, dst))
+    return 0
+
+fn x_xor_r32r32(b: ByteBuf, dst: int, src: int) -> int:
+    x_rex_rb(b, 0, src, dst)
+    bb_u8(b, 49) // 0x31
+    bb_u8(b, x_modrm(3, src, dst))
+    return 0
+
+fn x_mov_ri64(b: ByteBuf, dst: int, v: int) -> int:
+    if v == 0:
+        return x_xor_r32r32(b, dst, dst)
+    if v > 0 and v <= 2147483647:
+        // mov r32, imm32 (5-6 octets, zero-extend 64-bit!)
+        if dst >= 8: bb_u8(b, 65)
+        bb_u8(b, 184 + (dst & 7))
+        bb_u32(b, v)
+        return 0
+    if v >= -2147483648 and v <= 2147483647:
+        x_rex_rb(b, 1, 0, dst)
+        bb_u8(b, 199)
+        bb_u8(b, x_modrm(3, 0, dst))
+        bb_u32(b, v)
+        return 0
+    x_rex_rb(b, 1, 0, dst)
+    bb_u8(b, 184 + (dst & 7))
+    bb_i64(b, v)
+    return 0
+
+fn x_mov_rm(b: ByteBuf, dst: int, base: int, disp: int) -> int:
+    x_rex_rb(b, 1, dst, base)
+    bb_u8(b, 139)
+    return x_mem(b, dst, base, disp)
+
+fn x_mov_mr(b: ByteBuf, base: int, disp: int, src: int) -> int:
+    x_rex_rb(b, 1, src, base)
+    bb_u8(b, 137)
+    return x_mem(b, src, base, disp)
+
+fn x_mov_mi32(b: ByteBuf, base: int, disp: int, imm: int) -> int:
+    x_rex_rb(b, 1, 0, base)
+    bb_u8(b, 199)
+    x_mem(b, 0, base, disp)
+    bb_u32(b, imm)
+    return 0
+
+fn x_mov_m8i(b: ByteBuf, base: int, disp: int, imm: int) -> int:
+    x_rex_rb(b, 0, 0, base)
+    bb_u8(b, 198)
+    x_mem(b, 0, base, disp)
+    bb_u8(b, imm)
+    return 0
+
+fn x_mov_mb_r(b: ByteBuf, base: int, disp: int, src: int) -> int:
+    let mut rex: int = 64
+    if src >= 8: rex = rex | 4
+    if base >= 8: rex = rex | 1
+    if rex != 64 or src >= 4:
+        bb_u8(b, rex)
+    bb_u8(b, 136) // 0x88
+    return x_mem(b, src, base, disp)
+
+fn x_lea_rm(b: ByteBuf, dst: int, base: int, disp: int) -> int:
+    x_rex_rb(b, 1, dst, base)
+    bb_u8(b, 141) // 0x8D
+    return x_mem(b, dst, base, disp)
+
+fn x_lea_rip(b: ByteBuf, dst: int, disp32: int) -> int:
+    let pos: int = b.len
+    x_rex_rb(b, 1, dst, 0)
+    bb_u8(b, 141)
+    bb_u8(b, x_modrm(0, dst, 5))
+    bb_u32(b, disp32)
+    return pos
+
+fn x_alu_rr(b: ByteBuf, opc: int, dst: int, src: int) -> int:
+    x_rex_rb(b, 1, src, dst)
+    bb_u8(b, opc)
+    bb_u8(b, x_modrm(3, src, dst))
+    return 0
+
+fn x_add_rr(b: ByteBuf, dst: int, src: int) -> int: return x_alu_rr(b, 1, dst, src)
+fn x_sub_rr(b: ByteBuf, dst: int, src: int) -> int: return x_alu_rr(b, 41, dst, src)
+fn x_and_rr(b: ByteBuf, dst: int, src: int) -> int: return x_alu_rr(b, 33, dst, src)
+fn x_or_rr(b: ByteBuf, dst: int, src: int) -> int:  return x_alu_rr(b, 9, dst, src)
+fn x_xor_rr(b: ByteBuf, dst: int, src: int) -> int: return x_alu_rr(b, 49, dst, src)
+fn x_cmp_rr(b: ByteBuf, dst: int, src: int) -> int: return x_alu_rr(b, 57, dst, src)
+fn x_test_rr(b: ByteBuf, dst: int, src: int) -> int: return x_alu_rr(b, 133, dst, src)
+
+fn x_alu_ri(b: ByteBuf, ext: int, dst: int, imm: int) -> int:
+    x_rex_rb(b, 1, 0, dst)
+    if imm >= -128 and imm <= 127:
+        bb_u8(b, 131) // 0x83
+        bb_u8(b, x_modrm(3, ext, dst))
+        bb_u8(b, imm)
+    else:
+        bb_u8(b, 129) // 0x81
+        bb_u8(b, x_modrm(3, ext, dst))
+        bb_u32(b, imm)
+    return 0
+
+fn x_add_ri(b: ByteBuf, dst: int, imm: int) -> int:
+    if imm == 0: return 0
+    return x_alu_ri(b, 0, dst, imm)
+
+fn x_sub_ri(b: ByteBuf, dst: int, imm: int) -> int:
+    if imm == 0: return 0
+    return x_alu_ri(b, 5, dst, imm)
+
+fn x_cmp_ri(b: ByteBuf, dst: int, imm: int) -> int: return x_alu_ri(b, 7, dst, imm)
+
+fn x_neg_r(b: ByteBuf, dst: int) -> int:
+    x_rex_rb(b, 1, 0, dst)
+    bb_u8(b, 247)
+    bb_u8(b, x_modrm(3, 3, dst))
+    return 0
+
+fn x_inc_r(b: ByteBuf, dst: int) -> int:
+    x_rex_rb(b, 1, 0, dst)
+    bb_u8(b, 255)
+    bb_u8(b, x_modrm(3, 0, dst))
+    return 0
+
+fn x_dec_r(b: ByteBuf, dst: int) -> int:
+    x_rex_rb(b, 1, 0, dst)
+    bb_u8(b, 255)
+    bb_u8(b, x_modrm(3, 1, dst))
+    return 0
+
+fn x_div_r(b: ByteBuf, src: int) -> int:
+    x_rex_rb(b, 1, 0, src)
+    bb_u8(b, 247)
+    bb_u8(b, x_modrm(3, 6, src))
+    return 0
+
+fn x_cmovcc_rr(b: ByteBuf, cc: int, dst: int, src: int) -> int:
+    x_rex_rb(b, 1, dst, src)
+    bb_u8(b, 15)
+    bb_u8(b, 64 + cc) // 0x0F 4x
+    bb_u8(b, x_modrm(3, dst, src))
+    return 0
+
+fn x_push(b: ByteBuf, r: int) -> int:
+    if r >= 8: bb_u8(b, 65)
+    bb_u8(b, 80 + (r & 7))
+    return 0
+
+fn x_pop(b: ByteBuf, r: int) -> int:
+    if r >= 8: bb_u8(b, 65)
+    bb_u8(b, 88 + (r & 7))
+    return 0
+
+fn x_ret(b: ByteBuf) -> int:
+    bb_u8(b, 195)
+    return 0
+
+fn x_jmp_ph(b: ByteBuf) -> int:
+    bb_u8(b, 233) // 0xE9
+    let p: int = b.len
+    bb_u32(b, 0)
+    return p
+
+fn x_jmp_to(b: ByteBuf, target: int) -> int:
+    bb_u8(b, 233)
+    let rel: int = target - (b.len + 4)
+    bb_u32(b, rel)
+    return 0
+
+fn x_jcc_ph(b: ByteBuf, cc: int) -> int:
+    bb_u8(b, 15)
+    bb_u8(b, 128 + cc) // 0x0F 8x
+    let p: int = b.len
+    bb_u32(b, 0)
+    return p
+
+fn x_jcc_to(b: ByteBuf, cc: int, target: int) -> int:
+    bb_u8(b, 15)
+    bb_u8(b, 128 + cc)
+    let rel: int = target - (b.len + 4)
+    bb_u32(b, rel)
+    return 0
+
+fn x_patch_here(b: ByteBuf, ph: int) -> int:
+    return bb_patch_u32(b, ph, b.len - (ph + 4))
+
+fn x_call_rel32(b: ByteBuf, rel: int) -> int:
+    let p: int = b.len
+    bb_u8(b, 232) // 0xE8
+    bb_u32(b, rel)
+    return p
+
+fn x_call_iat_ph(b: ByteBuf) -> int:
+    bb_u8(b, 255) // 0xFF 15 disp32
+    bb_u8(b, 21)
+    let p: int = b.len
+    bb_u32(b, 0)
+    return p

@@ -1,0 +1,140 @@
+{
+  "commit": "3eccea0",
+  "version": "v2.4",
+  "benchmarks": {
+    "fib_typed": {
+      "checksum": 9227465,
+      "gran_ms": 18.95,
+      "c_o2_ms": 11.61,
+      "python_ms": 947.2,
+      "gran_vs_c": 1.63,
+      "py_vs_gran": 50.0
+    },
+    "fib_dyn": {
+      "checksum": 9227465,
+      "gran_ms": 313.3,
+      "c_o2_ms": 11.54,
+      "python_ms": 965.6,
+      "gran_vs_c": 27.14,
+      "py_vs_gran": 3.1
+    },
+    "quicksort": {
+      "checksum": 41906423,
+      "gran_ms": 16.05,
+      "c_o2_ms": 12.54,
+      "python_ms": 216.6,
+      "gran_vs_c": 1.28,
+      "py_vs_gran": 13.5
+    },
+    "sieve": {
+      "checksum": 78498,
+      "gran_ms": 2.28,
+      "c_o2_ms": 2.21,
+      "python_ms": 106.0,
+      "gran_vs_c": 1.03,
+      "py_vs_gran": 46.5
+    },
+    "int_bitwise": {
+      "checksum": 734257273,
+      "gran_ms": 74.49,
+      "c_o2_ms": 71.92,
+      "python_ms": 5739.5,
+      "gran_vs_c": 1.04,
+      "py_vs_gran": 77.0
+    },
+    "fnv1a": {
+      "checksum": 817916794,
+      "gran_ms": 5.63,
+      "c_o2_ms": 5.62,
+      "python_ms": 282.2,
+      "gran_vs_c": 1.0,
+      "py_vs_gran": 50.1
+    },
+    "mandelbrot": {
+      "checksum": 113323,
+      "gran_ms": 17.5,
+      "c_o2_ms": 14.15,
+      "python_ms": 708.0,
+      "gran_vs_c": 1.24,
+      "py_vs_gran": 40.5
+    },
+    "matmul": {
+      "checksum": 25164872,
+      "gran_ms": 15.94,
+      "c_o2_ms": 8.99,
+      "python_ms": 1089.8,
+      "gran_vs_c": 1.77,
+      "py_vs_gran": 68.3
+    },
+    "nbody": {
+      "checksum": -16923,
+      "gran_ms": 42.25,
+      "c_o2_ms": 21.46,
+      "python_ms": 2845.6,
+      "gran_vs_c": 1.97,
+      "py_vs_gran": 67.4
+    },
+    "stack_struct": {
+      "checksum": 500000000,
+      "gran_ms": 28.96,
+      "c_o2_ms": 22.55,
+      "python_ms": 6864.6,
+      "gran_vs_c": 1.28,
+      "py_vs_gran": 237.0
+    },
+    "entity_heap": {
+      "checksum": 10000000,
+      "gran_ms": 91.35,
+      "c_o2_ms": 25.23,
+      "python_ms": 140.6,
+      "gran_vs_c": 3.62,
+      "py_vs_gran": 1.5
+    },
+    "dict_ops": {
+      "checksum": 24999800000,
+      "gran_ms": 26.94,
+      "c_o2_ms": 12.32,
+      "python_ms": 46.7,
+      "gran_vs_c": 2.19,
+      "py_vs_gran": 1.7
+    },
+    "list_ops": {
+      "checksum": 124999750000,
+      "gran_ms": 9.66,
+      "c_o2_ms": 1.77,
+      "python_ms": 31.8,
+      "gran_vs_c": 5.46,
+      "py_vs_gran": 3.3
+    },
+    "string_ops": {
+      "checksum": 316999,
+      "gran_ms": 1.15,
+      "c_o2_ms": 0.52,
+      "python_ms": 0.6,
+      "gran_vs_c": 2.2,
+      "py_vs_gran": 0.5
+    },
+    "mini_lexer": {
+      "checksum": 46250,
+      "gran_ms": 0.54,
+      "c_o2_ms": 0.18,
+      "python_ms": 19.8,
+      "gran_vs_c": 3.01,
+      "py_vs_gran": 36.6
+    },
+    "io_binary": {
+      "checksum": 10485811,
+      "gran_ms": 7.76,
+      "c_o2_ms": 7.9,
+      "python_ms": 8.5,
+      "gran_vs_c": 0.98,
+      "py_vs_gran": 1.1
+    }
+  },
+  "sizes": {
+    "hello_exe": 16384,
+    "bench_compute_exe": 17408,
+    "gran_direct_exe": 1039872
+  },
+  "self_compile_ms": 663.2
+}
