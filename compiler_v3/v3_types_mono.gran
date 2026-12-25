@@ -729,6 +729,23 @@ fn v3_esc_stmts(te: V3TypeEnv, start: int, cnt: int, local_syms: i64[], local_de
             v3_esc_expr(te, ast.nc[st], local_syms, local_decls, lcnt_box[0], 0)
             let bblk_ei: int = ast.nd[st]
             v3_esc_stmts(te, ast.na[bblk_ei], ast.nb[bblk_ei], local_syms, local_decls, lcnt_box)
+        elif k == ND_MATCH:
+            v3_esc_expr(te, ast.na[st], local_syms, local_decls, lcnt_box[0], 0)
+            let ma_st: int = ast.nb[st]
+            let ma_cnt: int = ast.nc[st]
+            let mut mai: int = 0
+            while mai < ma_cnt:
+                let arm_e: int = ast.list_pool[ma_st + mai]
+                let ab_e: int = ast.nd[arm_e]
+                if ab_e >= 0 and ast.nk[ab_e] == ND_BLOCK:
+                    v3_esc_stmts(te, ast.na[ab_e], ast.nb[ab_e], local_syms, local_decls, lcnt_box)
+                elif ab_e >= 0:
+                    v3_esc_expr(te, ab_e, local_syms, local_decls, lcnt_box[0], 0)
+                mai += 1
+        elif k == ND_DEFER:
+            let db_e: int = ast.na[st]
+            if db_e >= 0 and ast.nk[db_e] == ND_BLOCK:
+                v3_esc_stmts(te, ast.na[db_e], ast.nb[db_e], local_syms, local_decls, lcnt_box)
         elif k == ND_IF:
             v3_esc_expr(te, ast.na[st], local_syms, local_decls, lcnt_box[0], 0)
             v3_esc_stmts(te, ast.nb[st], ast.nc[st], local_syms, local_decls, lcnt_box)

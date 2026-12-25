@@ -1,0 +1,143 @@
+{
+  "runs": 5,
+  "benchmarks": {
+    "nqueens": {
+      "checksum": 14200,
+      "gran_ms": 49.342,
+      "gcc_o3_ms": 34.906,
+      "clang_o3_ms": 40.201,
+      "rust_o3_ms": 37.821,
+      "java25_ms": 42.141,
+      "node24_ms": 59.535,
+      "python311_ms": 694.025,
+      "gran_vs_gcc": 1.41
+    },
+    "heapsort_bsearch": {
+      "checksum": 13217768261,
+      "gran_ms": 29.465,
+      "gcc_o3_ms": 26.698,
+      "clang_o3_ms": 26.157,
+      "rust_o3_ms": 27.893,
+      "java25_ms": 29.631,
+      "node24_ms": 37.111,
+      "python311_ms": 959.185,
+      "gran_vs_gcc": 1.1
+    },
+    "dijkstra_grid": {
+      "checksum": 70591760,
+      "gran_ms": 1.31,
+      "gcc_o3_ms": 0.681,
+      "clang_o3_ms": 0.934,
+      "rust_o3_ms": 0.995,
+      "java25_ms": 1.828,
+      "node24_ms": 2.212,
+      "python311_ms": 44.376,
+      "gran_vs_gcc": 1.92
+    },
+    "game_of_life": {
+      "checksum": 169687960,
+      "gran_ms": 51.459,
+      "gcc_o3_ms": 3.268,
+      "clang_o3_ms": 13.973,
+      "rust_o3_ms": 35.731,
+      "java25_ms": 19.71,
+      "node24_ms": 33.649,
+      "python311_ms": 2370.131,
+      "gran_vs_gcc": 15.75
+    },
+    "lu_solve": {
+      "checksum": 2424469,
+      "gran_ms": 1.997,
+      "gcc_o3_ms": 0.865,
+      "clang_o3_ms": 0.537,
+      "rust_o3_ms": 0.638,
+      "java25_ms": 1.273,
+      "node24_ms": 2.98,
+      "python311_ms": 143.52,
+      "gran_vs_gcc": 2.31
+    },
+    "raytrace": {
+      "checksum": 2185624,
+      "gran_ms": 2.87,
+      "gcc_o3_ms": 1.912,
+      "clang_o3_ms": 2.032,
+      "rust_o3_ms": 2.029,
+      "java25_ms": 1.833,
+      "node24_ms": 2.821,
+      "python311_ms": 163.009,
+      "gran_vs_gcc": 1.5
+    },
+    "chacha20_crc32": {
+      "checksum": 1815168307,
+      "gran_ms": 21.848,
+      "gcc_o3_ms": 7.17,
+      "clang_o3_ms": 6.709,
+      "rust_o3_ms": 6.994,
+      "java25_ms": 8.61,
+      "node24_ms": 12.533,
+      "python311_ms": 2120.416,
+      "gran_vs_gcc": 3.05
+    },
+    "bst_heap": {
+      "checksum": 20501312,
+      "gran_ms": 14.798,
+      "gcc_o3_ms": 12.727,
+      "clang_o3_ms": 15.719,
+      "rust_o3_ms": 16.307,
+      "java25_ms": 15.431,
+      "node24_ms": 16.695,
+      "python311_ms": 126.39,
+      "gran_vs_gcc": 1.16
+    },
+    "bytecode_vm": {
+      "checksum": 289072425,
+      "gran_ms": 7.899,
+      "gcc_o3_ms": 4.419,
+      "clang_o3_ms": 3.2,
+      "rust_o3_ms": 2.976,
+      "java25_ms": 3.021,
+      "node24_ms": 16.346,
+      "python311_ms": 296.778,
+      "gran_vs_gcc": 1.79
+    },
+    "csv_parse_agg": {
+      "checksum": 24362987632,
+      "gran_ms": 2.837,
+      "gcc_o3_ms": 3.905,
+      "clang_o3_ms": 4.716,
+      "rust_o3_ms": 4.437,
+      "java25_ms": 5.889,
+      "node24_ms": 5.877,
+      "python311_ms": 19.94,
+      "gran_vs_gcc": 0.73
+    },
+    "list_pipeline": {
+      "checksum": 127112001628,
+      "gran_ms": 1.59,
+      "gcc_o3_ms": 1.678,
+      "clang_o3_ms": 1.564,
+      "rust_o3_ms": 1.586,
+      "java25_ms": 1.843,
+      "node24_ms": 4.45,
+      "python311_ms": 31.753,
+      "gran_vs_gcc": 0.95
+    },
+    "protocol_fsm": {
+      "checksum": 38945245348,
+      "gran_ms": 2.139,
+      "gcc_o3_ms": 1.197,
+      "clang_o3_ms": 1.302,
+      "rust_o3_ms": 1.587,
+      "java25_ms": 0.834,
+      "node24_ms": 2.161,
+      "python311_ms": 88.984,
+      "gran_vs_gcc": 1.79
+    }
+  },
+  "sizes": {
+    "gran_exe": 26624,
+    "gcc_exe": 80951,
+    "clang_exe": 163328,
+    "rust_exe": 207360
+  }
+}

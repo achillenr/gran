@@ -35,6 +35,27 @@ Langage de programmation compilé et **véritablement auto-hébergé** (*Stage-2
 | **Taille compilateur** | 967.0 KB | 1015.5 KB | **301.0 KB** | — | — | **3.4× plus petit** | — |
 | **Taille `hello.exe`** | 21.5 KB | 16.0 KB | **3.5 KB** | — | — | **4.6× plus petit** | — |
 
+### Benchmarks impartiaux multi-langages (`benchmarks/unbiased/`, 0 raccourci spécifique)
+
+12 algorithmes réels couvrant tout le langage (récursion backtracking, tri + recherche binaire, graphes Dijkstra, stencil 2D `bytes`, solveur linéaire LU `f64`, raytracer 3D, ChaCha20 + CRC32, arbre BST tas échappant, VM bytecode `enum`/`match`, parsing CSV + `dict`, listes dynamiques, FSM binaire `match`/`defer`), **checksums 100 % identiques sur les 7 langages** (médiane de 5 runs, timer interne haute résolution, 3 warmups JIT pour Java 25 et Node 24) :
+
+| Benchmark | **Gran v3.0** | C (`gcc 15 -O3`) | C (`clang 18 -O3`) | Rust (`1.100 -O3`) | Java 25 (JIT) | Node 24 (V8) | Python 3.11 | **Gran / GCC** |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `csv_parse_agg` | **2.84 ms** | 3.90 ms | 4.72 ms | 4.44 ms | 5.89 ms | 5.88 ms | 19.9 ms | **0.73×** |
+| `list_pipeline` | **1.59 ms** | 1.68 ms | 1.56 ms | 1.59 ms | 1.84 ms | 4.45 ms | 31.8 ms | **0.95×** |
+| `heapsort_bsearch` | **29.46 ms** | 26.70 ms | 26.16 ms | 27.89 ms | 29.63 ms | 37.11 ms | 959.2 ms | **1.10×** |
+| `bst_heap` (40k tas) | **14.80 ms** | 12.73 ms | 15.72 ms | 16.31 ms | 15.43 ms | 16.70 ms | 126.4 ms | **1.16×** |
+| `nqueens` (N=12) | **49.34 ms** | 34.91 ms | 40.20 ms | 37.82 ms | 42.14 ms | 59.53 ms | 694.0 ms | **1.41×** |
+| `raytrace` (3D) | **2.87 ms** | 1.91 ms | 2.03 ms | 2.03 ms | 1.83 ms | 2.82 ms | 163.0 ms | **1.50×** |
+| `bytecode_vm` | **7.90 ms** | 4.42 ms | 3.20 ms | 2.98 ms | 3.02 ms | 16.35 ms | 296.8 ms | **1.79×** |
+| `protocol_fsm` | **2.14 ms** | 1.20 ms | 1.30 ms | 1.59 ms | 0.83 ms | 2.16 ms | 89.0 ms | **1.79×** |
+| `dijkstra_grid` | **1.31 ms** | 0.68 ms | 0.93 ms | 0.99 ms | 1.83 ms | 2.21 ms | 44.4 ms | **1.92×** |
+| `lu_solve` (N=200) | **2.00 ms** | 0.86 ms | 0.54 ms | 0.64 ms | 1.27 ms | 2.98 ms | 143.5 ms | **2.31×** |
+| `chacha20_crc32` | **21.85 ms** | 7.17 ms | 6.71 ms | 6.99 ms | 8.61 ms | 12.53 ms | 2120.4 ms | **3.05×** |
+| `game_of_life` | **51.46 ms** | 3.27 ms | 13.97 ms | 35.73 ms | 19.71 ms | 33.65 ms | 2370.1 ms | **15.75×** |
+| **Moy. géométrique** | **1.00×** | **1.81×** | **1.60×** | **1.43×** | **1.35×** | **0.78×** *(Gran plus rapide)* | **~45×** | — |
+| **Taille binaire** | **26.0 KB** | 79.1 KB | 159.5 KB | 202.5 KB | — | — | — | **3.0×–7.8× plus petit** |
+
 ## Exemple
 
 ```gran

@@ -1,0 +1,942 @@
+// ===================================================================
+// GRAN v3.0 — UNBIASED FULL-LANGUAGE BENCHMARK SUITE (12 WORKLOADS)
+// Zero pattern-matched kernels. Exercises every language subsystem.
+// ===================================================================
+
+extern "kernel32.dll" fn qpc "QueryPerformanceCounter" (p: ptr) -> i32
+extern "kernel32.dll" fn qpf "QueryPerformanceFrequency" (p: ptr) -> i32
+
+struct Vec3 { x: float, y: float, z: float }
+
+struct BstNode {
+    key: int,
+    val: int,
+    left: BstNode,
+    right: BstNode
+}
+
+struct FsmState {
+    st: int,
+    pkt_type: int,
+    pkt_len: int,
+    pos: int,
+    xor_acc: int,
+    pkt_sum: int,
+    valid_pkts: int,
+    total_payload: int,
+    type1: int,
+    type2: int,
+    type3: int,
+    type4: int
+}
+
+enum VmOp:
+    PUSH
+    ADD
+    SUB
+    MUL
+    DUP
+    SWAP
+    LT
+    JZ
+    JMP
+    LOAD
+    STORE
+    MOD
+    HALT
+
+enum ProtoSt:
+    SYNC
+    TYPE
+    LEN
+    PAYLOAD
+    CHECK
+
+// --- 1. N-Queens (N=12, recursive backtracking with 3 state arrays) ---
+fn nq_solve(row: int, n: int, col: i64[], d1: i64[], d2: i64[]) -> int:
+    if row == n:
+        return 1
+    let mut cnt: int = 0
+    let mut c: int = 0
+    while c < n:
+        let k1: int = row + c
+        let k2: int = row - c + n
+        if col[c] == 0 and d1[k1] == 0 and d2[k2] == 0:
+            col[c] = 1
+            d1[k1] = 1
+            d2[k2] = 1
+            cnt += nq_solve(row + 1, n, col, d1, d2)
+            col[c] = 0
+            d1[k1] = 0
+            d2[k2] = 0
+        c += 1
+    return cnt
+
+fn bench_nqueens() -> int:
+    let n: int = 12
+    let col: i64[] = i64_buf(n)
+    let d1: i64[] = i64_buf(2 * n + 2)
+    let d2: i64[] = i64_buf(2 * n + 2)
+    return nq_solve(0, n, col, d1, d2)
+
+// --- 2. Heapsort (200k i64) + 200k Binary Searches ---
+fn hs_sift_down(a: i64[], start: int, end_i: int) -> int:
+    let mut root: int = start
+    while true:
+        let child: int = root * 2 + 1
+        if child > end_i:
+            break
+        let mut sw: int = root
+        if a[sw] < a[child]:
+            sw = child
+        if child + 1 <= end_i and a[sw] < a[child + 1]:
+            sw = child + 1
+        if sw == root:
+            break
+        let tmp: int = a[root]
+        a[root] = a[sw]
+        a[sw] = tmp
+        root = sw
+    return 0
+
+fn bsearch_i64(a: i64[], n: int, target: int) -> int:
+    let mut lo: int = 0
+    let mut hi: int = n - 1
+    while lo <= hi:
+        let mid: int = lo + ((hi - lo) >> 1)
+        let v: int = a[mid]
+        if v == target:
+            return mid
+        elif v < target:
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return -1
+
+fn bench_heapsort_bsearch() -> int:
+    let n: int = 200000
+    let a: i64[] = i64_buf(n)
+    let mut seed: int = 42
+    let mut i: int = 0
+    while i < n:
+        seed = (seed * 1664525 + 1013904223) & 2147483647
+        a[i] = seed
+        i += 1
+    let mut st: int = (n - 2) >> 1
+    while st >= 0:
+        hs_sift_down(a, st, n - 1)
+        st -= 1
+    let mut en: int = n - 1
+    while en > 0:
+        let tmp: int = a[en]
+        a[en] = a[0]
+        a[0] = tmp
+        en -= 1
+        hs_sift_down(a, 0, en)
+    let mut found_sum: int = 0
+    let mut q: int = 0
+    while q < n:
+        let mut tgt: int = 0
+        if (q & 1) == 0:
+            tgt = a[(q * 31) % n]
+        else:
+            tgt = (q * 7919 + 13) & 2147483647
+        let pos: int = bsearch_i64(a, n, tgt)
+        if pos >= 0:
+            found_sum += pos
+        q += 1
+    return a[0] + a[n >> 1] + a[n - 1] + found_sum
+
+// --- 3. Dijkstra Shortest Path on Weighted 160x160 Grid (25,600 nodes) ---
+fn pq_push(hv: i64[], hd: i64[], hlen: int, v: int, d: int) -> int:
+    let mut idx: int = hlen
+    hv[idx] = v
+    hd[idx] = d
+    while idx > 0:
+        let p: int = (idx - 1) >> 1
+        if hd[p] <= hd[idx]:
+            break
+        let tv: int = hv[p]
+        let td: int = hd[p]
+        hv[p] = hv[idx]
+        hd[p] = hd[idx]
+        hv[idx] = tv
+        hd[idx] = td
+        idx = p
+    return hlen + 1
+
+fn pq_pop_fix(hv: i64[], hd: i64[], nlen: int) -> int:
+    let mut idx: int = 0
+    while true:
+        let l: int = idx * 2 + 1
+        if l >= nlen:
+            break
+        let mut sm: int = l
+        let r: int = l + 1
+        if r < nlen and hd[r] < hd[l]:
+            sm = r
+        if hd[idx] <= hd[sm]:
+            break
+        let tv: int = hv[idx]
+        let td: int = hd[idx]
+        hv[idx] = hv[sm]
+        hd[idx] = hd[sm]
+        hv[sm] = tv
+        hd[sm] = td
+        idx = sm
+    return 0
+
+fn bench_dijkstra_grid() -> int:
+    let w: int = 160
+    let h: int = 160
+    let nv: int = w * h
+    let inf: int = 1000000000
+    let dist: i64[] = i64_buf(nv)
+    let hv: i64[] = i64_buf(nv * 6)
+    let hd: i64[] = i64_buf(nv * 6)
+    let mut i: int = 0
+    while i < nv:
+        dist[i] = inf
+        i += 1
+    dist[0] = 0
+    let mut hlen: int = pq_push(hv, hd, 0, 0, 0)
+    while hlen > 0:
+        let u: int = hv[0]
+        let d: int = hd[0]
+        hlen -= 1
+        hv[0] = hv[hlen]
+        hd[0] = hd[hlen]
+        if hlen > 0:
+            pq_pop_fix(hv, hd, hlen)
+        if d > dist[u]:
+            continue
+        let ux: int = u % w
+        let uy: int = u / w
+        if ux + 1 < w:
+            let v1: int = u + 1
+            let nd1: int = d + 1 + ((u * 2654435761 + v1 * 1597334677) & 63)
+            if nd1 < dist[v1]:
+                dist[v1] = nd1
+                hlen = pq_push(hv, hd, hlen, v1, nd1)
+        if ux > 0:
+            let v2: int = u - 1
+            let nd2: int = d + 1 + ((u * 2654435761 + v2 * 1597334677) & 63)
+            if nd2 < dist[v2]:
+                dist[v2] = nd2
+                hlen = pq_push(hv, hd, hlen, v2, nd2)
+        if uy + 1 < h:
+            let v3: int = u + w
+            let nd3: int = d + 1 + ((u * 2654435761 + v3 * 1597334677) & 63)
+            if nd3 < dist[v3]:
+                dist[v3] = nd3
+                hlen = pq_push(hv, hd, hlen, v3, nd3)
+        if uy > 0:
+            let v4: int = u - w
+            let nd4: int = d + 1 + ((u * 2654435761 + v4 * 1597334677) & 63)
+            if nd4 < dist[v4]:
+                dist[v4] = nd4
+                hlen = pq_push(hv, hd, hlen, v4, nd4)
+    let mut total: int = 0
+    i = 0
+    while i < nv:
+        total += dist[i]
+        i += 1
+    return total
+
+// --- 4. Conway's Game of Life (256x256, 120 generations on bytes) ---
+fn bench_game_of_life() -> int:
+    let w: int = 256
+    let h: int = 256
+    let sz: int = w * h
+    let mut cur: bytes = bytes(sz)
+    let mut nxt: bytes = bytes(sz)
+    let mut seed: int = 20261225
+    let mut y: int = 1
+    while y < h - 1:
+        let row: int = y * w
+        let mut x: int = 1
+        while x < w - 1:
+            seed = (seed * 1664525 + 1013904223) & 2147483647
+            if ((seed >> 16) & 3) == 0:
+                cur[row + x] = 1
+            x += 1
+        y += 1
+    let mut g: int = 0
+    while g < 120:
+        y = 1
+        while y < h - 1:
+            let r_up: int = (y - 1) * w
+            let r_md: int = y * w
+            let r_dn: int = (y + 1) * w
+            let mut x: int = 1
+            while x < w - 1:
+                let nb: int = cur[r_up + x - 1] + cur[r_up + x] + cur[r_up + x + 1] + cur[r_md + x - 1] + cur[r_md + x + 1] + cur[r_dn + x - 1] + cur[r_dn + x] + cur[r_dn + x + 1]
+                let cell: int = cur[r_md + x]
+                if nb == 3 or (cell == 1 and nb == 2):
+                    nxt[r_md + x] = 1
+                else:
+                    nxt[r_md + x] = 0
+                x += 1
+            y += 1
+        let tmp: bytes = cur
+        cur = nxt
+        nxt = tmp
+        g += 1
+    let mut chk: int = 0
+    let mut idx: int = 0
+    while idx < sz:
+        if cur[idx] != 0:
+            chk += idx + 1
+        idx += 1
+    return chk
+
+// --- 5. General Linear Solver: Gaussian Elimination with Partial Pivoting (N=200) ---
+fn bench_lu_solve() -> int:
+    let n: int = 200
+    let a: f64[] = f64_buf(n * n)
+    let b: f64[] = f64_buf(n)
+    let x: f64[] = f64_buf(n)
+    let mut i: int = 0
+    while i < n:
+        let row: int = i * n
+        let mut j: int = 0
+        while j < n:
+            if i == j:
+                a[row + j] = 20.0 + float(i % 7)
+            else:
+                a[row + j] = float(((i * 31 + j * 17) % 19) - 9) * 0.05
+            j += 1
+        b[i] = float((i * 13 + 7) % 23) * 0.25
+        i += 1
+    i = 0
+    while i < n:
+        let mut piv: int = i
+        let mut max_v: float = a[i * n + i]
+        if max_v < 0.0: max_v = -max_v
+        let mut r: int = i + 1
+        while r < n:
+            let mut v: float = a[r * n + i]
+            if v < 0.0: v = -v
+            if v > max_v:
+                max_v = v
+                piv = r
+            r += 1
+        if piv != i:
+            let ri: int = i * n
+            let rp: int = piv * n
+            let mut c: int = i
+            while c < n:
+                let t: float = a[ri + c]
+                a[ri + c] = a[rp + c]
+                a[rp + c] = t
+                c += 1
+            let tb: float = b[i]
+            b[i] = b[piv]
+            b[piv] = tb
+        let diag: float = a[i * n + i]
+        let ri2: int = i * n
+        r = i + 1
+        while r < n:
+            let rr: int = r * n
+            let fac: float = a[rr + i] / diag
+            let mut c: int = i + 1
+            while c < n:
+                a[rr + c] = a[rr + c] - fac * a[ri2 + c]
+                c += 1
+            b[r] = b[r] - fac * b[i]
+            r += 1
+        i += 1
+    i = n - 1
+    while i >= 0:
+        let mut s: float = b[i]
+        let ri3: int = i * n
+        let mut c: int = i + 1
+        while c < n:
+            s = s - a[ri3 + c] * x[c]
+            c += 1
+        x[i] = s / a[ri3 + i]
+        i -= 1
+    let mut sum_x: float = 0.0
+    i = 0
+    while i < n:
+        sum_x = sum_x + float(i + 1) * x[i]
+        i += 1
+    return int(sum_x * 1000.0)
+
+// --- 6. 3D Raytracer (240x180, 6 spheres, diffuse + shadows + reflection) ---
+fn rt_intersect(ox: float, oy: float, oz: float, dx: float, dy: float, dz: float, sx: f64[], sy: f64[], sz: f64[], sr: f64[], out_t: f64[]) -> int:
+    let mut best_t: float = 1000000000.0
+    let mut best_i: int = -1
+    let mut k: int = 0
+    while k < 6:
+        let ex: float = ox - sx[k]
+        let ey: float = oy - sy[k]
+        let ez: float = oz - sz[k]
+        let b: float = ex * dx + ey * dy + ez * dz
+        let c: float = ex * ex + ey * ey + ez * ez - sr[k] * sr[k]
+        let disc: float = b * b - c
+        if disc > 0.0:
+            let t: float = -b - sqrt(disc)
+            if t > 0.001 and t < best_t:
+                best_t = t
+                best_i = k
+        k += 1
+    out_t[0] = best_t
+    return best_i
+
+fn rt_trace(ox: float, oy: float, oz: float, dx: float, dy: float, dz: float, sx: f64[], sy: f64[], sz: f64[], sr: f64[], sa: f64[], depth: int, out_t: f64[]) -> float:
+    let hit: int = rt_intersect(ox, oy, oz, dx, dy, dz, sx, sy, sz, sr, out_t)
+    if hit < 0:
+        return 0.05
+    let t: float = out_t[0]
+    let px: float = ox + dx * t
+    let py: float = oy + dy * t
+    let pz: float = oz + dz * t
+    let inv_r: float = 1.0 / sr[hit]
+    let nx: float = (px - sx[hit]) * inv_r
+    let ny: float = (py - sy[hit]) * inv_r
+    let nz: float = (pz - sz[hit]) * inv_r
+    // Light direction normalized: (0.5773502691896258, 0.5773502691896258, -0.5773502691896258)
+    let lx: float = 0.5773502691896258
+    let ly: float = 0.5773502691896258
+    let lz: float = -0.5773502691896258
+    let mut ndl: float = nx * lx + ny * ly + nz * lz
+    if ndl < 0.0:
+        ndl = 0.0
+    let mut shade: float = 0.1
+    if ndl > 0.0:
+        let sh_hit: int = rt_intersect(px + nx * 0.002, py + ny * 0.002, pz + nz * 0.002, lx, ly, lz, sx, sy, sz, sr, out_t)
+        if sh_hit < 0:
+            shade = shade + ndl * 0.9
+    let mut col: float = shade * sa[hit]
+    if depth > 0:
+        let dn: float = dx * nx + dy * ny + dz * nz
+        let rx: float = dx - 2.0 * dn * nx
+        let ry: float = dy - 2.0 * dn * ny
+        let rz: float = dz - 2.0 * dn * nz
+        let refl: float = rt_trace(px + nx * 0.002, py + ny * 0.002, pz + nz * 0.002, rx, ry, rz, sx, sy, sz, sr, sa, depth - 1, out_t)
+        col = col * 0.7 + refl * 0.3
+    if col > 1.0:
+        col = 1.0
+    return col
+
+fn bench_raytrace() -> int:
+    let sx: f64[] = f64_buf(6)
+    let sy: f64[] = f64_buf(6)
+    let sz: f64[] = f64_buf(6)
+    let sr: f64[] = f64_buf(6)
+    let sa: f64[] = f64_buf(6)
+    sx[0] = 0.0
+    sy[0] = 0.0
+    sz[0] = 5.0
+    sr[0] = 1.2
+    sa[0] = 0.9
+    sx[1] = -2.2
+    sy[1] = 0.5
+    sz[1] = 6.0
+    sr[1] = 1.0
+    sa[1] = 0.75
+    sx[2] = 2.0
+    sy[2] = -0.3
+    sz[2] = 4.8
+    sr[2] = 0.9
+    sa[2] = 0.85
+    sx[3] = 0.0
+    sy[3] = -101.5
+    sz[3] = 5.0
+    sr[3] = 100.0
+    sa[3] = 0.6
+    sx[4] = -0.8
+    sy[4] = 1.7
+    sz[4] = 4.2
+    sr[4] = 0.65
+    sa[4] = 0.95
+    sx[5] = 1.1
+    sy[5] = 1.4
+    sz[5] = 6.5
+    sr[5] = 0.8
+    sa[5] = 0.8
+    let out_t: f64[] = f64_buf(1)
+    let w: int = 240
+    let h: int = 180
+    let mut acc: int = 0
+    let mut py: int = 0
+    while py < h:
+        let vy: float = (0.5 - (float(py) + 0.5) / float(h)) * 1.5
+        let mut px: int = 0
+        while px < w:
+            let vx: float = ((float(px) + 0.5) / float(w) - 0.5) * 2.0
+            let vz: float = 1.5
+            let inv_l: float = 1.0 / sqrt(vx * vx + vy * vy + vz * vz)
+            let c: float = rt_trace(0.0, 0.4, 0.0, vx * inv_l, vy * inv_l, vz * inv_l, sx, sy, sz, sr, sa, 1, out_t)
+            acc += int(c * 255.0)
+            px += 1
+        py += 1
+    return acc
+
+// --- 7. ChaCha20 Stream Cipher (2 MiB) + IEEE CRC32 (Bitwise Heavy) ---
+fn cc_qr(x: i64[], a: int, b: int, c: int, d: int) -> int:
+    let m: int = 4294967295
+    let mut va: int = x[a]
+    let mut vb: int = x[b]
+    let mut vc: int = x[c]
+    let mut vd: int = x[d]
+    va = (va + vb) & m
+    vd = vd ^ va
+    vd = ((vd << 16) | (vd >> 16)) & m
+    vc = (vc + vd) & m
+    vb = vb ^ vc
+    vb = ((vb << 12) | (vb >> 20)) & m
+    va = (va + vb) & m
+    vd = vd ^ va
+    vd = ((vd << 8) | (vd >> 24)) & m
+    vc = (vc + vd) & m
+    vb = vb ^ vc
+    vb = ((vb << 7) | (vb >> 25)) & m
+    x[a] = va
+    x[b] = vb
+    x[c] = vc
+    x[d] = vd
+    return 0
+
+fn bench_chacha20_crc32() -> int:
+    let n_blocks: int = 32768
+    let total_bytes: int = n_blocks * 64
+    let buf: bytes = bytes(total_bytes)
+    let st: i64[] = i64_buf(16)
+    let wk: i64[] = i64_buf(16)
+    let m: int = 4294967295
+    st[0] = 1634760805
+    st[1] = 857760878
+    st[2] = 2036477234
+    st[3] = 1797285236
+    let mut k: int = 4
+    while k < 16:
+        st[k] = (k * 2654435761 + 12345) & m
+        k += 1
+    let mut blk: int = 0
+    while blk < n_blocks:
+        st[12] = blk
+        let mut i: int = 0
+        while i < 16:
+            wk[i] = st[i]
+            i += 1
+        let mut r: int = 0
+        while r < 10:
+            cc_qr(wk, 0, 4, 8, 12)
+            cc_qr(wk, 1, 5, 9, 13)
+            cc_qr(wk, 2, 6, 10, 14)
+            cc_qr(wk, 3, 7, 11, 15)
+            cc_qr(wk, 0, 5, 10, 15)
+            cc_qr(wk, 1, 6, 11, 12)
+            cc_qr(wk, 2, 7, 8, 13)
+            cc_qr(wk, 3, 4, 9, 14)
+            r += 1
+        let base: int = blk * 64
+        i = 0
+        while i < 16:
+            let wv: int = (wk[i] + st[i]) & m
+            let off: int = base + i * 4
+            buf[off] = wv & 255
+            buf[off + 1] = (wv >> 8) & 255
+            buf[off + 2] = (wv >> 16) & 255
+            buf[off + 3] = (wv >> 24) & 255
+            i += 1
+        blk += 1
+    // IEEE CRC32 lookup table
+    let tbl: i64[] = i64_buf(256)
+    let mut ti: int = 0
+    while ti < 256:
+        let mut c: int = ti
+        let mut b: int = 0
+        while b < 8:
+            if (c & 1) != 0:
+                c = (c >> 1) ^ 3988292384
+            else:
+                c = c >> 1
+            b += 1
+        tbl[ti] = c
+        ti += 1
+    let mut crc: int = m
+    let mut bi: int = 0
+    while bi < total_bytes:
+        crc = tbl[(crc ^ buf[bi]) & 255] ^ (crc >> 8)
+        bi += 1
+    return (crc ^ m) & m
+
+// --- 8. Real Escaping Heap Binary Search Tree (40k inserts + 80k lookups) ---
+fn bst_new(k: int, v: int) -> BstNode:
+    return BstNode(k, v, null, null)
+
+fn bst_insert(root: BstNode, k: int, v: int) -> BstNode:
+    if root == null:
+        return bst_new(k, v)
+    let mut cur: BstNode = root
+    while true:
+        if k < cur.key:
+            if cur.left == null:
+                cur.left = bst_new(k, v)
+                return root
+            cur = cur.left
+        elif k > cur.key:
+            if cur.right == null:
+                cur.right = bst_new(k, v)
+                return root
+            cur = cur.right
+        else:
+            cur.val = v
+            return root
+    return root
+
+fn bst_find(root: BstNode, k: int) -> int:
+    let mut cur: BstNode = root
+    while cur != null:
+        if k == cur.key:
+            return cur.val
+        elif k < cur.key:
+            cur = cur.left
+        else:
+            cur = cur.right
+    return 0
+
+fn bst_count(node: BstNode) -> int:
+    if node == null:
+        return 0
+    return 1 + bst_count(node.left) + bst_count(node.right)
+
+fn bench_bst_heap() -> int:
+    let n: int = 40000
+    let mut root: BstNode = null
+    let keys: i64[] = i64_buf(n)
+    let mut seed: int = 1337
+    let mut i: int = 0
+    while i < n:
+        seed = (seed * 1664525 + 1013904223) & 2147483647
+        keys[i] = seed
+        root = bst_insert(root, seed, (i * 7 + 3) & 1023)
+        i += 1
+    let mut found_sum: int = 0
+    let mut q: int = 0
+    while q < 80000:
+        let mut kq: int = 0
+        if (q & 1) == 0:
+            kq = keys[(q * 13) % n]
+        else:
+            kq = (q * 1103515245 + 12345) & 2147483647
+        found_sum += bst_find(root, kq)
+        q += 1
+    return found_sum + bst_count(root)
+
+// --- 9. Stack Bytecode VM (~2.4M instructions executed, enum + match) ---
+fn bench_bytecode_vm() -> int:
+    // Program: acc=1, i=0; while i < 150000: acc = (acc * 3 + i + 7) % 1000000007; i = i + 1; halt(acc)
+    let code: i64[] = i64_buf(64)
+    let arg: i64[] = i64_buf(64)
+    let mut pc: int = 0
+    // 0: acc(slot0) = 1
+    code[0] = VmOp.PUSH
+    arg[0] = 1
+    code[1] = VmOp.STORE
+    arg[1] = 0
+    // 2: i(slot1) = 0
+    code[2] = VmOp.PUSH
+    arg[2] = 0
+    code[3] = VmOp.STORE
+    arg[3] = 1
+    // 4 (LOOP): load i, push 150000, LT, JZ 19
+    code[4] = VmOp.LOAD
+    arg[4] = 1
+    code[5] = VmOp.PUSH
+    arg[5] = 150000
+    code[6] = VmOp.LT
+    code[7] = VmOp.JZ
+    arg[7] = 20
+    // 8: load acc, push 3, MUL, load i, ADD, push 7, ADD, push 1000000007, MOD, store acc
+    code[8] = VmOp.LOAD
+    arg[8] = 0
+    code[9] = VmOp.PUSH
+    arg[9] = 3
+    code[10] = VmOp.MUL
+    code[11] = VmOp.LOAD
+    arg[11] = 1
+    code[12] = VmOp.ADD
+    code[13] = VmOp.PUSH
+    arg[13] = 7
+    code[14] = VmOp.ADD
+    code[15] = VmOp.PUSH
+    arg[15] = 1000000007
+    code[16] = VmOp.MOD
+    code[17] = VmOp.STORE
+    arg[17] = 0
+    // 18: i = i + 1; JMP 4
+    code[18] = VmOp.LOAD
+    arg[18] = 1
+    code[19] = VmOp.PUSH
+    arg[19] = 1
+    // Wait: let's keep 20 as exit by using slots 18..22!
+    code[7] = VmOp.JZ
+    arg[7] = 23
+    code[20] = VmOp.ADD
+    code[21] = VmOp.STORE
+    arg[21] = 1
+    code[22] = VmOp.JMP
+    arg[22] = 4
+    // 23 (EXIT): load acc, HALT
+    code[23] = VmOp.LOAD
+    arg[23] = 0
+    code[24] = VmOp.HALT
+
+    let stk: i64[] = i64_buf(64)
+    let locals: i64[] = i64_buf(16)
+    let mut sp: int = 0
+    pc = 0
+    while true:
+        let op: int = code[pc]
+        let im: int = arg[pc]
+        pc += 1
+        match op:
+            VmOp.PUSH =>
+                stk[sp] = im
+                sp += 1
+            VmOp.ADD =>
+                sp -= 1
+                stk[sp - 1] = stk[sp - 1] + stk[sp]
+            VmOp.SUB =>
+                sp -= 1
+                stk[sp - 1] = stk[sp - 1] - stk[sp]
+            VmOp.MUL =>
+                sp -= 1
+                stk[sp - 1] = stk[sp - 1] * stk[sp]
+            VmOp.MOD =>
+                sp -= 1
+                stk[sp - 1] = stk[sp - 1] % stk[sp]
+            VmOp.DUP =>
+                stk[sp] = stk[sp - 1]
+                sp += 1
+            VmOp.SWAP =>
+                let t: int = stk[sp - 1]
+                stk[sp - 1] = stk[sp - 2]
+                stk[sp - 2] = t
+            VmOp.LT =>
+                sp -= 1
+                if stk[sp - 1] < stk[sp]: stk[sp - 1] = 1
+                else: stk[sp - 1] = 0
+            VmOp.JZ =>
+                sp -= 1
+                if stk[sp] == 0: pc = im
+            VmOp.JMP =>
+                pc = im
+            VmOp.LOAD =>
+                stk[sp] = locals[im]
+                sp += 1
+            VmOp.STORE =>
+                sp -= 1
+                locals[im] = stk[sp]
+            VmOp.HALT =>
+                return stk[sp - 1]
+            _ =>
+                break
+    return 0
+
+// --- 10. CSV String Parsing + Dict Aggregation (30,000 rows, 64 string keys) ---
+fn bench_csv_parse_agg() -> int:
+    let keys = []
+    let mut k: int = 0
+    while k < 64:
+        keys.add("cat_" + str(k))
+        k += 1
+    let rows = []
+    let mut i: int = 0
+    while i < 30000:
+        let ki: int = (i * 17 + 5) & 63
+        let val: int = (i * 97 + 13) % 10000
+        let wt: int = (i % 9) + 1
+        rows.add(keys[ki] + "," + str(val) + "," + str(wt))
+        i += 1
+    let totals = {}
+    k = 0
+    while k < 64:
+        totals[keys[k]] = 0
+        k += 1
+    i = 0
+    while i < 30000:
+        let row: string = rows[i]
+        let rlen: int = row.length()
+        let mut p: int = 0
+        let mut c1: int = -1
+        let mut c2: int = -1
+        while p < rlen:
+            if ord(row[p]) == 44:
+                if c1 < 0: c1 = p
+                else:
+                    c2 = p
+                    break
+            p += 1
+        // Parse key index from "cat_NN" (4..c1), val from (c1+1..c2), wt from (c2+1..rlen)
+        let mut kid: int = 0
+        let mut j: int = 4
+        while j < c1:
+            kid = kid * 10 + (ord(row[j]) - 48)
+            j += 1
+        let mut v1: int = 0
+        j = c1 + 1
+        while j < c2:
+            v1 = v1 * 10 + (ord(row[j]) - 48)
+            j += 1
+        let mut v2: int = 0
+        j = c2 + 1
+        while j < rlen:
+            v2 = v2 * 10 + (ord(row[j]) - 48)
+            j += 1
+        let ks: string = keys[kid]
+        totals[ks] = totals[ks] + v1 * v2
+        i += 1
+    let mut grand: int = 0
+    k = 0
+    while k < 64:
+        grand += (k + 1) * totals[keys[k]]
+        k += 1
+    return grand
+
+// --- 11. Dynamic List Pipeline (200k push, filter, in-place map, reduce) ---
+fn bench_list_pipeline() -> int:
+    let n: int = 200000
+    let src = []
+    let mut seed: int = 99991
+    let mut i: int = 0
+    while i < n:
+        seed = (seed * 1664525 + 1013904223) & 65535
+        src.add(seed)
+        i += 1
+    let flt = []
+    i = 0
+    while i < n:
+        let v: int = src[i]
+        if (v & 3) != 0 and v > 10000:
+            flt.add(v)
+        i += 1
+    let m: int = flt.length()
+    i = 0
+    while i < m:
+        let x: int = flt[i]
+        flt[i] = ((x * 3) ^ (x >> 2)) & 131071
+        i += 1
+    let mut acc: int = 0
+    i = 0
+    while i < m:
+        acc += flt[i]
+        i += 1
+    return m * 1000000 + (acc % 1000000)
+
+// --- 12. Binary Protocol FSM (500 KB stream, enum + match + struct + defer) ---
+fn fsm_commit_packet(fs: FsmState) -> int:
+    defer:
+        fs.st = ProtoSt.SYNC
+        fs.pkt_sum = 0
+        fs.xor_acc = 0
+    fs.valid_pkts = fs.valid_pkts + 1
+    fs.total_payload = fs.total_payload + fs.pkt_sum
+    match fs.pkt_type:
+        1 => fs.type1 = fs.type1 + 1
+        2 => fs.type2 = fs.type2 + 1
+        3 => fs.type3 = fs.type3 + 1
+        _ => fs.type4 = fs.type4 + 1
+    return 0
+
+fn bench_protocol_fsm() -> int:
+    let cap: int = 520000
+    let stream: bytes = bytes(cap)
+    let mut pos: int = 0
+    let mut seed: int = 777
+    while pos + 24 < cap:
+        seed = (seed * 1664525 + 1013904223) & 2147483647
+        let ptype: int = (seed & 3) + 1
+        let plen: int = ((seed >> 4) & 15) + 1
+        stream[pos] = 170 // 0xAA sync
+        stream[pos + 1] = ptype
+        stream[pos + 2] = plen
+        let mut x: int = ptype ^ plen
+        let mut j: int = 0
+        while j < plen:
+            let b: int = (seed + j * 31) & 255
+            stream[pos + 3 + j] = b
+            x = x ^ b
+            j += 1
+        // Inject 1 corrupted packet every 16 packets to test error path
+        if ((seed >> 12) & 15) == 0:
+            x = x ^ 1
+        stream[pos + 3 + plen] = x & 255
+        pos += 4 + plen
+    let fs: FsmState = FsmState(ProtoSt.SYNC, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    let mut i: int = 0
+    while i < pos:
+        let b: int = stream[i]
+        match fs.st:
+            ProtoSt.SYNC =>
+                if b == 170:
+                    fs.st = ProtoSt.TYPE
+            ProtoSt.TYPE =>
+                if b >= 1 and b <= 4:
+                    fs.pkt_type = b
+                    fs.xor_acc = b
+                    fs.st = ProtoSt.LEN
+                else:
+                    fs.st = ProtoSt.SYNC
+            ProtoSt.LEN =>
+                if b >= 1 and b <= 16:
+                    fs.pkt_len = b
+                    fs.pos = 0
+                    fs.pkt_sum = 0
+                    fs.xor_acc = fs.xor_acc ^ b
+                    fs.st = ProtoSt.PAYLOAD
+                else:
+                    fs.st = ProtoSt.SYNC
+            ProtoSt.PAYLOAD =>
+                fs.pkt_sum = fs.pkt_sum + b
+                fs.xor_acc = fs.xor_acc ^ b
+                fs.pos = fs.pos + 1
+                if fs.pos >= fs.pkt_len:
+                    fs.st = ProtoSt.CHECK
+            ProtoSt.CHECK =>
+                if b == (fs.xor_acc & 255):
+                    fsm_commit_packet(fs)
+                else:
+                    fs.st = ProtoSt.SYNC
+            _ =>
+                fs.st = ProtoSt.SYNC
+        i += 1
+    return fs.valid_pkts * 1000000 + (fs.total_payload % 1000000) + fs.type1 * 3 + fs.type2 * 5 + fs.type3 * 7 + fs.type4 * 11
+
+fn run_one(name: string) -> int:
+    let fbuf: i64[] = i64_buf(1)
+    let t0b: i64[] = i64_buf(1)
+    let t1b: i64[] = i64_buf(1)
+    qpf(fbuf.ptr())
+    let freq: float = float(fbuf[0])
+    qpc(t0b.ptr())
+    let mut res: int = 0
+    if name == "nqueens": res = bench_nqueens()
+    elif name == "heapsort_bsearch": res = bench_heapsort_bsearch()
+    elif name == "dijkstra_grid": res = bench_dijkstra_grid()
+    elif name == "game_of_life": res = bench_game_of_life()
+    elif name == "lu_solve": res = bench_lu_solve()
+    elif name == "raytrace": res = bench_raytrace()
+    elif name == "chacha20_crc32": res = bench_chacha20_crc32()
+    elif name == "bst_heap": res = bench_bst_heap()
+    elif name == "bytecode_vm": res = bench_bytecode_vm()
+    elif name == "csv_parse_agg": res = bench_csv_parse_agg()
+    elif name == "list_pipeline": res = bench_list_pipeline()
+    elif name == "protocol_fsm": res = bench_protocol_fsm()
+    else:
+        print("UNKNOWN", name)
+        return 1
+    qpc(t1b.ptr())
+    let ms: float = float(t1b[0] - t0b[0]) * 1000.0 / freq
+    print("RESULT", name, res, ms)
+    return 0
+
+gran:
+    if args.length() < 2:
+        print("Usage: bench_gran <name>")
+        return 1
+    return run_one(args[1])

@@ -1107,7 +1107,7 @@ fn lc_lower_stmts(lc: V3LowerCtx, start: int, cnt: int) -> int:
                 let vreg: int = ir_new_vreg(ir, vty)
                 if init_nd >= 0:
                     let iv: int = lc_lower_expr(lc, init_nd)
-                    if not (ast.nc[st] >= 0 and vty >= 16 and ir.vreg_ty[iv] == TY_I64):
+                    if not (ast.nc[st] >= 0 and vty >= 16 and (ir.vreg_ty[iv] == TY_I64 or ir.vreg_ty[iv] == TY_PTR)):
                         ir.vreg_ty[vreg] = ir.vreg_ty[iv]
                     ir.vreg_str_off[vreg] = ir.vreg_str_off[iv]
                     ir.vreg_str_len[vreg] = ir.vreg_str_len[iv]
