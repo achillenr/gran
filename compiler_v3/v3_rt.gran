@@ -20,11 +20,30 @@ fn v3_call_iat(text: ByteBuf, iat_patches, name: string) -> int:
 
 fn v3_lea_rdata(text: ByteBuf, rdata_patches, dst: int, rdata_off: int) -> int:
     let lp: int = x_lea_rip(text, dst, 0)
-    rdata_patches.add([lp, rdata_off])
+    rdata_patches.add([lp + 3, rdata_off])
     return lp
+
+fn v3_movsd_rdata(text: ByteBuf, rdata_patches, dst: int, rdata_off: int) -> int:
+    let dp: int = x_movsd_xrip(text, dst, 0)
+    rdata_patches.add([dp, rdata_off])
+    return dp
+
+extern "kernel32.dll" fn v3_rtl_copy "RtlMoveMemory" (dst: ptr, src: ptr, n: i64) -> i64
+
+fn v3_rdata_add_f64(rdata: ByteBuf, val: float) -> int:
+    bb_pad_to(rdata, v3_align_up(rdata.len, 8))
+    let pos: int = rdata.len
+    let fb: f64[] = f64_buf(1)
+    fb[0] = val
+    let raw: bytes = bytes(8)
+    v3_rtl_copy(raw.ptr(), fb.ptr(), 8)
+    bb_write_bytes_slice(rdata, raw, 0, 8)
+    return pos
 
 // rt_print_raw(rcx = ptr, rdx = len) - R12 = hStdOut, Win64 ABI strict (48o frame)
 fn v3_emit_rt_print_raw(text: ByteBuf, rdata: ByteBuf, iat_patches, pdata_entries, rt_table) -> int:
+    rt_table["crlf_off"] = v3_rdata_add_cstr(rdata, "\r\n")
+    rt_table["sp_off"] = v3_rdata_add_cstr(rdata, " ")
     let fn_start: int = text.len
     rt_table["v3_print_raw"] = fn_start
     x_push(text, RBP)
@@ -114,4 +133,132 @@ fn v3_emit_rt_print_i64(text: ByteBuf, iat_patches, pdata_entries, rt_table) -> 
         "pushed_regs": [[p_rbx, RBX], [p_rdi, RDI]],
         "saved_xmms": []
     })
+    return fn_start
+
+// rt_print_f64(xmm0 = raw f64) -> formatte avec 3 decimales sur pile (0 HeapAlloc!)
+fn v3_emit_rt_print_f64(text: ByteBuf, rdata: ByteBuf, rdata_patches, iat_patches, pdata_entries, rt_table) -> int:
+    let fn_start: int = text.len
+    rt_table["v3_print_f64"] = fn_start
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_rbx: int = text.len - fn_start
+    x_sub_ri(text, RSP, 56) // 1 push(8) + rbp(8) + ret(8) + 56 = 80 -> 16B aligned!
+    let prolog_sz: int = text.len - fn_start
+
+    // Multiplier par 1000.0 + arrondir -> entier milli-unites
+    let k1000: int = v3_rdata_add_f64(rdata, 1000.0)
+    let k05: int = v3_rdata_add_f64(rdata, 0.5)
+    let dot_off: int = v3_rdata_add_cstr(rdata, ".")
+    let neg_off: int = v3_rdata_add_cstr(rdata, "-")
+    let zero_off: int = v3_rdata_add_cstr(rdata, "0")
+    v3_movsd_rdata(text, rdata_patches, XMM1, k1000)
+    x_mulsd_rr(text, XMM0, XMM1)
+    x_xorpd_rr(text, XMM1, XMM1)
+    x_ucomisd_rr(text, XMM0, XMM1)
+    let jae_pos: int = x_jcc_ph(text, CC_AE)
+    // Negatif : afficher '-' et inverser
+    x_movsd_mx(text, RSP, 32, XMM0)
+    v3_lea_rdata(text, rdata_patches, RCX, neg_off)
+    x_mov_ri64(text, RDX, 1)
+    let pr0: int = rt_table["v3_print_raw"]
+    x_call_rel32(text, pr0 - (text.len + 5))
+    x_xorpd_rr(text, XMM0, XMM0)
+    x_movsd_xm(text, XMM1, RSP, 32)
+    x_subsd_rr(text, XMM0, XMM1)
+    x_patch_here(text, jae_pos)
+    v3_movsd_rdata(text, rdata_patches, XMM1, k05)
+    x_addsd_rr(text, XMM0, XMM1)
+    x_cvttsd2si_rx(text, RAX, XMM0) // milli >= 0
+    x_xor_r32r32(text, RDX, RDX)
+    x_mov_ri64(text, R9, 1000)
+    x_div_r(text, R9) // rax = ent, rdx = frac (0..999)
+    x_mov_rr(text, RBX, RDX)
+    x_mov_rr(text, RCX, RAX)
+    let pi64: int = rt_table["v3_print_i64"]
+    x_call_rel32(text, pi64 - (text.len + 5))
+    v3_lea_rdata(text, rdata_patches, RCX, dot_off)
+    x_mov_ri64(text, RDX, 1)
+    x_call_rel32(text, pr0 - (text.len + 5))
+    // Zero-padding 3 chiffres pour frac (RBX)
+    x_cmp_ri(text, RBX, 100)
+    let jge_p1: int = x_jcc_ph(text, CC_GE)
+    v3_lea_rdata(text, rdata_patches, RCX, zero_off)
+    x_mov_ri64(text, RDX, 1)
+    x_call_rel32(text, pr0 - (text.len + 5))
+    x_patch_here(text, jge_p1)
+    x_cmp_ri(text, RBX, 10)
+    let jge_p2: int = x_jcc_ph(text, CC_GE)
+    v3_lea_rdata(text, rdata_patches, RCX, zero_off)
+    x_mov_ri64(text, RDX, 1)
+    x_call_rel32(text, pr0 - (text.len + 5))
+    x_patch_here(text, jge_p2)
+    x_mov_rr(text, RCX, RBX)
+    x_call_rel32(text, pi64 - (text.len + 5))
+
+    x_lea_rm(text, RSP, RBP, -8)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    pdata_entries.add({
+        "begin_off": fn_start,
+        "end_off": text.len,
+        "prolog_size": prolog_sz,
+        "alloc_end_off": prolog_sz,
+        "frame_size": 56,
+        "has_rbp": true,
+        "pushed_regs": [[p_rbx, RBX]],
+        "saved_xmms": []
+    })
+    return fn_start
+
+// v3_buf_new(rcx = elem_count, rdx = elem_size) -> rax = ptr 16o-aligne avec [rax - 8] = elem_count !
+// Zero-page OS instantane via HeapAlloc(HEAP_ZERO_MEMORY = 8) !
+fn v3_emit_rt_buf_new(text: ByteBuf, iat_patches, pdata_entries, rt_table) -> int:
+    let fn_start: int = text.len
+    rt_table["v3_buf_new"] = fn_start
+    x_push(text, RBP)
+    x_mov_rr(text, RBP, RSP)
+    x_push(text, RBX)
+    let p_rbx: int = text.len - fn_start
+    x_sub_ri(text, RSP, 40) // 1 push(8) + rbp(8) + ret(8) + 40 = 64 -> 16B aligned!
+    let prolog_sz: int = text.len - fn_start
+
+    x_mov_rr(text, RBX, RCX)    // save elem_count
+    x_mov_rr(text, R8, RCX)
+    x_imul_rr(text, R8, RDX)    // elem_count * elem_size
+    x_add_ri(text, R8, 16)      // + 16o prefix (aligne 16o, [ptr-8] = len)
+    x_mov_ri64(text, RDX, 8)    // HEAP_ZERO_MEMORY
+    x_mov_rr(text, RCX, R13)    // hHeap
+    v3_call_iat(text, iat_patches, "iat_heapalloc")
+    x_mov_mr(text, RAX, 8, RBX) // [ptr - 8] = elem_count
+    x_add_ri(text, RAX, 16)     // ptr = base + 16
+
+    x_lea_rm(text, RSP, RBP, -8)
+    x_pop(text, RBX)
+    x_pop(text, RBP)
+    x_ret(text)
+    pdata_entries.add({
+        "begin_off": fn_start,
+        "end_off": text.len,
+        "prolog_size": prolog_sz,
+        "alloc_end_off": prolog_sz,
+        "frame_size": 40,
+        "has_rbp": true,
+        "pushed_regs": [[p_rbx, RBX]],
+        "saved_xmms": []
+    })
+    return fn_start
+
+// v3_buf_fill_u8(rcx = ptr, rdx = val) -> rep stosb sur [rcx - 8] octets !
+fn v3_emit_rt_buf_fill_u8(text: ByteBuf, rt_table) -> int:
+    let fn_start: int = text.len
+    rt_table["v3_buf_fill_u8"] = fn_start
+    x_push(text, RDI)
+    x_mov_rr(text, RDI, RCX)
+    x_mov_rm(text, RCX, RDI, -8)
+    x_mov_rr(text, RAX, RDX)
+    x_rep_stosb(text)
+    x_pop(text, RDI)
+    x_ret(text)
     return fn_start

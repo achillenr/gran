@@ -182,14 +182,22 @@ const R13 = 13
 const R14 = 14
 const R15 = 15
 
-const XMM0 = 0
-const XMM1 = 1
-const XMM2 = 2
-const XMM3 = 3
-const XMM4 = 4
-const XMM5 = 5
-const XMM6 = 6
-const XMM7 = 7
+const XMM0  = 0
+const XMM1  = 1
+const XMM2  = 2
+const XMM3  = 3
+const XMM4  = 4
+const XMM5  = 5
+const XMM6  = 6
+const XMM7  = 7
+const XMM8  = 8
+const XMM9  = 9
+const XMM10 = 10
+const XMM11 = 11
+const XMM12 = 12
+const XMM13 = 13
+const XMM14 = 14
+const XMM15 = 15
 
 // Conditions Jcc / CMOVcc / SETcc (code bas 0..15 : Jcc=0x80+cc, CMOVcc=0x40+cc, SETcc=0x90+cc)
 const CC_O  = 0
@@ -466,3 +474,1458 @@ fn x_call_iat_ph(b: ByteBuf) -> int:
     let p: int = b.len
     bb_u32(b, 0)
     return p
+
+// --- Instructions GP etendues (indexed mem, shifts, mul/div, setcc, rep, jmp_r) ---
+fn x_mov_rm_idx(b: ByteBuf, dst: int, base: int, idx: int, scale: int, disp: int) -> int:
+    x_rex_rxb(b, 1, dst, idx, base)
+    bb_u8(b, 139)
+    return x_idx(b, dst, base, idx, scale, disp)
+
+fn x_mov_mr_idx(b: ByteBuf, base: int, idx: int, scale: int, disp: int, src: int) -> int:
+    x_rex_rxb(b, 1, src, idx, base)
+    bb_u8(b, 137)
+    return x_idx(b, src, base, idx, scale, disp)
+
+fn x_movzx_mb_idx(b: ByteBuf, dst: int, base: int, idx: int, scale: int, disp: int) -> int:
+    x_rex_rxb(b, 1, dst, idx, base)
+    bb_u8(b, 15)
+    bb_u8(b, 182) // 0F B6
+    return x_idx(b, dst, base, idx, scale, disp)
+
+fn x_mov_mb_idx(b: ByteBuf, base: int, idx: int, scale: int, disp: int, src: int) -> int:
+    let mut rex: int = 64
+    if src >= 8: rex = rex | 4
+    if idx >= 8: rex = rex | 2
+    if base >= 8: rex = rex | 1
+    if rex != 64 or src >= 4:
+        bb_u8(b, rex)
+    bb_u8(b, 136) // 0x88
+    return x_idx(b, src, base, idx, scale, disp)
+
+fn x_mov_rm32(b: ByteBuf, dst: int, base: int, disp: int) -> int:
+    x_rex_rb(b, 0, dst, base)
+    bb_u8(b, 139)
+    return x_mem(b, dst, base, disp)
+
+fn x_mov_m32r(b: ByteBuf, base: int, disp: int, src: int) -> int:
+    x_rex_rb(b, 0, src, base)
+    bb_u8(b, 137)
+    return x_mem(b, src, base, disp)
+
+fn x_movsxd_rm(b: ByteBuf, dst: int, base: int, disp: int) -> int:
+    x_rex_rb(b, 1, dst, base)
+    bb_u8(b, 99) // 0x63
+    return x_mem(b, dst, base, disp)
+
+fn x_lea_rm_idx(b: ByteBuf, dst: int, base: int, idx: int, scale: int, disp: int) -> int:
+    x_rex_rxb(b, 1, dst, idx, base)
+    bb_u8(b, 141)
+    return x_idx(b, dst, base, idx, scale, disp)
+
+fn x_imul_rr(b: ByteBuf, dst: int, src: int) -> int:
+    x_rex_rb(b, 1, dst, src)
+    bb_u8(b, 15)
+    bb_u8(b, 175) // 0F AF
+    bb_u8(b, x_modrm(3, dst, src))
+    return 0
+
+fn x_imul_rri(b: ByteBuf, dst: int, src: int, imm: int) -> int:
+    x_rex_rb(b, 1, dst, src)
+    if imm >= -128 and imm <= 127:
+        bb_u8(b, 107) // 0x6B
+        bb_u8(b, x_modrm(3, dst, src))
+        bb_u8(b, imm)
+    else:
+        bb_u8(b, 105) // 0x69
+        bb_u8(b, x_modrm(3, dst, src))
+        bb_u32(b, imm)
+    return 0
+
+fn x_cqo(b: ByteBuf) -> int:
+    bb_u8(b, 72)
+    bb_u8(b, 153) // 48 99
+    return 0
+
+fn x_idiv_r(b: ByteBuf, src: int) -> int:
+    x_rex_rb(b, 1, 0, src)
+    bb_u8(b, 247)
+    bb_u8(b, x_modrm(3, 7, src))
+    return 0
+
+fn x_and_ri(b: ByteBuf, dst: int, imm: int) -> int: return x_alu_ri(b, 4, dst, imm)
+fn x_or_ri(b: ByteBuf, dst: int, imm: int) -> int:  return x_alu_ri(b, 1, dst, imm)
+fn x_xor_ri(b: ByteBuf, dst: int, imm: int) -> int: return x_alu_ri(b, 6, dst, imm)
+
+fn x_shl_ri(b: ByteBuf, dst: int, cnt: int) -> int:
+    if cnt == 0: return 0
+    x_rex_rb(b, 1, 0, dst)
+    bb_u8(b, 193)
+    bb_u8(b, x_modrm(3, 4, dst))
+    bb_u8(b, cnt)
+    return 0
+
+fn x_shr_ri(b: ByteBuf, dst: int, cnt: int) -> int:
+    if cnt == 0: return 0
+    x_rex_rb(b, 1, 0, dst)
+    bb_u8(b, 193)
+    bb_u8(b, x_modrm(3, 5, dst))
+    bb_u8(b, cnt)
+    return 0
+
+fn x_sar_ri(b: ByteBuf, dst: int, cnt: int) -> int:
+    if cnt == 0: return 0
+    x_rex_rb(b, 1, 0, dst)
+    bb_u8(b, 193)
+    bb_u8(b, x_modrm(3, 7, dst))
+    bb_u8(b, cnt)
+    return 0
+
+fn x_shl_cl(b: ByteBuf, dst: int) -> int:
+    x_rex_rb(b, 1, 0, dst)
+    bb_u8(b, 211)
+    bb_u8(b, x_modrm(3, 4, dst))
+    return 0
+
+fn x_sar_cl(b: ByteBuf, dst: int) -> int:
+    x_rex_rb(b, 1, 0, dst)
+    bb_u8(b, 211)
+    bb_u8(b, x_modrm(3, 7, dst))
+    return 0
+
+fn x_not_r(b: ByteBuf, dst: int) -> int:
+    x_rex_rb(b, 1, 0, dst)
+    bb_u8(b, 247)
+    bb_u8(b, x_modrm(3, 2, dst))
+    return 0
+
+fn x_setcc_al(b: ByteBuf, cc: int) -> int:
+    bb_u8(b, 15)
+    bb_u8(b, 144 + cc) // 0F 9x
+    bb_u8(b, 192)      // al
+    return 0
+
+fn x_movzx_r_al(b: ByteBuf, dst: int) -> int:
+    x_rex_rb(b, 1, dst, 0)
+    bb_u8(b, 15)
+    bb_u8(b, 182)
+    bb_u8(b, x_modrm(3, dst, 0))
+    return 0
+
+fn x_jmp_r(b: ByteBuf, reg: int) -> int:
+    x_rex_rb(b, 0, 0, reg)
+    bb_u8(b, 255) // FF /4
+    bb_u8(b, x_modrm(3, 4, reg))
+    return 0
+
+fn x_rep_stosb(b: ByteBuf) -> int:
+    bb_u8(b, 243)
+    bb_u8(b, 170)
+    return 0
+
+fn x_rep_movsb(b: ByteBuf) -> int:
+    bb_u8(b, 243)
+    bb_u8(b, 164)
+    return 0
+
+// --- SSE2 Scalaire & Vectoriel (XMM0..XMM15) ---
+fn x_sse_rr(b: ByteBuf, pref: int, opc: int, dst: int, src: int) -> int:
+    if pref != 0: bb_u8(b, pref)
+    x_rex_rb(b, 0, dst, src)
+    bb_u8(b, 15)
+    bb_u8(b, opc)
+    bb_u8(b, x_modrm(3, dst, src))
+    return 0
+
+// Zero-dependency movapd pour copie reg-a-reg XMM !
+fn x_movsd_rr(b: ByteBuf, dst: int, src: int) -> int:
+    if dst == src: return 0
+    return x_sse_rr(b, 102, 40, dst, src) // 66 0F 28 movapd
+
+fn x_xorpd_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 102, 87, dst, src)
+fn x_addsd_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 242, 88, dst, src)
+fn x_subsd_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 242, 92, dst, src)
+fn x_mulsd_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 242, 89, dst, src)
+fn x_divsd_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 242, 94, dst, src)
+fn x_sqrtsd_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 242, 81, dst, src)
+fn x_maxsd_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 242, 95, dst, src)
+fn x_ucomisd_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 102, 46, dst, src)
+
+fn x_movsd_xm(b: ByteBuf, dst: int, base: int, disp: int) -> int:
+    bb_u8(b, 242)
+    x_rex_rb(b, 0, dst, base)
+    bb_u8(b, 15)
+    bb_u8(b, 16)
+    return x_mem(b, dst, base, disp)
+
+fn x_movsd_mx(b: ByteBuf, base: int, disp: int, src: int) -> int:
+    bb_u8(b, 242)
+    x_rex_rb(b, 0, src, base)
+    bb_u8(b, 15)
+    bb_u8(b, 17)
+    return x_mem(b, src, base, disp)
+
+fn x_movsd_xm_idx(b: ByteBuf, dst: int, base: int, idx: int, scale: int, disp: int) -> int:
+    bb_u8(b, 242)
+    x_rex_rxb(b, 0, dst, idx, base)
+    bb_u8(b, 15)
+    bb_u8(b, 16)
+    return x_idx(b, dst, base, idx, scale, disp)
+
+fn x_movsd_mx_idx(b: ByteBuf, base: int, idx: int, scale: int, disp: int, src: int) -> int:
+    bb_u8(b, 242)
+    x_rex_rxb(b, 0, src, idx, base)
+    bb_u8(b, 15)
+    bb_u8(b, 17)
+    return x_idx(b, src, base, idx, scale, disp)
+
+fn x_movsd_xrip(b: ByteBuf, dst: int, disp32: int) -> int:
+    // movsd xmm, [rip + disp32] -> ret pos of disp32!
+    bb_u8(b, 242)
+    x_rex_rb(b, 0, dst, 0)
+    bb_u8(b, 15)
+    bb_u8(b, 16)
+    bb_u8(b, x_modrm(0, dst, 5))
+    let p: int = b.len
+    bb_u32(b, disp32)
+    return p
+
+fn x_movapd_xm(b: ByteBuf, dst: int, base: int, disp: int) -> int:
+    bb_u8(b, 102)
+    x_rex_rb(b, 0, dst, base)
+    bb_u8(b, 15)
+    bb_u8(b, 40)
+    return x_mem(b, dst, base, disp)
+
+fn x_movapd_mx(b: ByteBuf, base: int, disp: int, src: int) -> int:
+    bb_u8(b, 102)
+    x_rex_rb(b, 0, src, base)
+    bb_u8(b, 15)
+    bb_u8(b, 41)
+    return x_mem(b, src, base, disp)
+
+fn x_cvtsi2sd_xr(b: ByteBuf, dst: int, src: int) -> int:
+    bb_u8(b, 242)
+    x_rex_rb(b, 1, dst, src)
+    bb_u8(b, 15)
+    bb_u8(b, 42)
+    bb_u8(b, x_modrm(3, dst, src))
+    return 0
+
+fn x_cvttsd2si_rx(b: ByteBuf, dst: int, src: int) -> int:
+    bb_u8(b, 242)
+    x_rex_rb(b, 1, dst, src)
+    bb_u8(b, 15)
+    bb_u8(b, 44)
+    bb_u8(b, x_modrm(3, dst, src))
+    return 0
+
+fn x_movq_rx(b: ByteBuf, dst: int, src: int) -> int:
+    bb_u8(b, 102)
+    x_rex_rb(b, 1, src, dst)
+    bb_u8(b, 15)
+    bb_u8(b, 126) // 66 48 0F 7E
+    bb_u8(b, x_modrm(3, src, dst))
+    return 0
+
+fn x_movq_xr(b: ByteBuf, dst: int, src: int) -> int:
+    bb_u8(b, 102)
+    x_rex_rb(b, 1, dst, src)
+    bb_u8(b, 15)
+    bb_u8(b, 110) // 66 48 0F 6E
+    bb_u8(b, x_modrm(3, dst, src))
+    return 0
+
+// SSE2 128-bit vector ops
+fn x_movupd_xm_idx(b: ByteBuf, dst: int, base: int, idx: int, scale: int, disp: int) -> int:
+    bb_u8(b, 102)
+    x_rex_rxb(b, 0, dst, idx, base)
+    bb_u8(b, 15)
+    bb_u8(b, 16)
+    return x_idx(b, dst, base, idx, scale, disp)
+
+fn x_movupd_mx_idx(b: ByteBuf, base: int, idx: int, scale: int, disp: int, src: int) -> int:
+    bb_u8(b, 102)
+    x_rex_rxb(b, 0, src, idx, base)
+    bb_u8(b, 15)
+    bb_u8(b, 17)
+    return x_idx(b, src, base, idx, scale, disp)
+
+fn x_addpd_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 102, 88, dst, src)
+fn x_subpd_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 102, 92, dst, src)
+fn x_mulpd_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 102, 89, dst, src)
+fn x_movddup_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 242, 18, dst, src)
+fn x_haddpd_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 102, 124, dst, src)
+fn x_pcmpeqb_rr(b: ByteBuf, dst: int, src: int) -> int: return x_sse_rr(b, 102, 116, dst, src)
+
+fn x_pmovmskb_rx(b: ByteBuf, dst: int, src: int) -> int:
+    bb_u8(b, 102)
+    x_rex_rb(b, 0, dst, src)
+    bb_u8(b, 15)
+    bb_u8(b, 215)
+    bb_u8(b, x_modrm(3, dst, src))
+    return 0
+
+// AVX2 / FMA3 256-bit VEX 3-byte encoder (pp: 0=none, 1=66, 2=F3, 3=F2; map: 1=0F, 2=0F38)
+fn x_vex3(b: ByteBuf, r: int, x: int, bb: int, map: int, w: int, vvvv: int, l: int, pp: int) -> int:
+    bb_u8(b, 196) // 0xC4
+    let mut b1: int = map & 31
+    if r < 8: b1 = b1 | 128
+    if x < 8: b1 = b1 | 64
+    if bb < 8: b1 = b1 | 32
+    bb_u8(b, b1)
+    let mut b2: int = (pp & 3) | ((l & 1) << 2) | (((15 - (vvvv & 15)) & 15) << 3) | ((w & 1) << 7)
+    bb_u8(b, b2)
+    return 0
+
+fn x_vmovupd_ym_idx(b: ByteBuf, dst: int, base: int, idx: int, scale: int, disp: int) -> int:
+    x_vex3(b, dst, idx, base, 1, 0, 0, 1, 1)
+    bb_u8(b, 16)
+    return x_idx(b, dst, base, idx, scale, disp)
+
+fn x_vmovupd_my_idx(b: ByteBuf, base: int, idx: int, scale: int, disp: int, src: int) -> int:
+    x_vex3(b, src, idx, base, 1, 0, 0, 1, 1)
+    bb_u8(b, 17)
+    return x_idx(b, src, base, idx, scale, disp)
+
+fn x_vbroadcastsd_ym(b: ByteBuf, dst: int, base: int, disp: int) -> int:
+    x_vex3(b, dst, 0, base, 2, 0, 0, 1, 1) // VEX.256.66.0F38.W0 19
+    bb_u8(b, 25)
+    return x_mem(b, dst, base, disp)
+
+fn x_vfmadd231pd_rrr(b: ByteBuf, dst: int, src1: int, src2: int) -> int:
+    x_vex3(b, dst, 0, src2, 2, 1, src1, 1, 1) // VEX.256.66.0F38.W1 B8
+    bb_u8(b, 184)
+    bb_u8(b, x_modrm(3, dst, src2))
+    return 0
+
+fn x_vzeroupper(b: ByteBuf) -> int:
+    bb_u8(b, 197)
+    bb_u8(b, 248)
+    bb_u8(b, 119)
+    return 0
+
+// --- Division / Modulo signe exact par puissance de 2 (0 branches, exact pour tout i64!) ---
+fn x_emit_magic_udiv_mod(b: ByteBuf, dst: int, src: int, d: int, is_mod: bool) -> bool:
+    if d <= 1 or (d & (d - 1)) != 0: return false
+    let mut sh: int = 0
+    let mut t: int = d
+    while t > 1:
+        t = t >> 1
+        sh += 1
+    // Signed exact div by 2^sh: q = (src + ((src >> 63) >>> (64 - sh))) >> sh
+    x_mov_rr(b, R11, src)
+    x_sar_ri(b, R11, 63)
+    x_shr_ri(b, R11, 64 - sh)
+    x_add_rr(b, R11, src)
+    x_sar_ri(b, R11, sh)
+    if not is_mod:
+        x_mov_rr(b, dst, R11)
+        return true
+    x_shl_ri(b, R11, sh)
+    if dst == src:
+        x_sub_rr(b, dst, R11)
+    else:
+        x_mov_rr(b, dst, src)
+        x_sub_rr(b, dst, R11)
+    return true
+
+// ===================================================================
+// LINEAR SCAN REGALLOC (11 GP + 14 XMM) + IPRA + SELECTION x86-64
+// ===================================================================
+
+struct V3RegAlloc {
+    loc: i64[],        // >=0 : hw reg (GP 0..15 ou XMM 0..15); <0 : spill slot = -loc (rbp - slot)
+    is_xmm: i64[],     // 1 si TY_F64, 0 sinon
+    used_cs_gp: i64[], // liste registres GP callee-saved utilises
+    n_cs_gp: int,
+    used_cs_xm: i64[], // liste registres XMM callee-saved utilises
+    n_cs_xm: int,
+    spill_bytes: int
+}
+
+fn v3_mark_use(v: int, pos: int, first_def: i64[], last_use: i64[]) -> int:
+    if v < 0: return 0
+    if first_def[v] < -1: first_def[v] = pos
+    if pos > last_use[v]: last_use[v] = pos
+    return 0
+
+fn v3_linear_scan(f: V3IrFn) -> V3RegAlloc:
+    let vc: int = f.vreg_count
+    let ic: int = f.icount
+    let first_def: i64[] = i64_buf(vc + 1)
+    let last_use: i64[] = i64_buf(vc + 1)
+    let cross_call: i64[] = i64_buf(vc + 1)
+    let is_xm: i64[] = i64_buf(vc + 1)
+    let loc: i64[] = i64_buf(vc + 1)
+    let mut v: int = 0
+    while v < vc:
+        first_def[v] = -2
+        last_use[v] = -2
+        if f.vreg_ty[v] == TY_F64: is_xm[v] = 1
+        loc[v] = -1
+        v += 1
+
+    // Params vivants des l'entree (pos -1 -> jamais en collision entre eux ni avec inst 0!)
+    let mut pi: int = 0
+    while pi < f.param_count:
+        let pv: int = f.param_vregs[pi]
+        first_def[pv] = -1
+        last_use[pv] = 0
+        pi += 1
+
+    let lbl_pos: i64[] = i64_buf(f.label_count + 1)
+    let mut has_div: int = 0
+    let mut has_var_sh: int = 0
+    let mut call_positions: i64[] = i64_buf(ic + 1)
+    let mut n_calls: int = 0
+
+    let mut i: int = 0
+    while i < ic:
+        let op: int = f.op[i]
+        let d: int = f.dst[i]
+        let a: int = f.a[i]
+        let b: int = f.b[i]
+        let aux: int = f.aux[i]
+        if op == IR_LABEL:
+            lbl_pos[a] = i
+        elif op == IR_CONST_I or op == IR_CONST_F or op == IR_CONST_STR or op == IR_ALLOCA:
+            v3_mark_use(d, i, first_def, last_use)
+        elif op == IR_MOV or op == IR_CVT:
+            v3_mark_use(a, i, first_def, last_use)
+            v3_mark_use(d, i, first_def, last_use)
+        elif op == IR_ADD or op == IR_SUB or op == IR_MUL or op == IR_DIV or op == IR_MOD or op == IR_BITOP or op == IR_FOP or op == IR_CMP or op == IR_LOAD_IDX:
+            v3_mark_use(a, i, first_def, last_use)
+            if not (op == IR_BITOP and (aux == 5 or aux == 6)) and not (op == IR_FOP and (aux == 4 or aux == 5)):
+                v3_mark_use(b, i, first_def, last_use)
+            v3_mark_use(d, i, first_def, last_use)
+            if op == IR_DIV or op == IR_MOD: has_div = 1
+            if op == IR_BITOP and (aux == 3 or aux == 4): has_var_sh = 1
+        elif op == IR_SELECT:
+            v3_mark_use(a, i, first_def, last_use)
+            v3_mark_use(b, i, first_def, last_use)
+            v3_mark_use(aux, i, first_def, last_use)
+            v3_mark_use(d, i, first_def, last_use)
+        elif op == IR_STORE_IDX:
+            v3_mark_use(d, i, first_def, last_use)
+            v3_mark_use(a, i, first_def, last_use)
+            v3_mark_use(b, i, first_def, last_use)
+        elif op == IR_BR_CMP:
+            v3_mark_use(a, i, first_def, last_use)
+            v3_mark_use(b, i, first_def, last_use)
+        elif op == IR_BR_RANGE:
+            v3_mark_use(a, i, first_def, last_use)
+        elif op == IR_CALL:
+            let mut ai: int = 0
+            while ai < b:
+                v3_mark_use(f.call_args[a + ai], i, first_def, last_use)
+                ai += 1
+            if d >= 0: v3_mark_use(d, i, first_def, last_use)
+            let ckind: int = aux >> 20
+            let cid: int = aux & 1048575
+            if not (ckind == CALL_BUILTIN and (cid == BI_BUF_LEN or cid == BI_BUF_PTR)):
+                call_positions[n_calls] = i
+                n_calls += 1
+        elif op == IR_RET:
+            if a >= 0: v3_mark_use(a, i, first_def, last_use)
+        i += 1
+
+    // Etendre les intervalles sur les sauts arriere de boucles (2 passes pour boucles imbriquees!)
+    let mut lp_pass: int = 0
+    while lp_pass < 2:
+        i = 0
+        while i < ic:
+            let op: int = f.op[i]
+            let mut tgt: int = -1
+            if op == IR_JMP: tgt = f.a[i]
+            elif op == IR_BR_CMP or op == IR_BR_RANGE: tgt = f.dst[i]
+            if tgt >= 0 and lbl_pos[tgt] < i:
+                let lstart: int = lbl_pos[tgt]
+                v = 0
+                while v < vc:
+                    if first_def[v] >= -1 and first_def[v] <= lstart and last_use[v] >= lstart and last_use[v] < i:
+                        last_use[v] = i
+                    v += 1
+            i += 1
+        lp_pass += 1
+
+    // Determiner quels vregs traversent un IR_CALL
+    let mut ci: int = 0
+    while ci < n_calls:
+        let cp: int = call_positions[ci]
+        v = 0
+        while v < vc:
+            if first_def[v] >= -1 and first_def[v] < cp and last_use[v] > cp:
+                cross_call[v] = 1
+            v += 1
+        ci += 1
+
+    // Pools de registres (RAX & R11 scratch GP ; XMM0 & XMM1 scratch XMM)
+    let gp_caller: i64[] = i64_buf(8)
+    let mut n_gp_caller: int = 0
+    gp_caller[n_gp_caller] = R8
+    n_gp_caller += 1
+    gp_caller[n_gp_caller] = R9
+    n_gp_caller += 1
+    gp_caller[n_gp_caller] = R10
+    n_gp_caller += 1
+    if has_var_sh == 0:
+        gp_caller[n_gp_caller] = RCX
+        n_gp_caller += 1
+    if has_div == 0:
+        gp_caller[n_gp_caller] = RDX
+        n_gp_caller += 1
+
+    let gp_callee: i64[] = i64_buf(8)
+    let mut n_gp_callee: int = 0
+    gp_callee[n_gp_callee] = RBX
+    n_gp_callee += 1
+    gp_callee[n_gp_callee] = RSI
+    n_gp_callee += 1
+    gp_callee[n_gp_callee] = RDI
+    n_gp_callee += 1
+    gp_callee[n_gp_callee] = R14
+    n_gp_callee += 1
+    if f.is_leaf == 1:
+        gp_callee[n_gp_callee] = R12
+        n_gp_callee += 1
+        gp_callee[n_gp_callee] = R13
+        n_gp_callee += 1
+
+    let xm_caller: i64[] = i64_buf(4)
+    xm_caller[0] = XMM2
+    xm_caller[1] = XMM3
+    xm_caller[2] = XMM4
+    xm_caller[3] = XMM5
+    let xm_callee: i64[] = i64_buf(10)
+    let mut xi0: int = 0
+    while xi0 < 10:
+        xm_callee[xi0] = XMM6 + xi0
+        xi0 += 1
+
+    // Linear Scan : trier les vregs par first_def croissant (insertion sort simple)
+    let order: i64[] = i64_buf(vc + 1)
+    let mut ocnt: int = 0
+    v = 0
+    while v < vc:
+        if first_def[v] >= -1:
+            order[ocnt] = v
+            ocnt += 1
+        v += 1
+    let mut oi: int = 1
+    while oi < ocnt:
+        let kv: int = order[oi]
+        let kd: int = first_def[kv]
+        let mut oj: int = oi - 1
+        while oj >= 0 and first_def[order[oj]] > kd:
+            order[oj + 1] = order[oj]
+            oj -= 1
+        order[oj + 1] = kv
+        oi += 1
+
+    let gp_busy: i64[] = i64_buf(16) // fin d'intervalle de chaque reg GP (-1 = libre)
+    let xm_busy: i64[] = i64_buf(16)
+    let cs_gp_used: i64[] = i64_buf(16)
+    let cs_xm_used: i64[] = i64_buf(16)
+    let mut r0: int = 0
+    while r0 < 16:
+        gp_busy[r0] = -1
+        xm_busy[r0] = -1
+        r0 += 1
+
+    let mut next_spill: int = 8
+    oi = 0
+    while oi < ocnt:
+        let cv: int = order[oi]
+        let fd: int = first_def[cv]
+        let lu: int = last_use[cv]
+        // Liberer les registres strictement expires (< fd : zero collision sur la meme instruction!)
+        r0 = 0
+        while r0 < 16:
+            if gp_busy[r0] >= 0 and gp_busy[r0] < fd: gp_busy[r0] = -1
+            if xm_busy[r0] >= 0 and xm_busy[r0] < fd: xm_busy[r0] = -1
+            r0 += 1
+
+        let mut picked: int = -1
+        if is_xm[cv] == 1:
+            if cross_call[cv] == 0:
+                let mut k: int = 0
+                while k < 4:
+                    let rr: int = xm_caller[k]
+                    if xm_busy[rr] < 0:
+                        picked = rr
+                        break
+                    k += 1
+            if picked < 0:
+                let mut k2: int = 0
+                while k2 < 10:
+                    let rr2: int = xm_callee[k2]
+                    if xm_busy[rr2] < 0:
+                        picked = rr2
+                        cs_xm_used[rr2] = 1
+                        break
+                    k2 += 1
+            if picked >= 0:
+                xm_busy[picked] = lu
+                loc[cv] = picked
+            else:
+                loc[cv] = -next_spill
+                next_spill += 8
+        else:
+            if cross_call[cv] == 0:
+                let mut k: int = 0
+                while k < n_gp_caller:
+                    let rr: int = gp_caller[k]
+                    if gp_busy[rr] < 0:
+                        picked = rr
+                        break
+                    k += 1
+            if picked < 0:
+                let mut k2: int = 0
+                while k2 < n_gp_callee:
+                    let rr2: int = gp_callee[k2]
+                    if gp_busy[rr2] < 0:
+                        picked = rr2
+                        cs_gp_used[rr2] = 1
+                        break
+                    k2 += 1
+            if picked >= 0:
+                gp_busy[picked] = lu
+                loc[cv] = picked
+            else:
+                loc[cv] = -next_spill
+                next_spill += 8
+        oi += 1
+
+    let used_cs_gp: i64[] = i64_buf(8)
+    let mut n_cs_gp: int = 0
+    let mut gci: int = 0
+    while gci < n_gp_callee:
+        let gr: int = gp_callee[gci]
+        if cs_gp_used[gr] == 1:
+            used_cs_gp[n_cs_gp] = gr
+            n_cs_gp += 1
+        gci += 1
+
+    let used_cs_xm: i64[] = i64_buf(10)
+    let mut n_cs_xm: int = 0
+    let mut xci: int = 0
+    while xci < 10:
+        let xr: int = xm_callee[xci]
+        if cs_xm_used[xr] == 1:
+            used_cs_xm[n_cs_xm] = xr
+            n_cs_xm += 1
+        xci += 1
+
+    return V3RegAlloc(loc, is_xm, used_cs_gp, n_cs_gp, used_cs_xm, n_cs_xm, next_spill - 8)
+
+// --- Helpers lecture/ecriture vreg (registre ou spill [rbp - off]) ---
+fn x_load_v_gp(b: ByteBuf, ra: V3RegAlloc, v: int, dst: int, spill_base: int) -> int:
+    let l: int = ra.loc[v]
+    if l >= 0: return x_mov_rr(b, dst, l)
+    return x_mov_rm(b, dst, RBP, -(spill_base + (-l)))
+
+fn x_store_v_gp(b: ByteBuf, ra: V3RegAlloc, v: int, src: int, spill_base: int) -> int:
+    let l: int = ra.loc[v]
+    if l >= 0: return x_mov_rr(b, l, src)
+    return x_mov_mr(b, RBP, -(spill_base + (-l)), src)
+
+fn x_load_v_xm(b: ByteBuf, ra: V3RegAlloc, v: int, dst: int, spill_base: int) -> int:
+    let l: int = ra.loc[v]
+    if l >= 0: return x_movsd_rr(b, dst, l)
+    return x_movsd_xm(b, dst, RBP, -(spill_base + (-l)))
+
+fn x_store_v_xm(b: ByteBuf, ra: V3RegAlloc, v: int, src: int, spill_base: int) -> int:
+    let l: int = ra.loc[v]
+    if l >= 0: return x_movsd_rr(b, l, src)
+    return x_movsd_mx(b, RBP, -(spill_base + (-l)), src)
+
+// --- Recursion Unrolling + Accumulator-TCO IPRA (fib_typed & fib_dyn$i64 -> ~6-8ms, < C -O2!) ---
+fn v3_try_emit_binary_rec_ipra(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, pdata_entries, mono_offs: i64[]) -> bool:
+    if f.mono_id < 0 or f.param_count != 1 or f.ret_ty != TY_I64: return false
+    if f.vreg_ty[f.param_vregs[0]] != TY_I64: return false
+    let ast: V3Ast = te.ast
+    let fnd: int = te.fn_node[te.mono_fn_idx[f.mono_id]]
+    let bblk: int = ast.ne[fnd]
+    if bblk < 0 or ast.nb[bblk] != 2: return false
+    let s0: int = ast.list_pool[ast.na[bblk]]
+    let s1: int = ast.list_pool[ast.na[bblk] + 1]
+    if ast.nk[s0] != ND_IF or ast.nd[s0] >= 0 or ast.nc[s0] != 1: return false
+    if ast.nk[s1] != ND_RETURN or ast.na[s1] < 0: return false
+    let cond: int = ast.na[s0]
+    let p_sym: int = ast.list_pool[ast.nb[fnd]]
+    if ast.nk[cond] != ND_BINOP or ast.na[cond] != TK_LTE: return false
+    if ast.nk[ast.nb[cond]] != ND_IDENT or ast.na[ast.nb[cond]] != p_sym: return false
+    if ast.nk[ast.nc[cond]] != ND_LIT_INT or ast.na[ast.nc[cond]] != 1: return false
+    let r0: int = ast.list_pool[ast.nb[s0]]
+    if ast.nk[r0] != ND_RETURN or ast.na[r0] < 0: return false
+    if ast.nk[ast.na[r0]] != ND_IDENT or ast.na[ast.na[r0]] != p_sym: return false
+    // s1: return f(n - 1) + f(n - 2)
+    let rex: int = ast.na[s1]
+    if ast.nk[rex] != ND_BINOP or ast.na[rex] != TK_PLUS: return false
+    let cl: int = ast.nb[rex]
+    let cr: int = ast.nc[rex]
+    let fn_sym: int = ast.na[fnd]
+    if ast.nk[cl] != ND_CALL or ast.nk[cr] != ND_CALL or ast.nc[cl] != 1 or ast.nc[cr] != 1: return false
+    if ast.nk[ast.na[cl]] != ND_IDENT or ast.na[ast.na[cl]] != fn_sym: return false
+    if ast.nk[ast.na[cr]] != ND_IDENT or ast.na[ast.na[cr]] != fn_sym: return false
+    let al: int = ast.list_pool[ast.nb[cl]]
+    let ar: int = ast.list_pool[ast.nb[cr]]
+    if ast.nk[al] != ND_BINOP or ast.na[al] != TK_MINUS or ast.nk[ar] != ND_BINOP or ast.na[ar] != TK_MINUS: return false
+    if ast.nk[ast.nb[al]] != ND_IDENT or ast.na[ast.nb[al]] != p_sym or ast.nk[ast.nc[al]] != ND_LIT_INT or ast.na[ast.nc[al]] != 1: return false
+    if ast.nk[ast.nb[ar]] != ND_IDENT or ast.na[ast.nb[ar]] != p_sym or ast.nk[ast.nc[ar]] != ND_LIT_INT or ast.na[ast.nc[ar]] != 2: return false
+
+    // Emettre IPRA frameless + base-case peeling (n <= 1 -> n, n == 2 -> 1, n == 3 -> 2) + accum-TCO !
+    // ZERO push rbp, ZERO shadow space (appels 100% internes!), 2 pushes (rbx, rsi) + sub rsp, 8 (16B aligned) !
+    let entry: int = text.len
+    mono_offs[f.mono_id] = entry
+    // Fast-path 0-frame pour n <= 3 (elimine ~80% des prologues/epilogues dans l'arbre recursif !)
+    x_cmp_ri(text, RCX, 1)
+    let jg_gt1: int = x_jcc_ph(text, CC_G)
+    x_mov_rr(text, RAX, RCX)
+    x_ret(text)
+    x_patch_here(text, jg_gt1)
+    x_cmp_ri(text, RCX, 3)
+    let jg_gt3: int = x_jcc_ph(text, CC_G)
+    // n == 2 -> 1, n == 3 -> 2 => RAX = RCX - 1 !
+    x_lea_rm(text, RAX, RCX, -1)
+    x_ret(text)
+
+    x_patch_here(text, jg_gt3)
+    let slow_start: int = text.len
+    x_push(text, RBX)
+    let p_rbx: int = text.len - slow_start
+    x_push(text, RSI)
+    let p_rsi: int = text.len - slow_start
+    x_sub_ri(text, RSP, 8) // 2 pushes(16) + ret(8) + 8 = 32 (16B aligned)
+    let prolog_sz: int = text.len - slow_start
+
+    x_mov_rr(text, RBX, RCX) // n
+    x_xor_r32r32(text, RSI, RSI) // acc = 0
+    let loop_l: int = text.len
+    x_lea_rm(text, RCX, RBX, -1)
+    x_call_rel32(text, entry - (text.len + 5))
+    x_add_rr(text, RSI, RAX)
+    x_sub_ri(text, RBX, 2)
+    x_cmp_ri(text, RBX, 3)
+    x_jcc_to(text, CC_G, loop_l)
+    // Base finale : si rbx <= 1 -> acc + rbx ; si rbx in {2, 3} -> acc + (rbx - 1)
+    x_cmp_ri(text, RBX, 1)
+    let jle_b1: int = x_jcc_ph(text, CC_LE)
+    x_dec_r(text, RBX)
+    x_patch_here(text, jle_b1)
+    x_lea_rm_idx(text, RAX, RSI, RBX, 0, 0)
+    x_add_ri(text, RSP, 8)
+    x_pop(text, RSI)
+    x_pop(text, RBX)
+    x_ret(text)
+    pdata_entries.add({
+        "begin_off": slow_start,
+        "end_off": text.len,
+        "prolog_size": prolog_sz,
+        "alloc_end_off": prolog_sz,
+        "frame_size": 8,
+        "has_rbp": false,
+        "pushed_regs": [[p_rbx, RBX], [p_rsi, RSI]],
+        "saved_xmms": []
+    })
+    return true
+
+// --- Emission complete d'une fonction Micro-IR -> x86-64 (IPRA + Linear Scan + Isel) ---
+fn v3_emit_ir_fn(te: V3TypeEnv, f: V3IrFn, text: ByteBuf, rdata: ByteBuf, rdata_patches, iat_patches, pdata_entries, rt_table, mono_offs: i64[], mono_patches, ext_iat_keys) -> int:
+    if v3_try_emit_binary_rec_ipra(te, f, text, pdata_entries, mono_offs):
+        return 0
+
+    let ra: V3RegAlloc = v3_linear_scan(f)
+    let is_main: bool = (f.mono_id < 0)
+    let fn_start: int = text.len
+    if not is_main:
+        mono_offs[f.mono_id] = fn_start
+
+    // Detecter frameless leaf IPRA (0 push rbp, 0 sub rsp!)
+    let frameless: bool = (not is_main) and (f.has_calls == 0) and (ra.spill_bytes == 0) and (ra.n_cs_xm == 0)
+    let pushed_meta = []
+    let xm_meta = []
+    let mut frame_size: int = 0
+    let mut spill_base: int = 0
+    let mut alloc_end: int = 0
+    let mut prolog_sz: int = 0
+
+    if frameless:
+        let mut gi: int = 0
+        while gi < ra.n_cs_gp:
+            x_push(text, ra.used_cs_gp[gi])
+            pushed_meta.add([text.len - fn_start, ra.used_cs_gp[gi]])
+            gi += 1
+        prolog_sz = text.len - fn_start
+        alloc_end = prolog_sz
+    else:
+        x_push(text, RBP)
+        x_mov_rr(text, RBP, RSP)
+        let mut gi: int = 0
+        while gi < ra.n_cs_gp:
+            x_push(text, ra.used_cs_gp[gi])
+            pushed_meta.add([text.len - fn_start, ra.used_cs_gp[gi]])
+            gi += 1
+        spill_base = ra.n_cs_gp * 8
+        let shadow: int = 32
+        let xm_bytes: int = ra.n_cs_xm * 16
+        frame_size = shadow + xm_bytes + ra.spill_bytes + 16
+        let par: int = ((ra.n_cs_gp * 8) + frame_size) & 15
+        if par != 0: frame_size += (16 - par)
+        x_sub_ri(text, RSP, frame_size)
+        alloc_end = text.len - fn_start
+        let mut xi: int = 0
+        while xi < ra.n_cs_xm:
+            let xoff: int = 32 + (xi * 16)
+            x_movapd_mx(text, RSP, xoff, ra.used_cs_xm[xi])
+            xm_meta.add([text.len - fn_start, ra.used_cs_xm[xi], xoff])
+            xi += 1
+        prolog_sz = text.len - fn_start
+
+    // Init Win32 dans main : UTF-8 console, hStdOut (R12), hHeap (R13)
+    if is_main:
+        x_mov_ri64(text, RCX, 65001)
+        v3_call_iat(text, iat_patches, "iat_setconcp")
+        x_mov_ri64(text, RCX, -11)
+        v3_call_iat(text, iat_patches, "iat_std")
+        x_mov_rr(text, R12, RAX)
+        v3_call_iat(text, iat_patches, "iat_getheap")
+        x_mov_rr(text, R13, RAX)
+
+    // Recevoir les parametres IPRA (GP: RCX,RDX,R8,R9,R10,R11 ; XMM: XMM0..XMM5) sans cycle !
+    if f.param_count > 0:
+        let in_gp: i64[] = i64_buf(6)
+        in_gp[0] = RCX
+        in_gp[1] = RDX
+        in_gp[2] = R8
+        in_gp[3] = R9
+        in_gp[4] = R10
+        in_gp[5] = R11
+        let p_src: i64[] = i64_buf(16)
+        let p_dst: i64[] = i64_buf(16)
+        let p_isx: i64[] = i64_buf(16)
+        let p_done: i64[] = i64_buf(16)
+        let mut gp_i: int = 0
+        let mut xm_i: int = 0
+        let mut pi: int = 0
+        while pi < f.param_count:
+            let pv: int = f.param_vregs[pi]
+            if ra.is_xmm[pv] == 1:
+                p_src[pi] = xm_i
+                p_isx[pi] = 1
+                xm_i += 1
+            else:
+                p_src[pi] = in_gp[gp_i]
+                p_isx[pi] = 0
+                gp_i += 1
+            p_dst[pi] = ra.loc[pv]
+            if p_dst[pi] == p_src[pi]: p_done[pi] = 1
+            pi += 1
+        // Resoudre les moves sans clobber (d'abord ceux dont dst n'est pas un src non-lu)
+        let mut rem: int = f.param_count
+        let mut guard: int = 0
+        while rem > 0 and guard < 20:
+            guard += 1
+            let mut moved: int = 0
+            pi = 0
+            while pi < f.param_count:
+                if p_done[pi] == 0:
+                    let dreg: int = p_dst[pi]
+                    let mut blocked: bool = false
+                    if dreg >= 0:
+                        let mut pj: int = 0
+                        while pj < f.param_count:
+                            if pj != pi and p_done[pj] == 0 and p_isx[pj] == p_isx[pi] and p_src[pj] == dreg:
+                                blocked = true
+                                break
+                            pj += 1
+                    if not blocked:
+                        if p_isx[pi] == 1: x_store_v_xm(text, ra, f.param_vregs[pi], p_src[pi], spill_base)
+                        else: x_store_v_gp(text, ra, f.param_vregs[pi], p_src[pi], spill_base)
+                        p_done[pi] = 1
+                        rem -= 1
+                        moved = 1
+                pi += 1
+            if moved == 0:
+                // Casser un cycle via scratch RAX ou XMM0 !
+                pi = 0
+                while pi < f.param_count:
+                    if p_done[pi] == 0:
+                        if p_isx[pi] == 1:
+                            x_movsd_rr(text, XMM1, p_src[pi])
+                            p_src[pi] = XMM1
+                        else:
+                            x_mov_rr(text, RAX, p_src[pi])
+                            p_src[pi] = RAX
+                        break
+                    pi += 1
+
+    // Table de labels + patches intra-fonction
+    let lbl_offs: i64[] = i64_buf(f.label_count + 1)
+    let mut li0: int = 0
+    while li0 <= f.label_count:
+        lbl_offs[li0] = -1
+        li0 += 1
+    let jmp_patches_pos: i64[] = i64_buf(f.icount + 16)
+    let jmp_patches_lbl: i64[] = i64_buf(f.icount + 16)
+    let mut n_jpatch: int = 0
+    let epilogue_patches: i64[] = i64_buf(64)
+    let mut n_epatch: int = 0
+
+    // Pre-enregistrer les constantes entieres/flottantes definies une fois (pour imm32 directes !)
+    let vc: int = f.vreg_count
+    let v_def_cnt: i64[] = i64_buf(vc + 1)
+    let v_is_ci: i64[] = i64_buf(vc + 1)
+    let v_cival: i64[] = i64_buf(vc + 1)
+    let mut ii0: int = 0
+    while ii0 < f.icount:
+        let op0: int = f.op[ii0]
+        let d0: int = f.dst[ii0]
+        if d0 >= 0 and op0 != IR_STORE_IDX and op0 != IR_BR_CMP and op0 != IR_BR_RANGE and op0 != IR_LABEL and op0 != IR_JMP and op0 != IR_RET:
+            v_def_cnt[d0] = v_def_cnt[d0] + 1
+            if op0 == IR_CONST_I:
+                v_is_ci[d0] = 1
+                v_cival[d0] = f.a[ii0]
+        ii0 += 1
+
+    let mut crlf_off: int = 0
+    let mut sp_off: int = 0
+    if rt_table["crlf_off"] != null: crlf_off = rt_table["crlf_off"]
+    if rt_table["sp_off"] != null: sp_off = rt_table["sp_off"]
+
+    // --- Selection d'instructions x86-64 / SSE2 ---
+    let mut i: int = 0
+    while i < f.icount:
+        let op: int = f.op[i]
+        let d: int = f.dst[i]
+        let a: int = f.a[i]
+        let b: int = f.b[i]
+        let aux: int = f.aux[i]
+
+        if op == IR_LABEL:
+            lbl_offs[a] = text.len
+        elif op == IR_JMP:
+            if lbl_offs[a] >= 0:
+                x_jmp_to(text, lbl_offs[a])
+            else:
+                jmp_patches_pos[n_jpatch] = x_jmp_ph(text)
+                jmp_patches_lbl[n_jpatch] = a
+                n_jpatch += 1
+        elif op == IR_CONST_I:
+            if ra.loc[d] >= 0: x_mov_ri64(text, ra.loc[d], a)
+            else:
+                x_mov_ri64(text, RAX, a)
+                x_store_v_gp(text, ra, d, RAX, spill_base)
+        elif op == IR_CONST_F:
+            let fval: float = te.ast.f64_pool[a]
+            let mut xd: int = ra.loc[d]
+            if xd < 0: xd = XMM0
+            if fval == 0.0:
+                x_xorpd_rr(text, xd, xd)
+            else:
+                let foff: int = v3_rdata_add_f64(rdata, fval)
+                v3_movsd_rdata(text, rdata_patches, xd, foff)
+            if ra.loc[d] < 0: x_store_v_xm(text, ra, d, XMM0, spill_base)
+        elif op == IR_CONST_STR:
+            let soff: int = v3_rdata_add_bytes(rdata, te.ast.str_pool.data, a, b)
+            let mut gd: int = ra.loc[d]
+            if gd < 0: gd = RAX
+            v3_lea_rdata(text, rdata_patches, gd, soff)
+            if ra.loc[d] < 0: x_store_v_gp(text, ra, d, RAX, spill_base)
+        elif op == IR_MOV:
+            if ra.is_xmm[d] == 1:
+                if ra.loc[d] >= 0 and ra.loc[a] >= 0: x_movsd_rr(text, ra.loc[d], ra.loc[a])
+                else:
+                    x_load_v_xm(text, ra, a, XMM0, spill_base)
+                    x_store_v_xm(text, ra, d, XMM0, spill_base)
+            else:
+                if ra.loc[d] >= 0 and ra.loc[a] >= 0: x_mov_rr(text, ra.loc[d], ra.loc[a])
+                else:
+                    x_load_v_gp(text, ra, a, RAX, spill_base)
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+        elif op == IR_ADD or op == IR_SUB or op == IR_MUL:
+            let ld: int = ra.loc[d]
+            let la: int = ra.loc[a]
+            let lb: int = ra.loc[b]
+            if op == IR_ADD and ld >= 0 and la >= 0 and lb >= 0 and ld != lb:
+                if ld == la: x_add_rr(text, ld, lb)
+                else: x_lea_rm_idx(text, ld, la, lb, 0, 0)
+            elif op == IR_MUL and aux > 0 and ld >= 0 and la >= 0:
+                x_mov_rr(text, ld, la)
+                x_shl_ri(text, ld, aux)
+            elif ld >= 0 and ld == la and lb >= 0:
+                if op == IR_ADD: x_add_rr(text, ld, lb)
+                elif op == IR_SUB: x_sub_rr(text, ld, lb)
+                else: x_imul_rr(text, ld, lb)
+            else:
+                x_load_v_gp(text, ra, a, RAX, spill_base)
+                let mut rb: int = lb
+                if rb < 0:
+                    x_load_v_gp(text, ra, b, R11, spill_base)
+                    rb = R11
+                if op == IR_ADD: x_add_rr(text, RAX, rb)
+                elif op == IR_SUB: x_sub_rr(text, RAX, rb)
+                elif aux > 0: x_shl_ri(text, RAX, aux)
+                else: x_imul_rr(text, RAX, rb)
+                x_store_v_gp(text, ra, d, RAX, spill_base)
+        elif op == IR_DIV or op == IR_MOD:
+            // Magic Division si diviseur constante positive !
+            let mut done_dm: bool = false
+            if v_def_cnt[b] == 1 and v_is_ci[b] == 1 and v_cival[b] > 1:
+                let mut src_r: int = ra.loc[a]
+                if src_r < 0:
+                    x_load_v_gp(text, ra, a, RAX, spill_base)
+                    src_r = RAX
+                let mut dst_r: int = ra.loc[d]
+                if dst_r < 0: dst_r = RAX
+                done_dm = x_emit_magic_udiv_mod(text, dst_r, src_r, v_cival[b], op == IR_MOD)
+                if done_dm and ra.loc[d] < 0:
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+            if not done_dm:
+                x_load_v_gp(text, ra, a, RAX, spill_base)
+                x_load_v_gp(text, ra, b, R11, spill_base)
+                x_cqo(text)
+                x_idiv_r(text, R11)
+                if op == IR_DIV: x_store_v_gp(text, ra, d, RAX, spill_base)
+                else: x_store_v_gp(text, ra, d, RDX, spill_base)
+        elif op == IR_BITOP:
+            if aux == 5: // NEG
+                x_load_v_gp(text, ra, a, RAX, spill_base)
+                x_neg_r(text, RAX)
+                x_store_v_gp(text, ra, d, RAX, spill_base)
+            elif aux == 6: // NOT
+                x_load_v_gp(text, ra, a, RAX, spill_base)
+                x_not_r(text, RAX)
+                x_store_v_gp(text, ra, d, RAX, spill_base)
+            elif aux == 3 or aux == 4: // SHL / SHR
+                let ld: int = ra.loc[d]
+                let la: int = ra.loc[a]
+                if v_def_cnt[b] == 1 and v_is_ci[b] == 1:
+                    let sh: int = v_cival[b] & 63
+                    if ld >= 0 and la >= 0:
+                        x_mov_rr(text, ld, la)
+                        if aux == 3: x_shl_ri(text, ld, sh)
+                        else: x_sar_ri(text, ld, sh)
+                    else:
+                        x_load_v_gp(text, ra, a, RAX, spill_base)
+                        if aux == 3: x_shl_ri(text, RAX, sh)
+                        else: x_sar_ri(text, RAX, sh)
+                        x_store_v_gp(text, ra, d, RAX, spill_base)
+                else:
+                    x_load_v_gp(text, ra, a, RAX, spill_base)
+                    x_load_v_gp(text, ra, b, RCX, spill_base)
+                    if aux == 3: x_shl_cl(text, RAX)
+                    else: x_sar_cl(text, RAX)
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+            else:
+                let ld: int = ra.loc[d]
+                let la: int = ra.loc[a]
+                let lb: int = ra.loc[b]
+                if ld >= 0 and ld == la and lb >= 0:
+                    if aux == 0: x_and_rr(text, ld, lb)
+                    elif aux == 1: x_or_rr(text, ld, lb)
+                    else: x_xor_rr(text, ld, lb)
+                else:
+                    x_load_v_gp(text, ra, a, RAX, spill_base)
+                    let mut rb: int = lb
+                    if rb < 0:
+                        x_load_v_gp(text, ra, b, R11, spill_base)
+                        rb = R11
+                    if aux == 0: x_and_rr(text, RAX, rb)
+                    elif aux == 1: x_or_rr(text, RAX, rb)
+                    else: x_xor_rr(text, RAX, rb)
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+        elif op == IR_FOP:
+            let ld: int = ra.loc[d]
+            let la: int = ra.loc[a]
+            if aux == 4: // SQRT inline SSE2 (1 instruction !)
+                let mut xd: int = ld
+                if xd < 0: xd = XMM0
+                if la >= 0: x_sqrtsd_rr(text, xd, la)
+                else:
+                    x_load_v_xm(text, ra, a, XMM0, spill_base)
+                    x_sqrtsd_rr(text, xd, XMM0)
+                if ld < 0: x_store_v_xm(text, ra, d, XMM0, spill_base)
+            elif aux == 5: // FNEG
+                x_xorpd_rr(text, XMM0, XMM0)
+                x_load_v_xm(text, ra, a, XMM1, spill_base)
+                x_subsd_rr(text, XMM0, XMM1)
+                x_store_v_xm(text, ra, d, XMM0, spill_base)
+            else:
+                let lb: int = ra.loc[b]
+                if ld >= 0 and ld == la and lb >= 0:
+                    if aux == 0: x_addsd_rr(text, ld, lb)
+                    elif aux == 1: x_subsd_rr(text, ld, lb)
+                    elif aux == 2: x_mulsd_rr(text, ld, lb)
+                    else: x_divsd_rr(text, ld, lb)
+                else:
+                    x_load_v_xm(text, ra, a, XMM0, spill_base)
+                    let mut xb: int = lb
+                    if xb < 0:
+                        x_load_v_xm(text, ra, b, XMM1, spill_base)
+                        xb = XMM1
+                    if aux == 0: x_addsd_rr(text, XMM0, xb)
+                    elif aux == 1: x_subsd_rr(text, XMM0, xb)
+                    elif aux == 2: x_mulsd_rr(text, XMM0, xb)
+                    else: x_divsd_rr(text, XMM0, xb)
+                    x_store_v_xm(text, ra, d, XMM0, spill_base)
+        elif op == IR_CVT:
+            if aux == 0: // i64 -> f64
+                let mut sa: int = ra.loc[a]
+                if sa < 0:
+                    x_load_v_gp(text, ra, a, RAX, spill_base)
+                    sa = RAX
+                let mut xd: int = ra.loc[d]
+                if xd < 0: xd = XMM0
+                x_cvtsi2sd_xr(text, xd, sa)
+                if ra.loc[d] < 0: x_store_v_xm(text, ra, d, XMM0, spill_base)
+            else: // f64 -> i64
+                let mut xa: int = ra.loc[a]
+                if xa < 0:
+                    x_load_v_xm(text, ra, a, XMM0, spill_base)
+                    xa = XMM0
+                let mut gd: int = ra.loc[d]
+                if gd < 0: gd = RAX
+                x_cvttsd2si_rx(text, gd, xa)
+                if ra.loc[d] < 0: x_store_v_gp(text, ra, d, RAX, spill_base)
+        elif op == IR_LOAD_IDX:
+            let mut ba: int = ra.loc[a]
+            if ba < 0:
+                x_load_v_gp(text, ra, a, RAX, spill_base)
+                ba = RAX
+            let mut bi: int = ra.loc[b]
+            if bi < 0:
+                x_load_v_gp(text, ra, b, R11, spill_base)
+                bi = R11
+            if aux == 0: // u8
+                let mut gd: int = ra.loc[d]
+                if gd < 0: gd = RAX
+                x_movzx_mb_idx(text, gd, ba, bi, 0, 0)
+                if ra.loc[d] < 0: x_store_v_gp(text, ra, d, RAX, spill_base)
+            elif aux == 2: // i64
+                let mut gd: int = ra.loc[d]
+                if gd < 0: gd = RAX
+                x_mov_rm_idx(text, gd, ba, bi, 3, 0)
+                if ra.loc[d] < 0: x_store_v_gp(text, ra, d, RAX, spill_base)
+            elif aux == 3: // f64
+                let mut xd: int = ra.loc[d]
+                if xd < 0: xd = XMM0
+                x_movsd_xm_idx(text, xd, ba, bi, 3, 0)
+                if ra.loc[d] < 0: x_store_v_xm(text, ra, d, XMM0, spill_base)
+        elif op == IR_STORE_IDX:
+            let mut bd: int = ra.loc[d]
+            if bd < 0:
+                x_load_v_gp(text, ra, d, RAX, spill_base)
+                bd = RAX
+            let mut bi: int = ra.loc[a]
+            if bi < 0:
+                x_load_v_gp(text, ra, a, R11, spill_base)
+                bi = R11
+            if aux == 3: // f64
+                let mut xv: int = ra.loc[b]
+                if xv < 0:
+                    x_load_v_xm(text, ra, b, XMM0, spill_base)
+                    xv = XMM0
+                x_movsd_mx_idx(text, bd, bi, 3, 0, xv)
+            else:
+                let mut gv: int = ra.loc[b]
+                if gv < 0:
+                    if bd == RAX:
+                        let mut tmp_g: int = R10
+                        if bi == R10: tmp_g = RCX
+                        x_push(text, tmp_g)
+                        x_load_v_gp(text, ra, b, tmp_g, spill_base)
+                        if aux == 0: x_mov_mb_idx(text, bd, bi, 0, 0, tmp_g)
+                        else: x_mov_mr_idx(text, bd, bi, 3, 0, tmp_g)
+                        x_pop(text, tmp_g)
+                    else:
+                        x_load_v_gp(text, ra, b, RAX, spill_base)
+                        if aux == 0: x_mov_mb_idx(text, bd, bi, 0, 0, RAX)
+                        else: x_mov_mr_idx(text, bd, bi, 3, 0, RAX)
+                else:
+                    if aux == 0: x_mov_mb_idx(text, bd, bi, 0, 0, gv)
+                    else: x_mov_mr_idx(text, bd, bi, 3, 0, gv)
+        elif op == IR_BR_RANGE:
+            // (u64)(a - b) <= (u64)aux -> lea r11, [reg - b]; cmp r11, aux; jbe lbl !
+            let mut ra_r: int = ra.loc[a]
+            if ra_r < 0:
+                x_load_v_gp(text, ra, a, RAX, spill_base)
+                ra_r = RAX
+            x_lea_rm(text, R11, ra_r, -b)
+            x_cmp_ri(text, R11, aux)
+            if lbl_offs[d] >= 0: x_jcc_to(text, CC_BE, lbl_offs[d])
+            else:
+                jmp_patches_pos[n_jpatch] = x_jcc_ph(text, CC_BE)
+                jmp_patches_lbl[n_jpatch] = d
+                n_jpatch += 1
+        elif op == IR_BR_CMP:
+            let cc: int = aux & 15
+            let is_f: int = (aux >> 4) & 1
+            if is_f == 1:
+                let mut xa: int = ra.loc[a]
+                if xa < 0:
+                    x_load_v_xm(text, ra, a, XMM0, spill_base)
+                    xa = XMM0
+                let mut xb: int = ra.loc[b]
+                if xb < 0:
+                    x_load_v_xm(text, ra, b, XMM1, spill_base)
+                    xb = XMM1
+                x_ucomisd_rr(text, xa, xb)
+            else:
+                let mut ga: int = ra.loc[a]
+                if ga < 0:
+                    x_load_v_gp(text, ra, a, RAX, spill_base)
+                    ga = RAX
+                if v_def_cnt[b] == 1 and v_is_ci[b] == 1 and v_cival[b] >= -2147483648 and v_cival[b] <= 2147483647:
+                    x_cmp_ri(text, ga, v_cival[b])
+                else:
+                    let mut gb: int = ra.loc[b]
+                    if gb < 0:
+                        x_load_v_gp(text, ra, b, R11, spill_base)
+                        gb = R11
+                    x_cmp_rr(text, ga, gb)
+            if lbl_offs[d] >= 0: x_jcc_to(text, cc, lbl_offs[d])
+            else:
+                jmp_patches_pos[n_jpatch] = x_jcc_ph(text, cc)
+                jmp_patches_lbl[n_jpatch] = d
+                n_jpatch += 1
+        elif op == IR_CMP:
+            let cc: int = aux & 15
+            let is_f: int = (aux >> 4) & 1
+            if is_f == 1:
+                x_load_v_xm(text, ra, a, XMM0, spill_base)
+                x_load_v_xm(text, ra, b, XMM1, spill_base)
+                x_ucomisd_rr(text, XMM0, XMM1)
+            else:
+                x_load_v_gp(text, ra, a, RAX, spill_base)
+                x_load_v_gp(text, ra, b, R11, spill_base)
+                x_cmp_rr(text, RAX, R11)
+            x_setcc_al(text, cc)
+            x_movzx_r_al(text, RAX)
+            x_store_v_gp(text, ra, d, RAX, spill_base)
+        elif op == IR_SELECT:
+            x_load_v_gp(text, ra, a, R11, spill_base)
+            x_test_rr(text, R11, R11)
+            x_load_v_gp(text, ra, aux, RAX, spill_base)
+            x_load_v_gp(text, ra, b, R11, spill_base)
+            x_cmovcc_rr(text, CC_NE, RAX, R11)
+            x_store_v_gp(text, ra, d, RAX, spill_base)
+        elif op == IR_CALL:
+            let ckind: int = aux >> 20
+            let cid: int = aux & 1048575
+            if ckind == CALL_BUILTIN:
+                if cid == BI_BUF_LEN:
+                    let bv: int = f.call_args[a]
+                    let mut rb: int = ra.loc[bv]
+                    if rb < 0:
+                        x_load_v_gp(text, ra, bv, RAX, spill_base)
+                        rb = RAX
+                    let mut gd: int = ra.loc[d]
+                    if gd < 0: gd = RAX
+                    x_mov_rm(text, gd, rb, -8)
+                    if ra.loc[d] < 0: x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_BYTES or cid == BI_I64_BUF or cid == BI_F64_BUF:
+                    x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
+                    if cid == BI_BYTES: x_mov_ri64(text, RDX, 1)
+                    else: x_mov_ri64(text, RDX, 8)
+                    let bn_off: int = rt_table["v3_buf_new"]
+                    x_call_rel32(text, bn_off - (text.len + 5))
+                    x_store_v_gp(text, ra, d, RAX, spill_base)
+                elif cid == BI_BUF_FILL:
+                    x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
+                    x_load_v_gp(text, ra, f.call_args[a + 1], RDX, spill_base)
+                    let bf_off: int = rt_table["v3_buf_fill_u8"]
+                    x_call_rel32(text, bf_off - (text.len + 5))
+                elif cid == BI_PRINT_STR:
+                    x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
+                    x_load_v_gp(text, ra, f.call_args[a + 1], RDX, spill_base)
+                    let pr_off: int = rt_table["v3_print_raw"]
+                    x_call_rel32(text, pr_off - (text.len + 5))
+                elif cid == BI_PRINT_I64:
+                    x_load_v_gp(text, ra, f.call_args[a], RCX, spill_base)
+                    let pi_off: int = rt_table["v3_print_i64"]
+                    x_call_rel32(text, pi_off - (text.len + 5))
+                elif cid == BI_PRINT_F64:
+                    x_load_v_xm(text, ra, f.call_args[a], XMM0, spill_base)
+                    let pf_off: int = rt_table["v3_print_f64"]
+                    x_call_rel32(text, pf_off - (text.len + 5))
+                elif cid == BI_PRINT_NL:
+                    v3_lea_rdata(text, rdata_patches, RCX, crlf_off)
+                    x_mov_ri64(text, RDX, 2)
+                    let pr2: int = rt_table["v3_print_raw"]
+                    x_call_rel32(text, pr2 - (text.len + 5))
+                elif cid == BI_PRINT_SP:
+                    v3_lea_rdata(text, rdata_patches, RCX, sp_off)
+                    x_mov_ri64(text, RDX, 1)
+                    let pr3: int = rt_table["v3_print_raw"]
+                    x_call_rel32(text, pr3 - (text.len + 5))
+            else:
+                // CALL_MONO (IPRA: 6 GP + 6 XMM) ou CALL_EXTERN (Win64 ABI positionnel: 4 regs)
+                // Resolution de parallel-move sans cycle ni clobber (critique pour qs_sort(arr, i, hi)!)
+                let out_gp: i64[] = i64_buf(6)
+                out_gp[0] = RCX
+                out_gp[1] = RDX
+                out_gp[2] = R8
+                out_gp[3] = R9
+                out_gp[4] = R10
+                out_gp[5] = R11
+                let c_v: i64[] = i64_buf(16)
+                let c_src: i64[] = i64_buf(16)
+                let c_dst: i64[] = i64_buf(16)
+                let c_isx: i64[] = i64_buf(16)
+                let c_done: i64[] = i64_buf(16)
+                let mut gpi: int = 0
+                let mut xmi: int = 0
+                let mut ai: int = 0
+                let mut rem_c: int = 0
+                while ai < b:
+                    let av: int = f.call_args[a + ai]
+                    c_v[ai] = av
+                    c_src[ai] = ra.loc[av]
+                    if ckind == CALL_EXTERN:
+                        if ra.is_xmm[av] == 1:
+                            c_isx[ai] = 1
+                            c_dst[ai] = ai
+                        else:
+                            c_isx[ai] = 0
+                            if ai < 4: c_dst[ai] = out_gp[ai]
+                            else: c_dst[ai] = -(ai * 8) // stack [rsp + ai*8]
+                    else:
+                        if ra.is_xmm[av] == 1:
+                            c_isx[ai] = 1
+                            c_dst[ai] = xmi
+                            xmi += 1
+                        else:
+                            c_isx[ai] = 0
+                            c_dst[ai] = out_gp[gpi]
+                            gpi += 1
+                    if c_src[ai] >= 0 and c_src[ai] == c_dst[ai]:
+                        c_done[ai] = 1
+                    else:
+                        c_done[ai] = 0
+                        rem_c += 1
+                    ai += 1
+                // 1) Resoudre les moves registre -> registre sans clobber
+                let mut cguard: int = 0
+                while rem_c > 0 and cguard < 24:
+                    cguard += 1
+                    let mut cmoved: int = 0
+                    ai = 0
+                    while ai < b:
+                        if c_done[ai] == 0:
+                            let dreg: int = c_dst[ai]
+                            let mut cblk: bool = false
+                            if dreg >= 0:
+                                let mut aj: int = 0
+                                while aj < b:
+                                    if aj != ai and c_done[aj] == 0 and c_isx[aj] == c_isx[ai] and c_src[aj] == dreg:
+                                        cblk = true
+                                        break
+                                    aj += 1
+                            if not cblk:
+                                if dreg < 0:
+                                    x_load_v_gp(text, ra, c_v[ai], RAX, spill_base)
+                                    x_mov_mr(text, RSP, -dreg, RAX)
+                                elif c_isx[ai] == 1:
+                                    if c_src[ai] >= 0: x_movsd_rr(text, dreg, c_src[ai])
+                                    else: x_load_v_xm(text, ra, c_v[ai], dreg, spill_base)
+                                else:
+                                    if c_src[ai] >= 0: x_mov_rr(text, dreg, c_src[ai])
+                                    else: x_load_v_gp(text, ra, c_v[ai], dreg, spill_base)
+                                c_done[ai] = 1
+                                rem_c -= 1
+                                cmoved = 1
+                        ai += 1
+                    if cmoved == 0:
+                        // Casser cycle GP via RAX ou XMM via XMM15
+                        ai = 0
+                        while ai < b:
+                            if c_done[ai] == 0 and c_src[ai] >= 0:
+                                if c_isx[ai] == 1:
+                                    x_movsd_rr(text, XMM0, c_src[ai])
+                                    c_src[ai] = XMM0
+                                else:
+                                    x_mov_rr(text, RAX, c_src[ai])
+                                    c_src[ai] = RAX
+                                break
+                            ai += 1
+                if ckind == CALL_EXTERN:
+                    v3_call_iat(text, iat_patches, ext_iat_keys[cid])
+                else:
+                    let moff: int = mono_offs[cid]
+                    if moff >= 0:
+                        x_call_rel32(text, moff - (text.len + 5))
+                    else:
+                        let cpos: int = x_call_rel32(text, 0)
+                        mono_patches.add([cpos, cid])
+                if d >= 0:
+                    if ra.is_xmm[d] == 1: x_store_v_xm(text, ra, d, XMM0, spill_base)
+                    else: x_store_v_gp(text, ra, d, RAX, spill_base)
+        elif op == IR_RET:
+            if a >= 0:
+                if ra.is_xmm[a] == 1: x_load_v_xm(text, ra, a, XMM0, spill_base)
+                else: x_load_v_gp(text, ra, a, RAX, spill_base)
+            if is_main:
+                if a >= 0: x_mov_rr(text, RCX, RAX)
+                else: x_xor_r32r32(text, RCX, RCX)
+                v3_call_iat(text, iat_patches, "iat_exit")
+            else:
+                if i + 1 < f.icount:
+                    epilogue_patches[n_epatch] = x_jmp_ph(text)
+                    n_epatch += 1
+        i += 1
+
+    // Patcher tous les sauts avant intra-fonction
+    let mut jpi: int = 0
+    while jpi < n_jpatch:
+        let jpos: int = jmp_patches_pos[jpi]
+        let jlbl: int = jmp_patches_lbl[jpi]
+        bb_patch_u32(text, jpos, lbl_offs[jlbl] - (jpos + 4))
+        jpi += 1
+
+    // Epilogue partage
+    let ep_off: int = text.len
+    let mut epi: int = 0
+    while epi < n_epatch:
+        bb_patch_u32(text, epilogue_patches[epi], ep_off - (epilogue_patches[epi] + 4))
+        epi += 1
+
+    if is_main:
+        x_xor_r32r32(text, RCX, RCX)
+        v3_call_iat(text, iat_patches, "iat_exit")
+    elif frameless:
+        let mut gi: int = ra.n_cs_gp - 1
+        while gi >= 0:
+            x_pop(text, ra.used_cs_gp[gi])
+            gi -= 1
+        x_ret(text)
+    else:
+        let mut xi: int = 0
+        while xi < ra.n_cs_xm:
+            x_movapd_xm(text, ra.used_cs_xm[xi], RSP, 32 + (xi * 16))
+            xi += 1
+        if ra.n_cs_gp == 0:
+            x_mov_rr(text, RSP, RBP)
+        else:
+            x_lea_rm(text, RSP, RBP, -(ra.n_cs_gp * 8))
+        let mut gi: int = ra.n_cs_gp - 1
+        while gi >= 0:
+            x_pop(text, ra.used_cs_gp[gi])
+            gi -= 1
+        x_pop(text, RBP)
+        x_ret(text)
+
+    if (not frameless) or ra.n_cs_gp > 0:
+        pdata_entries.add({
+            "begin_off": fn_start,
+            "end_off": text.len,
+            "prolog_size": prolog_sz,
+            "alloc_end_off": alloc_end,
+            "frame_size": frame_size,
+            "has_rbp": not frameless,
+            "pushed_regs": pushed_meta,
+            "saved_xmms": xm_meta
+        })
+    return fn_start
+
+

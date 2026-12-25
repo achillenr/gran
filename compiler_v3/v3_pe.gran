@@ -308,13 +308,13 @@ fn v3_pe_build(out_path: string, text: ByteBuf, rdata: ByteBuf, rdata_patches, p
     let mut rdata_rsize: int = v3_align_up(rdata_len, FILE_ALIGN)
     if rdata_rsize < FILE_ALIGN: rdata_rsize = FILE_ALIGN
 
-    // Patcher toutes les references RIP-relatives .rdata dans .text
+    // Patcher toutes les references RIP-relatives .rdata dans .text (disp_pos universel: lea, movsd, jmp...)
     let mut rpi: int = 0
     while rpi < rdata_patches.length():
         let rp = rdata_patches[rpi]
-        let lea_pos: int = rp[0]
+        let disp_pos: int = rp[0]
         let r_off: int = rp[1]
-        bb_patch_u32(text, lea_pos + 3, (RDATA_RVA + r_off) - (TEXT_RVA + lea_pos + 7))
+        bb_patch_u32(text, disp_pos, (RDATA_RVA + r_off) - (TEXT_RVA + disp_pos + 4))
         rpi += 1
 
     let PDATA_RVA: int = RDATA_RVA + rdata_vspan

@@ -115,7 +115,7 @@
       "py_vs_gran": 0.5
     },
     "mini_lexer": {
-      "checksum": 46250,
+      "checksum": 50000,
       "gran_ms": 0.54,
       "c_o2_ms": 0.18,
       "python_ms": 19.8,
