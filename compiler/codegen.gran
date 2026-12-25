@@ -11,6 +11,65 @@ fn cg_error(ctx, msg):
     print(msg)
     ctx["has_error"] = true
 
+fn cg_hash_str_lit(s):
+    var h = 5381
+    var i = 0
+    var n = s.length()
+    while i < n:
+        var c = ord(s[i])
+        h = ((h * 33) + c) % 2147483648
+        i = i + 1
+    h = (h * 16777) % 2147483648
+    if h == 0:
+        h = 1
+    return h
+
+fn cg_is_static_str_expr(e, env):
+    if e == null: return false
+    var k = e["kind"]
+    if k == "LiteralString": return true
+    if k == "Identifier":
+        if env["static_types"] != null:
+            var st = env["static_types"][e["name"]]
+            if st == "string" or st == "str": return true
+        return false
+    if k == "CallExpr" and e["callee"]["kind"] == "Identifier":
+        var cn = e["callee"]["name"]
+        if cn == "str" or cn == "chr" or cn == "typeof": return true
+        return false
+    if k == "MethodCall":
+        var mn = e["method"]
+        if mn == "to_upper" or mn == "to_lower" or mn == "trim" or mn == "replace" or mn == "join":
+            return true
+        return false
+    return false
+
+fn cg_expr_starts_str_chain(e, env):
+    if cg_is_static_str_expr(e, env): return true
+    if e["kind"] == "BinaryOp" and e["op"] == "+":
+        if cg_expr_starts_str_chain(e["left"], env): return true
+        if cg_is_static_str_expr(e["right"], env): return true
+    return false
+
+fn cg_collect_str_chain(e, env, parts):
+    if e["kind"] == "BinaryOp" and e["op"] == "+":
+        if cg_expr_starts_str_chain(e["left"], env):
+            cg_collect_str_chain(e["left"], env, parts)
+            parts.add(e["right"])
+            return
+        if cg_is_static_str_expr(e["right"], env):
+            parts.add(e["left"])
+            parts.add(e["right"])
+            return
+    parts.add(e)
+
+fn env_alloc_temp_block(env, count):
+    var base = env["next_slot"] + ((count - 1) * 8)
+    env["next_slot"] = base + 8
+    if env["next_slot"] > env["max_slot"]:
+        env["max_slot"] = env["next_slot"]
+    return base
+
 fn env_alloc_temp(env):
     var ft = env["free_temps"]
     if ft.length() > 0:
@@ -1092,11 +1151,15 @@ fn emit_win64_call(buf, arg_exprs, target_fn_name, callee_expr, env, ctx):
     var t_scals = []
     var ai = 0
     while ai < argc:
-        compile_expr(buf, arg_exprs[ai], env, ctx)
-        var ts = env_alloc_temp(env)
-        emit_mov_mr(buf, reg_rbp(), -ts, reg_rax())
-        t_args.add(ts)
-        t_scals.add(is_scalar_expr(arg_exprs[ai], ctx))
+        if is_pure_arg(arg_exprs[ai], env):
+            t_args.add(-1)
+            t_scals.add(true)
+        else:
+            compile_expr(buf, arg_exprs[ai], env, ctx)
+            var ts = env_alloc_temp(env)
+            emit_mov_mr(buf, reg_rbp(), -ts, reg_rax())
+            t_args.add(ts)
+            t_scals.add(is_scalar_expr(arg_exprs[ai], ctx))
         ai += 1
 
     var call_stack = 0
@@ -1105,14 +1168,23 @@ fn emit_win64_call(buf, arg_exprs, target_fn_name, callee_expr, env, ctx):
         emit_sub_ri(buf, reg_rsp(), call_stack)
         var si = 4
         while si < argc:
-            emit_mov_rm(buf, reg_rax(), reg_rbp(), -t_args[si])
+            if t_args[si] >= 0: emit_mov_rm(buf, reg_rax(), reg_rbp(), -t_args[si])
+            else: emit_load_pure_arg(buf, arg_exprs[si], reg_rax(), env, ctx)
             emit_mov_mr(buf, reg_rsp(), 32 + ((si - 4) * 8), reg_rax())
             si += 1
 
-    if argc >= 1: emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_args[0])
-    if argc >= 2: emit_mov_rm(buf, reg_rdx(), reg_rbp(), -t_args[1])
-    if argc >= 3: emit_mov_rm(buf, reg_r8(), reg_rbp(), -t_args[2])
-    if argc >= 4: emit_mov_rm(buf, reg_r9(), reg_rbp(), -t_args[3])
+    if argc >= 1:
+        if t_args[0] >= 0: emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_args[0])
+        else: emit_load_pure_arg(buf, arg_exprs[0], reg_rcx(), env, ctx)
+    if argc >= 2:
+        if t_args[1] >= 0: emit_mov_rm(buf, reg_rdx(), reg_rbp(), -t_args[1])
+        else: emit_load_pure_arg(buf, arg_exprs[1], reg_rdx(), env, ctx)
+    if argc >= 3:
+        if t_args[2] >= 0: emit_mov_rm(buf, reg_r8(), reg_rbp(), -t_args[2])
+        else: emit_load_pure_arg(buf, arg_exprs[2], reg_r8(), env, ctx)
+    if argc >= 4:
+        if t_args[3] >= 0: emit_mov_rm(buf, reg_r9(), reg_rbp(), -t_args[3])
+        else: emit_load_pure_arg(buf, arg_exprs[3], reg_r9(), env, ctx)
 
     if target_fn_name != null:
         var target_off = ctx["fn_table"][target_fn_name]
@@ -1153,7 +1225,8 @@ fn emit_win64_call(buf, arg_exprs, target_fn_name, callee_expr, env, ctx):
         emit_mov_mr(buf, reg_rbp(), -t_ret, reg_rax())
         var rj = argc - 1
         while rj >= 0:
-            emit_release_temp(buf, t_args[rj], t_scals[rj], ctx)
+            if t_args[rj] >= 0:
+                emit_release_temp(buf, t_args[rj], t_scals[rj], ctx)
             rj -= 1
         if t_callee >= 0:
             emit_release_temp(buf, t_callee, callee_is_scal, ctx)
@@ -1162,7 +1235,8 @@ fn emit_win64_call(buf, arg_exprs, target_fn_name, callee_expr, env, ctx):
 
     var fi = argc - 1
     while fi >= 0:
-        env_free_temp(env, t_args[fi])
+        if t_args[fi] >= 0:
+            env_free_temp(env, t_args[fi])
         fi -= 1
     if t_callee >= 0:
         env_free_temp(env, t_callee)
@@ -1217,23 +1291,18 @@ fn emit_member_read_on_rax(buf, target, fname, ln, env, ctx):
             di += 1
 
     // Fallback dict[fname] UNIQUEMENT si type_id == -3 !
-    emit_cmp_ri(buf, reg_r10(), -3)
-    var jne_not_dict = emit_jcc_ph(buf, cond_jne())
-    emit_load_cstr(buf, ctx, reg_rcx(), fname)
-    emit_mov_ri32(buf, reg_rdx(), fname.length())
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
-    var t_key = env_alloc_temp(env)
-    emit_mov_mr(buf, reg_rbp(), -t_key, reg_rax())
-    emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_obj)
-    emit_mov_rr(buf, reg_rdx(), reg_rax())
-    emit_call_rt(buf, ctx, "rt_dict_get")
-    emit_inline_retain_reg(buf, reg_rax(), ctx)
-    emit_release_temp_keep_rax(buf, t_key, false, env, ctx)
-    env_free_temp(env, t_key)
-    end_jmps.add(emit_jmp_ph(buf))
+    var jne_not_dict = -1
+    if ctx["uses_dict"] == true:
+        emit_cmp_ri(buf, reg_r10(), -3)
+        jne_not_dict = emit_jcc_ph(buf, cond_jne())
+        emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_obj)
+        emit_load_immortal_str(buf, ctx, reg_rdx(), fname)
+        emit_mov_ri32(buf, reg_r8(), cg_hash_str_lit(fname))
+        emit_call_rt(buf, ctx, "rt_dict_get_str_hash")
+        end_jmps.add(emit_jmp_ph(buf))
 
     patch_jmps(buf, mr_nh)
-    patch_here(buf, jne_not_dict)
+    if jne_not_dict >= 0: patch_here(buf, jne_not_dict)
     emit_xor_rr(buf, reg_rax(), reg_rax())
     var ej = 0
     while ej < end_jmps.length():
@@ -1299,22 +1368,18 @@ fn emit_member_write_slots(buf, t_obj, t_val, target, fname, ln, env, ctx):
             di += 1
 
     // Fallback dict[fname] = val UNIQUEMENT si type_id == -3 !
-    emit_cmp_ri(buf, reg_r10(), -3)
-    var jne_mw_nd = emit_jcc_ph(buf, cond_jne())
-    emit_load_cstr(buf, ctx, reg_rcx(), fname)
-    emit_mov_ri32(buf, reg_rdx(), fname.length())
-    emit_call_rt(buf, ctx, "rt_str_from_literal")
-    var t_key = env_alloc_temp(env)
-    emit_mov_mr(buf, reg_rbp(), -t_key, reg_rax())
-    emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_obj)
-    emit_mov_rr(buf, reg_rdx(), reg_rax())
-    emit_mov_rm(buf, reg_r8(), reg_rbp(), -t_val)
-    emit_call_rt(buf, ctx, "rt_dict_set")
-    emit_release_temp(buf, t_key, false, ctx)
-    env_free_temp(env, t_key)
+    var jne_mw_nd = -1
+    if ctx["uses_dict"] == true:
+        emit_cmp_ri(buf, reg_r10(), -3)
+        jne_mw_nd = emit_jcc_ph(buf, cond_jne())
+        emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_obj)
+        emit_load_immortal_str(buf, ctx, reg_rdx(), fname)
+        emit_mov_rm(buf, reg_r8(), reg_rbp(), -t_val)
+        emit_mov_ri32(buf, reg_r9(), cg_hash_str_lit(fname))
+        emit_call_rt(buf, ctx, "rt_dict_set_str_hash")
 
     patch_jmps(buf, mw_nh)
-    patch_here(buf, jne_mw_nd)
+    if jne_mw_nd >= 0: patch_here(buf, jne_mw_nd)
     var ej = 0
     while ej < end_jmps.length():
         patch_here(buf, end_jmps[ej])
@@ -1465,15 +1530,13 @@ fn emit_binop_fast(buf, op, ctx):
         patch_here(buf, jmp_sd)
         return
 
-    if op == "<" or op == "<=" or op == ">" or op == ">=" or op == "==" or op == "!=":
+    if op == "<" or op == "<=" or op == ">" or op == ">=":
         var jne_cni = emit_jcc_not_both_int(buf, reg_rcx(), reg_rdx(), reg_r10())
         emit_cmp_rr(buf, reg_rcx(), reg_rdx())
         if op == "<": emit_setcc_al(buf, set_l())
         elif op == "<=": emit_setcc_al(buf, set_le())
         elif op == ">": emit_setcc_al(buf, set_g())
-        elif op == ">=": emit_setcc_al(buf, set_ge())
-        elif op == "==": emit_setcc_al(buf, set_e())
-        else: emit_setcc_al(buf, set_ne())
+        else: emit_setcc_al(buf, set_ge())
         emit_movzx_rax_al(buf)
         emit_shl_ri(buf, reg_rax(), 2)
         emit_or_ri(buf, reg_rax(), 2)
@@ -1597,6 +1660,95 @@ fn emit_jump_if_false(buf, cond, env, ctx):
                     else:             false_jmps.add(emit_jcc_ph(buf, cond_jne()))
                 return false_jmps
 
+        // Fast-paths ultra-compacts pour == / != avec null, true/false, et literal string (dedans ET hors boucle !)
+        if bop == "==" or bop == "!=":
+            var dl = cond["left"]
+            var dr = cond["right"]
+            // x == null / x != null (9 octets sur locale, 0 spill, 0 call rt_eq !)
+            var null_other = null
+            if dr["kind"] == "LiteralNull": null_other = dl
+            elif dl["kind"] == "LiteralNull": null_other = dr
+            if null_other != null:
+                if null_other["kind"] == "Identifier" and env["locals"][null_other["name"]] != null and (env["raw_int_vars"] == null or env["raw_int_vars"][null_other["name"]] != true) and (env["raw_float_vars"] == null or env["raw_float_vars"][null_other["name"]] != true):
+                    emit_load_local(buf, env, null_other["name"], reg_rax())
+                    emit_test_rr(buf, reg_rax(), reg_rax())
+                    if bop == "==": false_jmps.add(emit_jcc_ph(buf, cond_jne()))
+                    else: false_jmps.add(emit_jcc_ph(buf, cond_je()))
+                    return false_jmps
+                compile_expr(buf, null_other, env, ctx)
+                var ns_sc = is_scalar_expr(null_other, ctx)
+                emit_test_rr(buf, reg_rax(), reg_rax())
+                if bop == "==":
+                    if ns_sc:
+                        false_jmps.add(emit_jcc_ph(buf, cond_jne()))
+                    else:
+                        var jz_nt = emit_jcc_ph(buf, cond_je())
+                        emit_mov_rr(buf, reg_rcx(), reg_rax())
+                        emit_inline_release_rcx(buf, ctx)
+                        false_jmps.add(emit_jmp_ph(buf))
+                        patch_here(buf, jz_nt)
+                else:
+                    false_jmps.add(emit_jcc_ph(buf, cond_je()))
+                    if not ns_sc:
+                        emit_mov_rr(buf, reg_rcx(), reg_rax())
+                        emit_inline_release_rcx(buf, ctx)
+                return false_jmps
+
+            // x == true/false / x != true/false (10 octets sur locale, 0 call rt_eq !)
+            var bool_other = null
+            var bool_imm = 0
+            if dr["kind"] == "LiteralBool":
+                bool_other = dl
+                if dr["val"] == true: bool_imm = 6
+                else: bool_imm = 2
+            elif dl["kind"] == "LiteralBool":
+                bool_other = dr
+                if dl["val"] == true: bool_imm = 6
+                else: bool_imm = 2
+            if bool_other != null:
+                if bool_other["kind"] == "Identifier" and env["locals"][bool_other["name"]] != null and (env["raw_int_vars"] == null or env["raw_int_vars"][bool_other["name"]] != true) and (env["raw_float_vars"] == null or env["raw_float_vars"][bool_other["name"]] != true):
+                    emit_load_local(buf, env, bool_other["name"], reg_rax())
+                    emit_cmp_ri(buf, reg_rax(), bool_imm)
+                    if bop == "==": false_jmps.add(emit_jcc_ph(buf, cond_jne()))
+                    else: false_jmps.add(emit_jcc_ph(buf, cond_je()))
+                    return false_jmps
+                compile_expr(buf, bool_other, env, ctx)
+                var bs_sc = is_scalar_expr(bool_other, ctx)
+                emit_cmp_ri(buf, reg_rax(), bool_imm)
+                if bop == "==":
+                    if bs_sc:
+                        false_jmps.add(emit_jcc_ph(buf, cond_jne()))
+                    else:
+                        var je_bt = emit_jcc_ph(buf, cond_je())
+                        emit_mov_rr(buf, reg_rcx(), reg_rax())
+                        emit_inline_release_rcx(buf, ctx)
+                        false_jmps.add(emit_jmp_ph(buf))
+                        patch_here(buf, je_bt)
+                else:
+                    false_jmps.add(emit_jcc_ph(buf, cond_je()))
+                    if not bs_sc:
+                        emit_mov_rr(buf, reg_rcx(), reg_rax())
+                        emit_inline_release_rcx(buf, ctx)
+                return false_jmps
+
+            // local == "lit" / local != "lit" (22 octets, 0 spill, 0 retain/release !)
+            var str_other = null
+            var str_lit = null
+            if dr["kind"] == "LiteralString":
+                str_other = dl
+                str_lit = dr["val"]
+            elif dl["kind"] == "LiteralString":
+                str_other = dr
+                str_lit = dl["val"]
+            if str_other != null and str_other["kind"] == "Identifier" and env["locals"][str_other["name"]] != null:
+                emit_load_local(buf, env, str_other["name"], reg_rcx())
+                emit_load_immortal_str(buf, ctx, reg_rdx(), str_lit)
+                emit_call_rt(buf, ctx, "rt_eq")
+                emit_cmp_ri(buf, reg_rax(), 6)
+                if bop == "==": false_jmps.add(emit_jcc_ph(buf, cond_jne()))
+                else: false_jmps.add(emit_jcc_ph(buf, cond_je()))
+                return false_jmps
+
     if ctx["loop_depth"] <= 0:
         if cond["kind"] == "BinaryOp":
             var op0 = cond["op"]
@@ -1684,7 +1836,7 @@ fn emit_jump_if_false(buf, cond, env, ctx):
                 emit_mov_mr(buf, reg_rbp(), -t_l1, reg_rax())
                 emit_mov_rr(buf, reg_rcx(), reg_rax())
                 emit_mov_int_lit(buf, reg_rdx(), rv)
-                emit_binop_fast(buf, op, ctx)
+                emit_binop_call(buf, op, ctx)
                 emit_release_temp_keep_rax(buf, t_l1, false, env, ctx)
                 env_free_temp(env, t_l1)
                 emit_cmp_ri(buf, reg_rax(), 6)
@@ -1734,7 +1886,7 @@ fn emit_jump_if_false(buf, cond, env, ctx):
                 patch_here(buf, jmp_ctrue2)
                 return false_jmps
 
-            // Cas 4 : evaluation generale gauche -> droite (owned temps + liberation)
+            // Cas 4 : evaluation generale gauche -> droite (owned temps + appel compact 5o)
             compile_expr(buf, left, env, ctx)
             var t_cl = env_alloc_temp(env)
             var scl_l = is_scalar_expr(left, ctx)
@@ -1745,7 +1897,7 @@ fn emit_jump_if_false(buf, cond, env, ctx):
             emit_mov_mr(buf, reg_rbp(), -t_cr, reg_rax())
             emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_cl)
             emit_mov_rr(buf, reg_rdx(), reg_rax())
-            emit_binop_fast(buf, op, ctx)
+            emit_binop_call(buf, op, ctx)
             emit_release_temp_keep_rax(buf, t_cr, scl_r, env, ctx)
             emit_release_temp_keep_rax(buf, t_cl, scl_l, env, ctx)
             env_free_temp(env, t_cr)
@@ -1830,15 +1982,25 @@ fn emit_rt_call_args(buf, arg_exprs, rt_name, env, ctx):
     var t_scals = []
     var i = 0
     while i < argc:
-        compile_expr(buf, arg_exprs[i], env, ctx)
-        var ts = env_alloc_temp(env)
-        emit_mov_mr(buf, reg_rbp(), -ts, reg_rax())
-        t_slots.add(ts)
-        t_scals.add(is_scalar_expr(arg_exprs[i], ctx))
+        if is_pure_arg(arg_exprs[i], env):
+            t_slots.add(-1)
+            t_scals.add(true)
+        else:
+            compile_expr(buf, arg_exprs[i], env, ctx)
+            var ts = env_alloc_temp(env)
+            emit_mov_mr(buf, reg_rbp(), -ts, reg_rax())
+            t_slots.add(ts)
+            t_scals.add(is_scalar_expr(arg_exprs[i], ctx))
         i += 1
-    if argc >= 1: emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_slots[0])
-    if argc >= 2: emit_mov_rm(buf, reg_rdx(), reg_rbp(), -t_slots[1])
-    if argc >= 3: emit_mov_rm(buf, reg_r8(), reg_rbp(), -t_slots[2])
+    if argc >= 1:
+        if t_slots[0] >= 0: emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_slots[0])
+        else: emit_load_pure_arg(buf, arg_exprs[0], reg_rcx(), env, ctx)
+    if argc >= 2:
+        if t_slots[1] >= 0: emit_mov_rm(buf, reg_rdx(), reg_rbp(), -t_slots[1])
+        else: emit_load_pure_arg(buf, arg_exprs[1], reg_rdx(), env, ctx)
+    if argc >= 3:
+        if t_slots[2] >= 0: emit_mov_rm(buf, reg_r8(), reg_rbp(), -t_slots[2])
+        else: emit_load_pure_arg(buf, arg_exprs[2], reg_r8(), env, ctx)
     emit_call_rt(buf, ctx, rt_name)
     var need_r = false
     var ri = 0
@@ -1850,13 +2012,15 @@ fn emit_rt_call_args(buf, arg_exprs, rt_name, env, ctx):
         emit_mov_mr(buf, reg_rbp(), -t_ret, reg_rax())
         var rj = argc - 1
         while rj >= 0:
-            emit_release_temp(buf, t_slots[rj], t_scals[rj], ctx)
+            if t_slots[rj] >= 0:
+                emit_release_temp(buf, t_slots[rj], t_scals[rj], ctx)
             rj -= 1
         emit_mov_rm(buf, reg_rax(), reg_rbp(), -t_ret)
         env_free_temp(env, t_ret)
     var fi = argc - 1
     while fi >= 0:
-        env_free_temp(env, t_slots[fi])
+        if t_slots[fi] >= 0:
+            env_free_temp(env, t_slots[fi])
         fi -= 1
 
 // Helper d'appel FFI natif Win64 (`extern "dll" fn ...`) : marshaling strict + ABI Win64 + zero leak
@@ -3075,6 +3239,67 @@ fn compile_expr(buf, expr, env, ctx):
         var left = expr["left"]
         var right = expr["right"]
 
+        // Phase 5 : aplatissement des concatenations chainees (a + b + c + ...) -> 1 seule allocation rt_str_concat_n !
+        if op == "+":
+            var str_parts = []
+            cg_collect_str_chain(expr, env, str_parts)
+            if str_parts.length() >= 3 and (cg_is_static_str_expr(str_parts[0], env) or cg_is_static_str_expr(str_parts[1], env)):
+                var spn = str_parts.length()
+                var sp_base = env_alloc_temp_block(env, spn)
+                var sp_is_lit = []
+                var spi = 0
+                while spi < spn:
+                    var sp_e = str_parts[spi]
+                    var sp_slot = sp_base - (spi * 8)
+                    if sp_e["kind"] == "LiteralString":
+                        emit_load_immortal_str(buf, ctx, reg_rax(), sp_e["val"])
+                        emit_mov_mr(buf, reg_rbp(), -sp_slot, reg_rax())
+                        sp_is_lit.add(true)
+                    elif cg_is_static_str_expr(sp_e, env):
+                        compile_expr(buf, sp_e, env, ctx)
+                        emit_mov_mr(buf, reg_rbp(), -sp_slot, reg_rax())
+                        sp_is_lit.add(false)
+                    else:
+                        compile_expr(buf, sp_e, env, ctx)
+                        var sp_sc = is_scalar_expr(sp_e, ctx)
+                        if sp_sc:
+                            emit_mov_rr(buf, reg_rcx(), reg_rax())
+                            emit_call_rt(buf, ctx, "rt_to_str")
+                        else:
+                            var t_spv = env_alloc_temp(env)
+                            emit_mov_mr(buf, reg_rbp(), -t_spv, reg_rax())
+                            emit_mov_rr(buf, reg_rcx(), reg_rax())
+                            emit_call_rt(buf, ctx, "rt_to_str")
+                            emit_release_temp_keep_rax(buf, t_spv, false, env, ctx)
+                            env_free_temp(env, t_spv)
+                        emit_mov_mr(buf, reg_rbp(), -sp_slot, reg_rax())
+                        sp_is_lit.add(false)
+                    spi += 1
+                emit_lea_rm(buf, reg_rcx(), reg_rbp(), -sp_base)
+                emit_mov_ri32(buf, reg_rdx(), spn)
+                emit_call_rt(buf, ctx, "rt_str_concat_n")
+                var sp_need_rel = false
+                var spj = 0
+                while spj < spn:
+                    if not sp_is_lit[spj]: sp_need_rel = true
+                    spj += 1
+                if sp_need_rel:
+                    var t_spres = env_alloc_temp(env)
+                    emit_mov_mr(buf, reg_rbp(), -t_spres, reg_rax())
+                    var spr = spn - 1
+                    while spr >= 0:
+                        if not sp_is_lit[spr]:
+                            emit_mov_rm(buf, reg_rcx(), reg_rbp(), -(sp_base - (spr * 8)))
+                            emit_inline_release_rcx(buf, ctx)
+                        spr -= 1
+                    emit_mov_rm(buf, reg_rax(), reg_rbp(), -t_spres)
+                    env_free_temp(env, t_spres)
+                var spf = spn - 1
+                while spf >= 0:
+                    env_free_temp(env, sp_base - (spf * 8))
+                    spf -= 1
+                return
+
         // Codegen specialise sur scalaires statiques (ZERO call hors boucle, garde overflow int48->float 100% sound !)
         var sl_t = cg_static_scalar_type(left, env, ctx)
         var sr_t = cg_static_scalar_type(right, env, ctx)
@@ -3257,7 +3482,7 @@ fn compile_expr(buf, expr, env, ctx):
                 emit_binop_fast(buf, op, ctx)
                 return
 
-        // Evaluation generale gauche -> droite (owned temps -> zero UAF g + nuke_g() + zero fuite!)
+        // Evaluation generale gauche -> droite (owned temps + appel compact 5o!)
         compile_expr(buf, left, env, ctx)
         var t_bl = env_alloc_temp(env)
         var scl_bl = is_scalar_expr(left, ctx)
@@ -3268,7 +3493,7 @@ fn compile_expr(buf, expr, env, ctx):
         emit_mov_mr(buf, reg_rbp(), -t_br, reg_rax())
         emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_bl)
         emit_mov_rr(buf, reg_rdx(), reg_rax())
-        emit_binop_fast(buf, op, ctx)
+        emit_binop_call(buf, op, ctx)
         if (not scl_bl) or (not scl_br):
             var t_res = env_alloc_temp(env)
             emit_mov_mr(buf, reg_rbp(), -t_res, reg_rax())
@@ -3285,22 +3510,28 @@ fn compile_expr(buf, expr, env, ctx):
         var count = items.length()
         emit_mov_ri32(buf, reg_rcx(), count)
         emit_call_rt(buf, ctx, "rt_list_new")
-        var t_lst = env_alloc_temp(env)
-        emit_mov_mr(buf, reg_rbp(), -t_lst, reg_rax())
-        var ii = 0
-        while ii < count:
-            compile_expr(buf, items[ii], env, ctx)
-            var t_it = env_alloc_temp(env)
-            var scl_it = is_scalar_expr(items[ii], ctx)
-            emit_mov_mr(buf, reg_rbp(), -t_it, reg_rax())
-            emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_lst)
-            emit_mov_rr(buf, reg_rdx(), reg_rax())
-            emit_call_rt(buf, ctx, "rt_list_push_raw")
-            emit_release_temp(buf, t_it, scl_it, ctx)
-            env_free_temp(env, t_it)
-            ii += 1
-        emit_mov_rm(buf, reg_rax(), reg_rbp(), -t_lst)
-        env_free_temp(env, t_lst)
+        if count > 0:
+            var t_lst = env_alloc_temp(env)
+            emit_mov_mr(buf, reg_rbp(), -t_lst, reg_rax())
+            var ii = 0
+            while ii < count:
+                if is_pure_arg(items[ii], env):
+                    emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_lst)
+                    emit_load_pure_arg(buf, items[ii], reg_rdx(), env, ctx)
+                    emit_call_rt(buf, ctx, "rt_list_push_raw")
+                else:
+                    compile_expr(buf, items[ii], env, ctx)
+                    var t_it = env_alloc_temp(env)
+                    var scl_it = is_scalar_expr(items[ii], ctx)
+                    emit_mov_mr(buf, reg_rbp(), -t_it, reg_rax())
+                    emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_lst)
+                    emit_mov_rr(buf, reg_rdx(), reg_rax())
+                    emit_call_rt(buf, ctx, "rt_list_push_raw")
+                    emit_release_temp(buf, t_it, scl_it, ctx)
+                    env_free_temp(env, t_it)
+                ii += 1
+            emit_mov_rm(buf, reg_rax(), reg_rbp(), -t_lst)
+            env_free_temp(env, t_lst)
         return
 
     if k == "DictLiteral":
@@ -3312,22 +3543,42 @@ fn compile_expr(buf, expr, env, ctx):
             var ei = 0
             while ei < entries.length():
                 var entry = entries[ei]
-                compile_expr(buf, entry["key"], env, ctx)
-                var t_dk = env_alloc_temp(env)
-                var scl_dk = is_scalar_expr(entry["key"], ctx)
-                emit_mov_mr(buf, reg_rbp(), -t_dk, reg_rax())
-                compile_expr(buf, entry["val"], env, ctx)
-                var t_dv = env_alloc_temp(env)
-                var scl_dv = is_scalar_expr(entry["val"], ctx)
-                emit_mov_mr(buf, reg_rbp(), -t_dv, reg_rax())
-                emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_dct)
-                emit_mov_rm(buf, reg_rdx(), reg_rbp(), -t_dk)
-                emit_mov_rr(buf, reg_r8(), reg_rax())
-                emit_call_rt(buf, ctx, "rt_dict_set")
-                emit_release_temp(buf, t_dv, scl_dv, ctx)
-                emit_release_temp(buf, t_dk, scl_dk, ctx)
-                env_free_temp(env, t_dv)
-                env_free_temp(env, t_dk)
+                if entry["key"]["kind"] == "LiteralString":
+                    if is_pure_arg(entry["val"], env):
+                        emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_dct)
+                        emit_load_immortal_str(buf, ctx, reg_rdx(), entry["key"]["val"])
+                        emit_load_pure_arg(buf, entry["val"], reg_r8(), env, ctx)
+                        emit_mov_ri32(buf, reg_r9(), cg_hash_str_lit(entry["key"]["val"]))
+                        emit_call_rt(buf, ctx, "rt_dict_set_str_hash")
+                    else:
+                        compile_expr(buf, entry["val"], env, ctx)
+                        var t_dv1 = env_alloc_temp(env)
+                        var scl_dv1 = is_scalar_expr(entry["val"], ctx)
+                        emit_mov_mr(buf, reg_rbp(), -t_dv1, reg_rax())
+                        emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_dct)
+                        emit_load_immortal_str(buf, ctx, reg_rdx(), entry["key"]["val"])
+                        emit_mov_rr(buf, reg_r8(), reg_rax())
+                        emit_mov_ri32(buf, reg_r9(), cg_hash_str_lit(entry["key"]["val"]))
+                        emit_call_rt(buf, ctx, "rt_dict_set_str_hash")
+                        emit_release_temp(buf, t_dv1, scl_dv1, ctx)
+                        env_free_temp(env, t_dv1)
+                else:
+                    compile_expr(buf, entry["key"], env, ctx)
+                    var t_dk = env_alloc_temp(env)
+                    var scl_dk = is_scalar_expr(entry["key"], ctx)
+                    emit_mov_mr(buf, reg_rbp(), -t_dk, reg_rax())
+                    compile_expr(buf, entry["val"], env, ctx)
+                    var t_dv = env_alloc_temp(env)
+                    var scl_dv = is_scalar_expr(entry["val"], ctx)
+                    emit_mov_mr(buf, reg_rbp(), -t_dv, reg_rax())
+                    emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_dct)
+                    emit_mov_rm(buf, reg_rdx(), reg_rbp(), -t_dk)
+                    emit_mov_rr(buf, reg_r8(), reg_rax())
+                    emit_call_rt(buf, ctx, "rt_dict_set")
+                    emit_release_temp(buf, t_dv, scl_dv, ctx)
+                    emit_release_temp(buf, t_dk, scl_dk, ctx)
+                    env_free_temp(env, t_dv)
+                    env_free_temp(env, t_dk)
                 ei += 1
             emit_mov_rm(buf, reg_rax(), reg_rbp(), -t_dct)
             env_free_temp(env, t_dct)
@@ -3412,6 +3663,25 @@ fn compile_expr(buf, expr, env, ctx):
                 emit_call_rt(buf, ctx, "rt_index_get")
                 patch_here(buf, jmp_bg_done)
                 return
+        // Fast-path Phase 5 : dict["lit"] -> hash precalcule + 0-frame lookup (24 octets, 0 retain/release cle !)
+        if ctx["uses_dict"] == true and iidx["kind"] == "LiteralString":
+            if itgt["kind"] == "Identifier" and env["locals"][itgt["name"]] != null:
+                emit_load_local(buf, env, itgt["name"], reg_rcx())
+                emit_load_immortal_str(buf, ctx, reg_rdx(), iidx["val"])
+                emit_mov_ri32(buf, reg_r8(), cg_hash_str_lit(iidx["val"]))
+                emit_call_rt(buf, ctx, "rt_dict_get_str_hash")
+                return
+            compile_expr(buf, itgt, env, ctx)
+            var t_dg = env_alloc_temp(env)
+            var s_dg = is_scalar_expr(itgt, ctx)
+            emit_mov_mr(buf, reg_rbp(), -t_dg, reg_rax())
+            emit_mov_rr(buf, reg_rcx(), reg_rax())
+            emit_load_immortal_str(buf, ctx, reg_rdx(), iidx["val"])
+            emit_mov_ri32(buf, reg_r8(), cg_hash_str_lit(iidx["val"]))
+            emit_call_rt(buf, ctx, "rt_dict_get_str_hash")
+            emit_release_temp_keep_rax(buf, t_dg, s_dg, env, ctx)
+            env_free_temp(env, t_dg)
+            return
         emit_rt_call_args(buf, [expr["target"], expr["index"]], "rt_index_get", env, ctx)
         return
 
@@ -4413,6 +4683,8 @@ fn compile_stmt(buf, stmt, env, ctx):
                 bnd["is_scalar"] = true
                 if env["static_types"] != null:
                     env["static_types"][name] = ann_norm
+            elif (is_c or (env["mut_vars"] != null and env["mut_vars"][name] != true)) and is_scalar_expr(stmt["init"], ctx):
+                bnd["is_scalar"] = true
             elif env["static_types"] != null:
                 var buf_t = null
                 if ann_norm == "bytes" or ann_norm == "i64[]" or ann_norm == "f64[]":
@@ -4690,6 +4962,27 @@ fn compile_stmt(buf, stmt, env, ctx):
                     emit_call_rt(buf, ctx, "rt_index_set")
                     patch_here(buf, jmp_bis_ok)
                     return
+        // Fast-path Phase 5 : dict["lit"] = val -> hash precalcule + rt_dict_set_str_hash !
+        if ctx["uses_dict"] == true and iai["kind"] == "LiteralString" and iat["kind"] == "Identifier" and env["locals"][iat["name"]] != null:
+            if is_pure_arg(iav, env):
+                emit_load_local(buf, env, iat["name"], reg_rcx())
+                emit_load_immortal_str(buf, ctx, reg_rdx(), iai["val"])
+                emit_load_pure_arg(buf, iav, reg_r8(), env, ctx)
+                emit_mov_ri32(buf, reg_r9(), cg_hash_str_lit(iai["val"]))
+                emit_call_rt(buf, ctx, "rt_dict_set_str_hash")
+                return
+            compile_expr(buf, iav, env, ctx)
+            var t_ds_v = env_alloc_temp(env)
+            var s_ds_v = is_scalar_expr(iav, ctx)
+            emit_mov_mr(buf, reg_rbp(), -t_ds_v, reg_rax())
+            emit_load_local(buf, env, iat["name"], reg_rcx())
+            emit_load_immortal_str(buf, ctx, reg_rdx(), iai["val"])
+            emit_mov_rr(buf, reg_r8(), reg_rax())
+            emit_mov_ri32(buf, reg_r9(), cg_hash_str_lit(iai["val"]))
+            emit_call_rt(buf, ctx, "rt_dict_set_str_hash")
+            emit_release_temp(buf, t_ds_v, s_ds_v, ctx)
+            env_free_temp(env, t_ds_v)
+            return
         if is_pure_arg(stmt["target"], env) and is_pure_arg(stmt["index"], env) and is_pure_arg(stmt["val"], env):
             emit_load_pure_arg(buf, stmt["target"], reg_rcx(), env, ctx)
             emit_load_pure_arg(buf, stmt["index"], reg_rdx(), env, ctx)
@@ -4931,8 +5224,8 @@ fn compile_stmt(buf, stmt, env, ctx):
                         patch_here(buf, jmp_cad2)
                     return
 
-            // Ultra fast-path : var (+=|-=|*=) float_lit (SSE2 inline)
-            if (op == "+" or op == "-" or op == "*") and vexpr["kind"] == "LiteralFloat":
+            // Ultra fast-path : var (+=|-=|*=) float_lit (SSE2 inline uniquement en boucle chaude)
+            if ctx["loop_depth"] > 0 and (op == "+" or op == "-" or op == "*") and vexpr["kind"] == "LiteralFloat":
                 emit_load_local(buf, env, name, reg_rcx())
                 emit_load_float_lit(buf, ctx, reg_rdx(), vexpr["val"])
                 var jae_cf1 = emit_jcc_not_float(buf, reg_rcx(), reg_r10())
@@ -4958,8 +5251,8 @@ fn compile_stmt(buf, stmt, env, ctx):
                 patch_here(buf, jmp_cfd)
                 return
 
-            // Ultra fast-path : var (+=|-=) local_var (avec garde overflow int48 + SSE2 float!)
-            if (op == "+" or op == "-") and vexpr["kind"] == "Identifier" and env["locals"][vexpr["name"]] != null:
+            // Ultra fast-path : var (+=|-=) local_var (inline uniquement en boucle chaude)
+            if ctx["loop_depth"] > 0 and (op == "+" or op == "-") and vexpr["kind"] == "Identifier" and env["locals"][vexpr["name"]] != null:
                 var vname2 = vexpr["name"]
                 emit_load_local(buf, env, name, reg_rcx())
                 emit_load_local(buf, env, vname2, reg_rdx())
@@ -5013,7 +5306,7 @@ fn compile_stmt(buf, stmt, env, ctx):
             emit_mov_mr(buf, reg_rbp(), -t_lv, reg_rax())
             emit_mov_rm(buf, reg_rcx(), reg_rbp(), -t_lo)
             emit_mov_rr(buf, reg_rdx(), reg_rax())
-            emit_binop_fast(buf, op, ctx)
+            emit_binop_call(buf, op, ctx)
             var t_lr = env_alloc_temp(env)
             emit_mov_mr(buf, reg_rbp(), -t_lr, reg_rax())
             emit_release_temp(buf, t_lv, s_lv, ctx)
@@ -5767,15 +6060,20 @@ fn compile_stmt(buf, stmt, env, ctx):
         var je_fi_ok4 = emit_jcc_ph(buf, cond_je())
         emit_cmp_ri(buf, reg_r10(), -9)
         var je_fi_ok5 = emit_jcc_ph(buf, cond_je())
-        emit_cmp_ri(buf, reg_r10(), -3)
-        var jne_fi_invalid = emit_jcc_ph(buf, cond_jne())
-        // Dict -> rt_dict_keys + liberer l'ancien dict temp
-        emit_mov_mr(buf, reg_rbp(), -slot_iter, reg_rax())
-        emit_mov_rr(buf, reg_rcx(), reg_rax())
-        emit_call_rt(buf, ctx, "rt_dict_keys")
-        emit_mov_rm(buf, reg_rcx(), reg_rbp(), -slot_iter)
-        emit_inline_release_rcx_keep_rax(buf, env, ctx)
-        var jmp_fi_store = emit_jmp_ph(buf)
+        var jmp_fi_store = -1
+        var jne_fi_invalid = -1
+        if ctx["uses_dict"] == true:
+            emit_cmp_ri(buf, reg_r10(), -3)
+            jne_fi_invalid = emit_jcc_ph(buf, cond_jne())
+            // Dict -> rt_dict_keys + liberer l'ancien dict temp
+            emit_mov_mr(buf, reg_rbp(), -slot_iter, reg_rax())
+            emit_mov_rr(buf, reg_rcx(), reg_rax())
+            emit_call_rt(buf, ctx, "rt_dict_keys")
+            emit_mov_rm(buf, reg_rcx(), reg_rbp(), -slot_iter)
+            emit_inline_release_rcx_keep_rax(buf, env, ctx)
+            jmp_fi_store = emit_jmp_ph(buf)
+        else:
+            jne_fi_invalid = emit_jmp_ph(buf)
 
         patch_here(buf, jne_fi_invalid)
         // Type non iterable (fn, struct...) : liberer le temp et mettre slot_iter = null (0 iterations)
@@ -5789,7 +6087,7 @@ fn compile_stmt(buf, stmt, env, ctx):
         patch_here(buf, je_fi_ok3)
         patch_here(buf, je_fi_ok4)
         patch_here(buf, je_fi_ok5)
-        patch_here(buf, jmp_fi_store)
+        if jmp_fi_store >= 0: patch_here(buf, jmp_fi_store)
         emit_mov_mr(buf, reg_rbp(), -slot_iter, reg_rax())
 
         var var_name = stmt["var"]
@@ -5993,6 +6291,34 @@ fn compile_stmt(buf, stmt, env, ctx):
 
         if rexpr != null:
             compile_expr(buf, rexpr, env, ctx) // deja OWNED (+1) !
+        else:
+            emit_xor_rr(buf, reg_rax(), reg_rax())
+
+        if env["ret_ladder_patches"] != null and env["scopes"][0]["defers"].length() == 0:
+            if env["scopes"].length() > 1 and env_has_cleanup_from(env, 1):
+                emit_cleanup_scopes_from_keep_rax(buf, 1, env, ctx)
+            var s0_vs = env["scopes"][0]["vars"]
+            var s0_m = s0_vs.length()
+            var s0_has_rel = false
+            var s0_ci = 0
+            while s0_ci < s0_m:
+                if s0_vs[s0_ci]["is_scalar"] != true:
+                    s0_has_rel = true
+                s0_ci += 1
+            if not s0_has_rel:
+                env["ret_epilogue_patches"].add(emit_jmp_ph(buf))
+            else:
+                if env["ret_save_slot"] < 0:
+                    var rsl = env["next_slot"]
+                    env["next_slot"] = rsl + 8
+                    if env["next_slot"] > env["max_slot"]:
+                        env["max_slot"] = env["next_slot"]
+                    env["ret_save_slot"] = rsl
+                emit_mov_mr(buf, reg_rbp(), -env["ret_save_slot"], reg_rax())
+                env["ret_ladder_patches"].add([emit_jmp_ph(buf), s0_m])
+            return
+
+        if rexpr != null:
             if env_has_cleanup_from(env, 0):
                 emit_cleanup_scopes_from_keep_rax(buf, 0, env, ctx)
         else:
@@ -6041,12 +6367,18 @@ fn compile_stmt(buf, stmt, env, ctx):
             var mc_add = ctx["method_dispatch"]["add"]
             if (mc_add == null or mc_add.length() == 0) and ex["target"]["kind"] == "Identifier" and env["locals"][ex["target"]["name"]] != null:
                 var add_arg = ex["args"][0]
-                if add_arg["kind"] != "NamedArg" and is_scalar_expr(add_arg, ctx):
-                    compile_expr(buf, add_arg, env, ctx)
-                    emit_mov_rr(buf, reg_rdx(), reg_rax())
-                    emit_load_local(buf, env, ex["target"]["name"], reg_rcx())
-                    emit_call_rt(buf, ctx, "rt_list_push_raw")
-                    return
+                if add_arg["kind"] != "NamedArg":
+                    if add_arg["kind"] == "Identifier" and env["locals"][add_arg["name"]] != null:
+                        emit_load_local(buf, env, ex["target"]["name"], reg_rcx())
+                        emit_load_local(buf, env, add_arg["name"], reg_rdx())
+                        emit_call_rt(buf, ctx, "rt_list_push_raw")
+                        return
+                    if is_scalar_expr(add_arg, ctx):
+                        compile_expr(buf, add_arg, env, ctx)
+                        emit_mov_rr(buf, reg_rdx(), reg_rax())
+                        emit_load_local(buf, env, ex["target"]["name"], reg_rcx())
+                        emit_call_rt(buf, ctx, "rt_list_push_raw")
+                        return
         compile_expr(buf, ex, env, ctx)
         if not is_scalar_expr(ex, ctx):
             emit_mov_rr(buf, reg_rcx(), reg_rax())
@@ -6655,6 +6987,14 @@ fn compile_fn_decl(buf, stmt, ctx):
     var escaping_fn = {}
     cg_collect_escaping_vars(body, escaping_fn)
 
+    var fn_mut_list = []
+    collect_mutated_vars(body, fn_mut_list)
+    var fn_mut_map = {}
+    var fmi_m = 0
+    while fmi_m < fn_mut_list.length():
+        fn_mut_map[fn_mut_list[fmi_m]] = true
+        fmi_m += 1
+
     var base_slot = (reg_count * 8) + 8
     var r_ret_t = null
     if raw_sig != null: r_ret_t = raw_sig["ret_type"]
@@ -6686,6 +7026,7 @@ fn compile_fn_decl(buf, stmt, ctx):
         "static_types": {},
         "stack_structs": {},
         "escaping_vars": escaping_fn,
+        "mut_vars": fn_mut_map,
         "consts": {},
         "in_defer": false,
         "is_main": false,
@@ -6693,7 +7034,10 @@ fn compile_fn_decl(buf, stmt, ctx):
         "fn_name": fn_name,
         "param_names": params,
         "param_bindings": [],
-        "fn_body_start": 0
+        "fn_body_start": 0,
+        "ret_save_slot": -1,
+        "ret_ladder_patches": [],
+        "ret_epilogue_patches": []
     }
     env_push_scope(env)
 
@@ -6784,12 +7128,51 @@ fn compile_fn_decl(buf, stmt, ctx):
         compile_stmt(buf, body[bi], env, ctx)
         bi += 1
 
-    if env_has_cleanup_from(env, 0):
-        emit_cleanup_scopes_from(buf, 0, env, ctx)
-    if r_ret_t == "float":
-        emit_xorpd_rr(buf, xmm0(), xmm0())
+    var rl_patches = env["ret_ladder_patches"]
+    var re_patches = env["ret_epilogue_patches"]
+    if rl_patches.length() > 0:
+        if r_ret_t == "float":
+            emit_xorpd_rr(buf, xmm0(), xmm0())
+        else:
+            emit_xor_rr(buf, reg_rax(), reg_rax())
+        emit_mov_mr(buf, reg_rbp(), -env["ret_save_slot"], reg_rax())
+        var s0_vars_end = env["scopes"][0]["vars"]
+        var n0_end = s0_vars_end.length()
+        var ladder_offs = []
+        var loi = 0
+        while loi <= n0_end:
+            ladder_offs.add(0)
+            loi += 1
+        var ldi = n0_end
+        while ldi >= 1:
+            ladder_offs[ldi] = buf.length()
+            var lb = s0_vars_end[ldi - 1]
+            if lb["is_scalar"] != true:
+                emit_load_binding(buf, lb, reg_rcx())
+                emit_inline_release_rcx(buf, ctx)
+            ldi -= 1
+        ladder_offs[0] = buf.length()
+        emit_mov_rm(buf, reg_rax(), reg_rbp(), -env["ret_save_slot"])
+        var lpi = 0
+        while lpi < rl_patches.length():
+            var ljp = rl_patches[lpi][0]
+            var lm = rl_patches[lpi][1]
+            patch_u32(buf, ljp, ladder_offs[lm] - (ljp + 4))
+            lpi += 1
     else:
-        emit_xor_rr(buf, reg_rax(), reg_rax())
+        if env_has_cleanup_from(env, 0):
+            emit_cleanup_scopes_from(buf, 0, env, ctx)
+        if r_ret_t == "float":
+            emit_xorpd_rr(buf, xmm0(), xmm0())
+        else:
+            emit_xor_rr(buf, reg_rax(), reg_rax())
+
+    var ep_off_end = buf.length()
+    var epi = 0
+    while epi < re_patches.length():
+        var ejp = re_patches[epi]
+        patch_u32(buf, ejp, ep_off_end - (ejp + 4))
+        epi += 1
 
     // Alignement strict Win64 : (reg_count * 8 + frame_size) % 16 == 0, >= locals_bytes + 32 + saved_xmms*16
     var xmm_bytes = saved_xmms.length() * 16

@@ -650,6 +650,15 @@ fn is_scalar_expr(expr, ctx):
         if mm == "length" or mm == "contains" or mm == "is_some" or mm == "is_none" or mm == "is_ok" or mm == "is_err" or mm == "ptr" or mm == "fill":
             return true
     if k == "CallExpr" and expr["callee"]["kind"] == "Identifier" and ctx != null:
-        if ctx["void_fns"] != null and ctx["void_fns"][expr["callee"]["name"]] == true:
+        var cn_sc = expr["callee"]["name"]
+        if cn_sc == "int" or cn_sc == "float" or cn_sc == "ord" or cn_sc == "get_ticks" or cn_sc == "f64_sum" or cn_sc == "f64_dot" or cn_sc == "f64_axpy" or cn_sc == "bytes_eq" or cn_sc == "bytes_xor":
             return true
+        if ctx["void_fns"] != null and ctx["void_fns"][cn_sc] == true:
+            return true
+        if ctx["scalar_fns"] != null and ctx["scalar_fns"][cn_sc] == true:
+            return true
+        if ctx["fn_ret_types"] != null:
+            var frt_sc = ctx["fn_ret_types"][cn_sc]
+            if frt_sc == "int" or frt_sc == "float" or frt_sc == "bool":
+                return true
     return false

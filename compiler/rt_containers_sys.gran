@@ -29,17 +29,40 @@ fn emit_rt_containers_sys(buf, ctx):
     rt_end(buf, f_ln)
 
     // rt_list_push_raw(rcx = list, rdx = tagged_val) -> rax = list (interne, sans retain sur list)
-    var f_lpr = rt_begin(buf, ctx, "rt_list_push_raw", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 48)
+    // Fast-path 0-frame quand len < cap (zero prologue, zero call rt_retain sur scalaires !)
+    ctx["rt_table"]["rt_list_push_raw"] = buf.length()
+    var lpr_nh = emit_jcc_not_heap(buf, reg_rcx(), reg_r10())
+    emit_cmp_mi(buf, reg_rcx(), 8, -5)
+    var jne_lpr_bad = emit_jcc_ph(buf, cond_jne())
+    emit_mov_rm(buf, reg_r8(), reg_rcx(), 16) // len
+    emit_mov_rm(buf, reg_r9(), reg_rcx(), 32) // cap
+    emit_cmp_rr(buf, reg_r8(), reg_r9())
+    var jge_lpr_grow = emit_jcc_ph(buf, cond_jge())
+    var lpr_vnh = emit_jcc_not_heap(buf, reg_rdx(), reg_r10())
+    emit_cmp_mi(buf, reg_rdx(), 0, 0)
+    var jle_lpr_vimm = emit_jcc_ph(buf, cond_jle())
+    emit_inc_m(buf, reg_rdx(), 0)
+    patch_jmps(buf, lpr_vnh)
+    patch_here(buf, jle_lpr_vimm)
+    emit_mov_rm(buf, reg_r9(), reg_rcx(), 24) // items
+    emit_mov_mr_idx(buf, reg_r9(), reg_r8(), 3, 0, reg_rdx())
+    emit_inc_r(buf, reg_r8())
+    emit_mov_mr(buf, reg_rcx(), 16, reg_r8())
+    emit_mov_rr(buf, reg_rax(), reg_rcx())
+    emit_ret(buf)
+    patch_jmps(buf, lpr_nh)
+    patch_here(buf, jne_lpr_bad)
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    emit_ret(buf)
+    patch_here(buf, jge_lpr_grow)
+
+    var f_lpr = rt_begin(buf, ctx, "rt_list_push_raw_grow", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 48)
     emit_mov_rr(buf, reg_rbx(), reg_rcx()) // list
     emit_mov_rr(buf, reg_r14(), reg_rdx()) // val
     emit_mov_rr(buf, reg_rcx(), reg_r14())
     emit_call_rt(buf, ctx, "rt_retain")
 
-    emit_mov_rm(buf, reg_rax(), reg_rbx(), 16) // len
     emit_mov_rm(buf, reg_rcx(), reg_rbx(), 32) // cap
-    emit_cmp_rr(buf, reg_rax(), reg_rcx())
-    var jl_la_space = emit_jcc_ph(buf, cond_jl())
-
     // Agrandir : new_cap = cap * 2
     emit_shl_ri(buf, reg_rcx(), 1)
     emit_mov_mr(buf, reg_rbx(), 32, reg_rcx())
@@ -47,17 +70,15 @@ fn emit_rt_containers_sys(buf, ctx):
     emit_call_rt(buf, ctx, "rt_alloc")
     emit_mov_rr(buf, reg_rdi(), reg_rax()) // new_items
     emit_mov_rm(buf, reg_rsi(), reg_rbx(), 24) // old_items
-    emit_mov_rm(buf, reg_rcx(), reg_rbx(), 16) // len
-    emit_shl_ri(buf, reg_rcx(), 3) // len * 8 bytes
+    emit_mov_rm(buf, reg_rcx(), reg_rbx(), 16) // len qwords
     emit_mov_mr(buf, reg_rsp(), 32, reg_rdi())
     emit_mov_mr(buf, reg_rsp(), 40, reg_rsi())
-    emit_rep_movsb(buf)
+    emit_rep_movsq(buf)
     emit_mov_rm(buf, reg_rcx(), reg_rsp(), 40) // old_items
     emit_mov_rm(buf, reg_rdi(), reg_rsp(), 32) // new_items
     emit_mov_mr(buf, reg_rbx(), 24, reg_rdi())
     emit_call_rt(buf, ctx, "rt_free")
 
-    patch_here(buf, jl_la_space)
     emit_mov_rm(buf, reg_rax(), reg_rbx(), 16) // len
     emit_mov_rm(buf, reg_rdx(), reg_rbx(), 24) // items
     emit_mov_mr_idx(buf, reg_rdx(), reg_rax(), 3, 0, reg_r14())
@@ -457,10 +478,15 @@ fn emit_rt_containers_sys(buf, ctx):
     rt_end(buf, f_lj)
 
     // -------------------------------------------------------------
-    // 27. DICTIONNAIRES DYNAMIQUES (type_id = -3, 48 octets)
+    // 27. DICTIONNAIRES DYNAMIQUES (type_id = -3, 48 octets, tree-shaked via uses_dict)
+    // -------------------------------------------------------------
+    if ctx["uses_dict"] == true:
+        emit_rt_dict(buf, ctx)
+    emit_rt_containers_part2(buf, ctx)
+
+fn emit_rt_dict(buf, ctx):
     // [0]=rc, [8]=-3, [16]=count, [24]=cap (pow2), [32]=buckets_ptr, [40]=used
     // Bucket (24 octets): [0]=hash (0=vide, -1=tombstone, >0=actif), [8]=key, [16]=val
-    // -------------------------------------------------------------
     // rt_dict_new() -> rax = GranDict*
     var f_dn = rt_begin(buf, ctx, "rt_dict_new", [reg_rbx(), reg_rdi()], 32)
     emit_mov_ri32(buf, reg_rcx(), 48)
@@ -487,40 +513,26 @@ fn emit_rt_containers_sys(buf, ctx):
     emit_cmp_mi(buf, reg_rcx(), 8, -2) // string ?
     var jne_hk_scal = emit_jcc_ph(buf, cond_jne())
 
-    // Hash FNV-1a chaine
+    // Hash djb2_final_16777 chaine (100% bit-identique Stage-0 / Stage-2 pour hash precalcule a la compilation!)
     emit_mov_rm(buf, reg_r8(), reg_rcx(), 16) // len
     emit_lea_rm(buf, reg_rsi(), reg_rcx(), 24) // chars
-    // mov rax, 0xcbf29ce484222325
-    buf.add(72)
-    buf.add(184)
-    buf.add(37)
-    buf.add(35)
-    buf.add(34)
-    buf.add(132)
-    buf.add(228)
-    buf.add(156)
-    buf.add(242)
-    buf.add(203)
-    // mov r9, 0x100000001b3
-    buf.add(73)
-    buf.add(185)
-    buf.add(179)
-    buf.add(1)
-    buf.add(0)
-    buf.add(0)
-    buf.add(1)
-    buf.add(0)
-    buf.add(0)
-    buf.add(0)
+    emit_mov_ri32(buf, reg_rax(), 5381)
     var hk_loop = buf.length()
     emit_test_rr(buf, reg_r8(), reg_r8())
-    var jz_hk_mask = emit_jcc_ph(buf, cond_je())
+    var jz_hk_str_done = emit_jcc_ph(buf, cond_je())
+    emit_mov_rr(buf, reg_rdx(), reg_rax())
+    emit_shl_ri(buf, reg_rax(), 5)
+    emit_add_rr(buf, reg_rax(), reg_rdx())
     emit_movzx_r_mb(buf, reg_rdx(), reg_rsi(), 0)
-    emit_xor_rr(buf, reg_rax(), reg_rdx())
-    emit_imul_rr(buf, reg_rax(), reg_r9())
+    emit_add_rr(buf, reg_rax(), reg_rdx())
+    emit_and_ri(buf, reg_rax(), 2147483647)
     emit_inc_r(buf, reg_rsi())
     emit_dec_r(buf, reg_r8())
     emit_jmp_to(buf, hk_loop)
+    patch_here(buf, jz_hk_str_done)
+    emit_imul_rri(buf, reg_rax(), reg_rax(), 16777)
+    emit_and_ri(buf, reg_rax(), 2147483647)
+    var jmp_hk_str_fin = emit_jmp_ph(buf)
 
     // Hash scalaire (int/bool/null/float/obj)
     // Normalise les floats entiers dans int48 (dont -0.0/+0.0) vers int48 -> hash(1)==hash(1.0) & hash(+0.0)==hash(-0.0)
@@ -573,7 +585,7 @@ fn emit_rt_containers_sys(buf, ctx):
     emit_shr_ri(buf, reg_rdx(), 29)
     emit_xor_rr(buf, reg_rax(), reg_rdx())
 
-    patch_here(buf, jz_hk_mask)
+    patch_here(buf, jmp_hk_str_fin)
     // Masquer positif 63 bits et non nul (> 0)
     emit_shl_ri(buf, reg_rax(), 1)
     emit_shr_ri(buf, reg_rax(), 1)
@@ -762,14 +774,34 @@ fn emit_rt_containers_sys(buf, ctx):
     patch_here(buf, jz_dr_nf)
     rt_end(buf, f_dr)
 
-    // rt_dict_set(rcx = dict, rdx = key, r8 = val) (gardes type + SameValueZero NaN + zero push16)
-    var f_ds = rt_begin(buf, ctx, "rt_dict_set", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 64)
-    var ds_nh = emit_jcc_not_heap(buf, reg_rcx(), reg_r10())
+    // rt_dict_set(rcx = dict, rdx = key, r8 = val) -> calcule hash puis delegue a rt_dict_set_with_hash
+    var f_ds0 = rt_begin(buf, ctx, "rt_dict_set", [reg_rbx(), reg_rsi(), reg_rdi()], 32)
+    var ds0_nh = emit_jcc_not_heap(buf, reg_rcx(), reg_r10())
     emit_cmp_mi(buf, reg_rcx(), 8, -3)
-    var jne_ds_bad = emit_jcc_ph(buf, cond_jne())
+    var jne_ds0_bad = emit_jcc_ph(buf, cond_jne())
+    emit_mov_rr(buf, reg_rbx(), reg_rcx())
+    emit_mov_rr(buf, reg_rsi(), reg_rdx())
+    emit_mov_rr(buf, reg_rdi(), reg_r8())
+    emit_mov_rr(buf, reg_rcx(), reg_rsi())
+    emit_call_rt(buf, ctx, "rt_hash_key")
+    emit_mov_rr(buf, reg_r9(), reg_rax())
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_mov_rr(buf, reg_rdx(), reg_rsi())
+    emit_mov_rr(buf, reg_r8(), reg_rdi())
+    emit_call_rt(buf, ctx, "rt_dict_set_with_hash")
+    var jmp_ds0_end = emit_jmp_ph(buf)
+    patch_jmps(buf, ds0_nh)
+    patch_here(buf, jne_ds0_bad)
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    patch_here(buf, jmp_ds0_end)
+    rt_end(buf, f_ds0)
+
+    // rt_dict_set_with_hash(rcx = dict, rdx = key, r8 = val, r9 = precomputed_hash) (gardes type + SameValueZero NaN)
+    var f_ds = rt_begin(buf, ctx, "rt_dict_set_with_hash", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 64)
     emit_mov_rr(buf, reg_rbx(), reg_rcx()) // dict
     emit_mov_rr(buf, reg_r14(), reg_rdx()) // key
     emit_mov_mr(buf, reg_rsp(), 32, reg_r8()) // save val
+    emit_mov_mr(buf, reg_rsp(), 40, reg_r9()) // save hash
 
     // Verifier charge : (used + 1) * 4 >= cap * 3 -> rehash !
     emit_mov_rm(buf, reg_rax(), reg_rbx(), 40) // used
@@ -783,10 +815,8 @@ fn emit_rt_containers_sys(buf, ctx):
     emit_call_rt(buf, ctx, "rt_dict_rehash")
     patch_here(buf, jl_ds_norehash)
 
-    // Calculer hash
-    emit_mov_rr(buf, reg_rcx(), reg_r14())
-    emit_call_rt(buf, ctx, "rt_hash_key")
-    emit_mov_mr(buf, reg_rsp(), 40, reg_rax()) // save hash
+    // Recharger hash deja calcule
+    emit_mov_rm(buf, reg_rax(), reg_rsp(), 40)
     emit_mov_mi32(buf, reg_rsp(), 48, 0)       // first_tombstone = 0 (aucun)
     emit_mov_rm(buf, reg_rdi(), reg_rbx(), 24) // cap
     emit_dec_r(buf, reg_rdi())                 // mask
@@ -865,11 +895,6 @@ fn emit_rt_containers_sys(buf, ctx):
 
     patch_here(buf, jmp_ds_done1)
     emit_mov_rm(buf, reg_rax(), reg_rsp(), 32)
-    var jmp_ds_end = emit_jmp_ph(buf)
-    patch_jmps(buf, ds_nh)
-    patch_here(buf, jne_ds_bad)
-    emit_xor_rr(buf, reg_rax(), reg_rax())
-    patch_here(buf, jmp_ds_end)
     rt_end(buf, f_ds)
 
     // rt_dict_keys(rcx = dict) / rt_dict_values(rcx = dict) (gardes type + rt_list_push_raw)
@@ -943,21 +968,152 @@ fn emit_rt_containers_sys(buf, ctx):
     patch_here(buf, jmp_dv_end)
     rt_end(buf, f_dv)
 
+    // rt_dict_get_str_hash(rcx = dict, rdx = key_str, r8 = precomputed_hash) -> rax = OWNED +1 val ou null(0)
+    ctx["rt_table"]["rt_dict_get_str_hash"] = buf.length()
+    var dgsh_nh = emit_jcc_not_heap(buf, reg_rcx(), reg_r10())
+    emit_cmp_mi(buf, reg_rcx(), 8, -3)
+    var jne_dgsh_nd = emit_jcc_ph(buf, cond_jne())
+    emit_mov_rm(buf, reg_r9(), reg_rcx(), 24)  // cap
+    emit_dec_r(buf, reg_r9())                  // mask
+    emit_mov_rr(buf, reg_r10(), reg_r8())      // hash
+    emit_and_rr(buf, reg_r10(), reg_r9())      // slot
+    emit_lea_rm_idx(buf, reg_rax(), reg_r10(), reg_r10(), 1, 0) // slot * 3
+    emit_shl_ri(buf, reg_rax(), 3)             // slot * 24
+    emit_mov_rm(buf, reg_r11(), reg_rcx(), 32) // buckets_ptr
+    emit_add_rr(buf, reg_rax(), reg_r11())     // entry_ptr
+    emit_mov_rm(buf, reg_r11(), reg_rax(), 0)  // entry_hash
+    emit_test_rr(buf, reg_r11(), reg_r11())
+    var jz_dgsh_null = emit_jcc_ph(buf, cond_je())
+    emit_cmp_rr(buf, reg_r11(), reg_r8())
+    var jne_dgsh_slow = emit_jcc_ph(buf, cond_jne())
+    emit_mov_rm(buf, reg_r11(), reg_rax(), 8)  // entry_key
+    emit_cmp_rr(buf, reg_r11(), reg_rdx())
+    var jne_dgsh_slow2 = emit_jcc_ph(buf, cond_jne())
+    emit_mov_rm(buf, reg_rax(), reg_rax(), 16) // val
+    var dgsh_vnh = emit_jcc_not_heap(buf, reg_rax(), reg_r10())
+    emit_cmp_mi(buf, reg_rax(), 0, 0)
+    var jle_dgsh_imm = emit_jcc_ph(buf, cond_jle())
+    emit_inc_m(buf, reg_rax(), 0)
+    patch_jmps(buf, dgsh_vnh)
+    patch_here(buf, jle_dgsh_imm)
+    emit_ret(buf)
+
+    patch_here(buf, jz_dgsh_null)
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    emit_ret(buf)
+
+    patch_jmps(buf, dgsh_nh)
+    patch_here(buf, jne_dgsh_nd)
+    emit_jmp_rt(buf, ctx, "rt_index_get")
+
+    patch_here(buf, jne_dgsh_slow)
+    patch_here(buf, jne_dgsh_slow2)
+    var f_dgshs = rt_begin(buf, ctx, "rt_dict_get_str_hash_slow", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 64)
+    emit_mov_rr(buf, reg_rbx(), reg_rcx()) // dict
+    emit_mov_rr(buf, reg_r14(), reg_rdx()) // key_str
+    emit_mov_mr(buf, reg_rsp(), 32, reg_r8()) // save hash
+    emit_mov_rm(buf, reg_rdi(), reg_rbx(), 24) // cap
+    emit_mov_mr(buf, reg_rsp(), 40, reg_rdi()) // steps = cap
+    emit_dec_r(buf, reg_rdi()) // mask
+    emit_mov_rr(buf, reg_rsi(), reg_r8())
+    emit_and_rr(buf, reg_rsi(), reg_rdi()) // slot
+    var dgshs_probe = buf.length()
+    emit_cmp_mi(buf, reg_rsp(), 40, 0)
+    var jle_dgshs_nf0 = emit_jcc_ph(buf, cond_jle())
+    emit_dec_m(buf, reg_rsp(), 40)
+    emit_lea_rm_idx(buf, reg_rax(), reg_rsi(), reg_rsi(), 1, 0)
+    emit_shl_ri(buf, reg_rax(), 3)
+    emit_mov_rm(buf, reg_rcx(), reg_rbx(), 32)
+    emit_add_rr(buf, reg_rcx(), reg_rax())
+    emit_mov_rm(buf, reg_rdx(), reg_rcx(), 0)
+    emit_test_rr(buf, reg_rdx(), reg_rdx())
+    var jz_dgshs_nf1 = emit_jcc_ph(buf, cond_je())
+    emit_mov_rm(buf, reg_rax(), reg_rsp(), 32)
+    emit_cmp_rr(buf, reg_rdx(), reg_rax())
+    var jne_dgshs_next1 = emit_jcc_ph(buf, cond_jne())
+    emit_mov_rm(buf, reg_rdx(), reg_rcx(), 8)
+    emit_cmp_rr(buf, reg_r14(), reg_rdx())
+    var je_dgshs_hit = emit_jcc_ph(buf, cond_je())
+    emit_mov_mr(buf, reg_rsp(), 48, reg_rcx())
+    emit_mov_rr(buf, reg_rcx(), reg_r14())
+    emit_call_rt(buf, ctx, "rt_eq")
+    emit_mov_rm(buf, reg_rcx(), reg_rsp(), 48)
+    emit_cmp_ri(buf, reg_rax(), 6)
+    var jne_dgshs_next2 = emit_jcc_ph(buf, cond_jne())
+    patch_here(buf, je_dgshs_hit)
+    emit_mov_rm(buf, reg_rbx(), reg_rcx(), 16)
+    emit_mov_rr(buf, reg_rcx(), reg_rbx())
+    emit_call_rt(buf, ctx, "rt_retain")
+    emit_mov_rr(buf, reg_rax(), reg_rbx())
+    var jmp_dgshs_done = emit_jmp_ph(buf)
+    patch_here(buf, jne_dgshs_next1)
+    patch_here(buf, jne_dgshs_next2)
+    emit_inc_r(buf, reg_rsi())
+    emit_and_rr(buf, reg_rsi(), reg_rdi())
+    emit_jmp_to(buf, dgshs_probe)
+    patch_here(buf, jle_dgshs_nf0)
+    patch_here(buf, jz_dgshs_nf1)
+    emit_xor_rr(buf, reg_rax(), reg_rax())
+    patch_here(buf, jmp_dgshs_done)
+    rt_end(buf, f_dgshs)
+
+    // rt_dict_set_str_hash(rcx = dict, rdx = key_str, r8 = val, r9 = precomputed_hash) -> rax = val
+    ctx["rt_table"]["rt_dict_set_str_hash"] = buf.length()
+    var dssh_nh = emit_jcc_not_heap(buf, reg_rcx(), reg_r10())
+    emit_cmp_mi(buf, reg_rcx(), 8, -3)
+    var jne_dssh_nd = emit_jcc_ph(buf, cond_jne())
+    emit_mov_rm(buf, reg_r10(), reg_rcx(), 24) // cap
+    emit_dec_r(buf, reg_r10())                 // mask
+    emit_and_rr(buf, reg_r10(), reg_r9())      // slot
+    emit_lea_rm_idx(buf, reg_rax(), reg_r10(), reg_r10(), 1, 0)
+    emit_shl_ri(buf, reg_rax(), 3)
+    emit_mov_rm(buf, reg_r11(), reg_rcx(), 32)
+    emit_add_rr(buf, reg_rax(), reg_r11())     // entry_ptr
+    emit_mov_rm(buf, reg_r11(), reg_rax(), 0)
+    emit_cmp_rr(buf, reg_r11(), reg_r9())
+    var jne_dssh_slow1 = emit_jcc_ph(buf, cond_jne())
+    emit_mov_rm(buf, reg_r11(), reg_rax(), 8)
+    emit_cmp_rr(buf, reg_r11(), reg_rdx())
+    var jne_dssh_slow2 = emit_jcc_ph(buf, cond_jne())
+    emit_mov_rm(buf, reg_r11(), reg_rax(), 16) // old_val
+    var dssh_onh = emit_jcc_not_heap(buf, reg_r11(), reg_r10())
+    var jmp_dssh_slow3 = emit_jmp_ph(buf)
+    patch_jmps(buf, dssh_onh)
+    var dssh_vnh = emit_jcc_not_heap(buf, reg_r8(), reg_r10())
+    emit_cmp_mi(buf, reg_r8(), 0, 0)
+    var jle_dssh_vimm = emit_jcc_ph(buf, cond_jle())
+    emit_inc_m(buf, reg_r8(), 0)
+    patch_jmps(buf, dssh_vnh)
+    patch_here(buf, jle_dssh_vimm)
+    emit_mov_mr(buf, reg_rax(), 16, reg_r8())
+    emit_mov_rr(buf, reg_rax(), reg_r8())
+    emit_ret(buf)
+    patch_here(buf, jne_dssh_slow1)
+    patch_here(buf, jne_dssh_slow2)
+    patch_here(buf, jmp_dssh_slow3)
+    emit_jmp_rt(buf, ctx, "rt_dict_set_with_hash")
+    patch_jmps(buf, dssh_nh)
+    patch_here(buf, jne_dssh_nd)
+    emit_jmp_rt(buf, ctx, "rt_index_set")
+
+fn emit_rt_containers_part2(buf, ctx):
     // -------------------------------------------------------------
     // 28. DISPATCHERS POLYMORPHES : index_get (TOUJOURS owned +1!), index_set, slice, contains, remove
     // -------------------------------------------------------------
     var f_ig = rt_begin(buf, ctx, "rt_index_get", [reg_rbx()], 32)
     var ig_nh = emit_jcc_not_heap(buf, reg_rcx(), reg_r10())
     emit_mov_rm(buf, reg_rax(), reg_rcx(), 8)
-    emit_cmp_ri(buf, reg_rax(), -3)
-    var jne_ig_nd = emit_jcc_ph(buf, cond_jne())
-    emit_call_rt(buf, ctx, "rt_dict_get")
-    emit_mov_rr(buf, reg_rbx(), reg_rax())
-    emit_mov_rr(buf, reg_rcx(), reg_rbx())
-    emit_call_rt(buf, ctx, "rt_retain")
-    emit_mov_rr(buf, reg_rax(), reg_rbx())
-    var jmp_ig_d1 = emit_jmp_ph(buf)
-    patch_here(buf, jne_ig_nd)
+    var jmp_ig_d1 = -1
+    if ctx["uses_dict"] == true:
+        emit_cmp_ri(buf, reg_rax(), -3)
+        var jne_ig_nd = emit_jcc_ph(buf, cond_jne())
+        emit_call_rt(buf, ctx, "rt_dict_get")
+        emit_mov_rr(buf, reg_rbx(), reg_rax())
+        emit_mov_rr(buf, reg_rcx(), reg_rbx())
+        emit_call_rt(buf, ctx, "rt_retain")
+        emit_mov_rr(buf, reg_rax(), reg_rbx())
+        jmp_ig_d1 = emit_jmp_ph(buf)
+        patch_here(buf, jne_ig_nd)
     emit_cmp_ri(buf, reg_rax(), -2)
     var jne_ig_ns = emit_jcc_ph(buf, cond_jne())
     emit_call_rt(buf, ctx, "rt_str_get_char")
@@ -986,7 +1142,7 @@ fn emit_rt_containers_sys(buf, ctx):
     if jg_ig_null2 >= 0: patch_here(buf, jg_ig_null2)
     if jl_ig_null3 >= 0: patch_here(buf, jl_ig_null3)
     emit_xor_rr(buf, reg_rax(), reg_rax())
-    patch_here(buf, jmp_ig_d1)
+    if jmp_ig_d1 >= 0: patch_here(buf, jmp_ig_d1)
     patch_here(buf, jmp_ig_d2)
     patch_here(buf, jmp_ig_d3)
     if jmp_ig_d4 >= 0: patch_here(buf, jmp_ig_d4)
@@ -995,10 +1151,11 @@ fn emit_rt_containers_sys(buf, ctx):
     ctx["rt_table"]["rt_index_set"] = buf.length()
     var is_nh = emit_jcc_not_heap(buf, reg_rcx(), reg_r10())
     emit_mov_rm(buf, reg_rax(), reg_rcx(), 8)
-    emit_cmp_ri(buf, reg_rax(), -3)
-    var jne_is_nd = emit_jcc_ph(buf, cond_jne())
-    emit_jmp_rt(buf, ctx, "rt_dict_set")
-    patch_here(buf, jne_is_nd)
+    if ctx["uses_dict"] == true:
+        emit_cmp_ri(buf, reg_rax(), -3)
+        var jne_is_nd = emit_jcc_ph(buf, cond_jne())
+        emit_jmp_rt(buf, ctx, "rt_dict_set")
+        patch_here(buf, jne_is_nd)
     emit_cmp_ri(buf, reg_rax(), -5)
     var jne_is_chkbuf = emit_jcc_ph(buf, cond_jne())
     emit_jmp_rt(buf, ctx, "rt_list_set")
@@ -1035,14 +1192,16 @@ fn emit_rt_containers_sys(buf, ctx):
     ctx["rt_table"]["rt_contains_dispatch"] = buf.length()
     var cd_nh = emit_jcc_not_heap(buf, reg_rcx(), reg_r10())
     emit_mov_rm(buf, reg_rax(), reg_rcx(), 8)
-    emit_cmp_ri(buf, reg_rax(), -3)
-    var jne_cd_nd = emit_jcc_ph(buf, cond_jne())
-    emit_jmp_rt(buf, ctx, "rt_dict_contains")
-    patch_here(buf, jne_cd_nd)
-    emit_cmp_ri(buf, reg_rax(), -2)
-    var jne_cd_ns = emit_jcc_ph(buf, cond_jne())
-    emit_jmp_rt(buf, ctx, "rt_str_contains")
-    patch_here(buf, jne_cd_ns)
+    if ctx["uses_dict"] == true:
+        emit_cmp_ri(buf, reg_rax(), -3)
+        var jne_cd_nd = emit_jcc_ph(buf, cond_jne())
+        emit_jmp_rt(buf, ctx, "rt_dict_contains")
+        patch_here(buf, jne_cd_nd)
+    if ctx["uses_str_ops"] == true:
+        emit_cmp_ri(buf, reg_rax(), -2)
+        var jne_cd_ns = emit_jcc_ph(buf, cond_jne())
+        emit_jmp_rt(buf, ctx, "rt_str_contains")
+        patch_here(buf, jne_cd_ns)
     emit_cmp_ri(buf, reg_rax(), -5)
     var jne_cd_f2 = emit_jcc_ph(buf, cond_jne())
     emit_jmp_rt(buf, ctx, "rt_list_contains")
@@ -1054,10 +1213,11 @@ fn emit_rt_containers_sys(buf, ctx):
     ctx["rt_table"]["rt_remove_dispatch"] = buf.length()
     var rd_nh = emit_jcc_not_heap(buf, reg_rcx(), reg_r10())
     emit_mov_rm(buf, reg_rax(), reg_rcx(), 8)
-    emit_cmp_ri(buf, reg_rax(), -3)
-    var jne_rd_nd = emit_jcc_ph(buf, cond_jne())
-    emit_jmp_rt(buf, ctx, "rt_dict_remove")
-    patch_here(buf, jne_rd_nd)
+    if ctx["uses_dict"] == true:
+        emit_cmp_ri(buf, reg_rax(), -3)
+        var jne_rd_nd = emit_jcc_ph(buf, cond_jne())
+        emit_jmp_rt(buf, ctx, "rt_dict_remove")
+        patch_here(buf, jne_rd_nd)
     emit_cmp_ri(buf, reg_rax(), -5)
     var jne_rd_n2 = emit_jcc_ph(buf, cond_jne())
     emit_jmp_rt(buf, ctx, "rt_list_remove")
@@ -1148,8 +1308,13 @@ fn emit_rt_containers_sys(buf, ctx):
     rt_end(buf, f_ia)
 
     // -------------------------------------------------------------
-    // 30. FICHIERS I/O WIN32 : exists, read, write, write_bytes, remove (gardes type + 32-bit BOOL)
+    // 30. FICHIERS I/O WIN32 : exists, read, write, write_bytes, remove (tree-shaked via uses_file_io)
     // -------------------------------------------------------------
+    if ctx["uses_file_io"] == true:
+        emit_rt_file_io(buf, ctx)
+    emit_rt_containers_part3(buf, ctx)
+
+fn emit_rt_file_io(buf, ctx):
     var f_fe = rt_begin(buf, ctx, "rt_file_exists", [], 32)
     var fe_nh = emit_jcc_not_heap(buf, reg_rcx(), reg_r10())
     emit_cmp_mi(buf, reg_rcx(), 8, -2)
@@ -1395,6 +1560,7 @@ fn emit_rt_containers_sys(buf, ctx):
     patch_here(buf, jmp_frem_done)
     rt_end(buf, f_frem)
 
+fn emit_rt_containers_part3(buf, ctx):
     // -------------------------------------------------------------
     // 31. SYSTEME & GUI WIN32 2D (ABI aligne + 32-bit UINT/BOOL + ReleaseDC)
     // -------------------------------------------------------------
@@ -1863,6 +2029,11 @@ fn emit_rt_typed_buffers(buf, ctx):
     rt_end(buf, f_bf)
 
 
+    if ctx["uses_file_io"] == true:
+        emit_rt_file_read_bytes(buf, ctx)
+    emit_rt_typed_buffers_simd(buf, ctx)
+
+fn emit_rt_file_read_bytes(buf, ctx):
     // rt_file_read_bytes(rcx = path) -> rax = bytes (-7) zero-copy !
     var f_frb = rt_begin(buf, ctx, "rt_file_read_bytes", [reg_rbx(), reg_rsi(), reg_rdi()], 64)
     var frb_nh = emit_jcc_not_heap(buf, reg_rcx(), reg_r10())
@@ -1923,6 +2094,7 @@ fn emit_rt_typed_buffers(buf, ctx):
     patch_here(buf, jmp_frb_d)
     rt_end(buf, f_frb)
 
+fn emit_rt_typed_buffers_simd(buf, ctx):
     // -------------------------------------------------------------
     // 32. SIMD VECTORISE SSE2 128-BIT / AVX2+FMA3 256-BIT (tree-shaked via uses_simd !)
     // -------------------------------------------------------------

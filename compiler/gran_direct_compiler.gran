@@ -47,15 +47,22 @@ fn scan_expr_features(e, feats):
                 feats["gui"] = true
             elif nm == "input" or nm == "stdin_read" or nm == "env_get" or nm == "env_set" or nm == "cwd" or nm == "chdir" or nm == "mkdir" or nm == "list_dir" or nm == "exec" or nm == "shell":
                 feats["shell"] = true
+                if nm == "exec" or nm == "shell": feats["dict"] = true
             elif nm == "Some" or nm == "None" or nm == "Ok" or nm == "Err":
                 feats["variants"] = true
             elif nm == "bytes" or nm == "u8_buf" or nm == "i64_buf" or nm == "f64_buf" or nm == "file_read_bytes":
                 feats["buffers"] = true
+                if nm == "file_read_bytes": feats["file_io"] = true
+            elif nm == "file_exists" or nm == "file_read" or nm == "file_write" or nm == "file_write_bytes" or nm == "file_remove":
+                feats["file_io"] = true
             elif nm == "f64_sum" or nm == "f64_dot" or nm == "f64_axpy" or nm == "bytes_eq" or nm == "bytes_xor":
                 feats["buffers"] = true
                 feats["simd"] = true
             elif nm == "sqrt" or nm == "sin" or nm == "cos" or nm == "pow":
                 feats["trig"] = true
+                feats["math_extra"] = true
+            elif nm == "floor" or nm == "ceil" or nm == "round" or nm == "abs" or nm == "min" or nm == "max" or nm == "clamp" or nm == "random":
+                feats["math_extra"] = true
         scan_expr_features(e["callee"], feats)
         var ca = e["args"]
         var i = 0
@@ -69,6 +76,10 @@ fn scan_expr_features(e, feats):
             feats["variants"] = true
         elif mn == "ptr" or mn == "fill":
             feats["buffers"] = true
+        elif mn == "keys" or mn == "values":
+            feats["dict"] = true
+        elif mn == "replace" or mn == "split" or mn == "to_upper" or mn == "to_lower" or mn == "trim" or mn == "contains":
+            feats["str_ops"] = true
         scan_expr_features(e["target"], feats)
         var ma = e["args"]
         var i2 = 0
@@ -84,6 +95,7 @@ fn scan_expr_features(e, feats):
         scan_expr_features(e["start"], feats)
         scan_expr_features(e["end"], feats)
     elif k == "MemberExpr":
+        feats["dict"] = true
         scan_expr_features(e["target"], feats)
     elif k == "ListLiteral":
         var its = e["items"]
@@ -92,6 +104,7 @@ fn scan_expr_features(e, feats):
             scan_expr_features(its[i3], feats)
             i3 += 1
     elif k == "DictLiteral":
+        feats["dict"] = true
         var ents = e["entries"]
         var i4 = 0
         while i4 < ents.length():
@@ -116,12 +129,17 @@ fn scan_stmts_features(stmts, feats):
         var k = st["kind"]
         if k == "VarDecl" or k == "ConstDecl":
             scan_expr_features(st["init"], feats)
-        elif k == "AssignStmt" or k == "MemberAssignStmt":
+        elif k == "AssignStmt":
+            scan_expr_features(st["val"], feats)
+        elif k == "MemberAssignStmt":
+            feats["dict"] = true
+            scan_expr_features(st["target"], feats)
             scan_expr_features(st["val"], feats)
         elif k == "CompoundAssignStmt":
             var cop = st["op"]
             if cop == "&" or cop == "|" or cop == "^" or cop == "<<" or cop == ">>":
                 feats["bitwise"] = true
+            scan_expr_features(st["target"], feats)
             scan_expr_features(st["val"], feats)
         elif k == "IndexAssignStmt":
             scan_expr_features(st["target"], feats)
@@ -143,6 +161,7 @@ fn scan_stmts_features(stmts, feats):
             scan_expr_features(st["cond"], feats)
             scan_stmts_features(st["body"], feats)
         elif k == "ForInStmt":
+            feats["dict"] = true
             scan_expr_features(st["iter"], feats)
             scan_stmts_features(st["body"], feats)
         elif k == "FnDecl" or k == "GranMain" or k == "DeferStmt":
@@ -189,6 +208,29 @@ fn stmts_has_value_return(stmts):
         i += 1
     return false
 
+fn stmts_returns_only_scalar(stmts, ctx):
+    if stmts == null: return true
+    var i = 0
+    while i < stmts.length():
+        var st = stmts[i]
+        var k = st["kind"]
+        if k == "ReturnStmt":
+            if st["expr"] != null and (not is_scalar_expr(st["expr"], ctx)):
+                return false
+        elif k == "IfStmt":
+            if not stmts_returns_only_scalar(st["then"], ctx): return false
+            if not stmts_returns_only_scalar(st["else"], ctx): return false
+        elif k == "WhileStmt" or k == "ForInStmt":
+            if not stmts_returns_only_scalar(st["body"], ctx): return false
+        elif k == "MatchStmt":
+            var ma = st["arms"]
+            var mai = 0
+            while mai < ma.length():
+                if not stmts_returns_only_scalar(ma[mai]["body"], ctx): return false
+                mai += 1
+        i += 1
+    return true
+
 fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, compiler_dir, release_mode, avx2_mode):
     var parse_errors = []
     var tokens = direct_tokenize(source_code, parse_errors)
@@ -213,7 +255,7 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
     // Passe d'optimisation AST (constant folding, inlining, dead branch & code mort)
     stmts = optimize_program(stmts)
 
-    var feats = { "gui": false, "shell": false, "variants": false, "buffers": false, "bitwise": false, "trig": false, "simd": false }
+    var feats = { "gui": false, "shell": false, "variants": false, "buffers": false, "bitwise": false, "trig": false, "simd": false, "dict": false, "file_io": false, "str_ops": false, "math_extra": false }
     scan_stmts_features(stmts, feats)
 
     var ctx = {
@@ -231,6 +273,7 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
         "fn_arities": {},
         "fn_ret_types": {},
         "void_fns": {},
+        "scalar_fns": {},
         "extern_fns": {},
         "extra_imports": [],
         "fn_patches": [],
@@ -260,6 +303,10 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
         "uses_simd": feats["simd"],
         "uses_bitwise": feats["bitwise"],
         "uses_trig": feats["trig"],
+        "uses_dict": feats["dict"],
+        "uses_file_io": feats["file_io"],
+        "uses_str_ops": feats["str_ops"],
+        "uses_math_extra": feats["math_extra"],
         "has_error": false
     }
 
@@ -426,6 +473,18 @@ fn compile_gran_to_pe_direct(source_code, output_file, base_dir, entry_file, com
                 if ctx["entities"][gcname] != null:
                     ctx["global_types"][gname] = gcname
         gi += 1
+
+    // 2b. Detection automatique des fonctions retournant exclusivement des scalaires/immortels (2 passes)
+    var spass = 0
+    while spass < 2:
+        var sfi = 0
+        while sfi < stmts.length():
+            var sfst = stmts[sfi]
+            if sfst["kind"] == "FnDecl":
+                if ctx["scalar_fns"][sfst["name"]] != true and stmts_returns_only_scalar(sfst["body"], ctx):
+                    ctx["scalar_fns"][sfst["name"]] = true
+            sfi += 1
+        spass += 1
 
     var code_buf = []
 

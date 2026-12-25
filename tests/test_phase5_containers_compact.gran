@@ -1,0 +1,197 @@
+// ===================================================================
+// TEST_PHASE5_CONTAINERS_COMPACT.GRAN
+// Non-regression Phase 5 : hash precalcule d["lit"], rt_list_push_raw 0-frame,
+// concatenation chainee rt_str_concat_n, branches == null/bool/"lit", cleanup ladder
+// ===================================================================
+
+fn assert_eq(got, expected, label):
+    if got != expected:
+        print("FAIL:", label, "got=", got, "expected=", expected)
+        return 1
+    return 0
+
+fn make_dyn_str(n):
+    return "dyn_" + str(n)
+
+fn make_opt_str(flag):
+    if flag:
+        return "ok_" + str(123)
+    return null
+
+fn multi_return_ladder(sel):
+    var s0 = "heap_" + str(sel)
+    if sel == 0:
+        return s0 + "_r0"
+    var s1 = [1, 2, 3]
+    if sel == 1:
+        return s0 + ":" + str(s1.length())
+    var s2 = { "k": s0 }
+    if sel == 2:
+        var inner = "in_" + str(sel)
+        if inner == "in_2":
+            return s2["k"] + ":" + inner
+    var s3 = "tail_" + str(sel)
+    if sel == 3:
+        return s3
+    return s0 + ":" + s3
+
+fn defer_with_early_return(log, flag):
+    defer:
+        log.add("d1")
+    var tmp = "tmp_" + str(1)
+    if flag:
+        defer:
+            log.add("d2")
+        return tmp + "_early"
+    return tmp + "_late"
+
+gran:
+    var errs = 0
+
+    // 1. Dict literal hash precalcule + mix cles dynamiques / litterales + collisions / rehash
+    var d = { "alpha": 10, "beta": "hello", "empty": null, "flag": true }
+    errs += assert_eq(d["alpha"], 10, "dict lit get int")
+    errs += assert_eq(d["beta"], "hello", "dict lit get str")
+    errs += assert_eq(d["empty"], null, "dict lit get null")
+    errs += assert_eq(d["missing"], null, "dict lit miss")
+
+    // Cle dynamique construite a l'execution doit matcher la cle litterale precalculee !
+    var k_dyn = "al" + "pha"
+    errs += assert_eq(d[k_dyn], 10, "dict dyn key matches lit key")
+    var k_ins = "gam" + "ma"
+    d[k_ins] = 777
+    errs += assert_eq(d["gamma"], 777, "dict lit key matches dyn inserted key")
+
+    // Mises a jour en place (scalaires, null->heap, heap->heap)
+    d["empty"] = "now_" + str(1)
+    errs += assert_eq(d["empty"], "now_1", "dict null->heap update")
+    var ui = 0
+    while ui < 300:
+        d["alpha"] = ui
+        d["beta"] = "v_" + str(ui)
+        ui += 1
+    errs += assert_eq(d["alpha"], 299, "dict scalar update loop")
+    errs += assert_eq(d["beta"], "v_299", "dict heap update loop")
+
+    // Rehash massif + tombstones + lookup litteral
+    var big = { "anchor": 999 }
+    var bi = 0
+    while bi < 500:
+        big["k_" + str(bi)] = bi * 2
+        bi += 1
+    bi = 0
+    while bi < 250:
+        big.remove("k_" + str(bi))
+        bi += 1
+    errs += assert_eq(big["anchor"], 999, "dict lit lookup after rehash+tombstones")
+    errs += assert_eq(big["k_499"], 998, "dict lit lookup surviving key")
+    errs += assert_eq(big["k_10"], null, "dict lit lookup removed key")
+
+    // Lookup litteral sur non-dict (securite crash-free)
+    var not_d = null
+    errs += assert_eq(not_d["x"], null, "null['x'] == null")
+    var num_d = 42
+    errs += assert_eq(num_d["x"], null, "int['x'] == null")
+
+    // 2. rt_list_push_raw 0-frame + rep movsq grow (scalaires + heap)
+    var nums = []
+    var strs = []
+    var li = 0
+    while li < 2000:
+        nums.add(li)
+        var s_loc = "item_" + str(li)
+        strs.add(s_loc)
+        li += 1
+    errs += assert_eq(nums.length(), 2000, "list scalar push len")
+    errs += assert_eq(nums[0], 0, "list scalar first")
+    errs += assert_eq(nums[1999], 1999, "list scalar last")
+    errs += assert_eq(strs.length(), 2000, "list heap push len")
+    errs += assert_eq(strs[0], "item_0", "list heap first")
+    errs += assert_eq(strs[1999], "item_1999", "list heap last")
+
+    // 3. Concatenation chainee aplatie (rt_str_concat_n) + precedences
+    var tag = "OK"
+    var c1 = "A" + ":" + str(42) + ":" + tag + ":" + make_dyn_str(7) + "!"
+    errs += assert_eq(c1, "A:42:OK:dyn_7!", "5-part flattened concat")
+    var c2 = (1 + 2) + "x" + "y"
+    errs += assert_eq(c2, "3xy", "arith before string chain preserved")
+    var c3 = "" + "hello" + "" + " " + "world" + ""
+    errs += assert_eq(c3, "hello world", "empty parts in flattened concat")
+    var ci = 0
+    var clen = 0
+    while ci < 500:
+        var cs = "row[" + str(ci) + "]=" + make_dyn_str(ci) + ";"
+        clen += cs.length()
+        ci += 1
+    errs += assert_eq(clen > 5000, true, "flattened concat ARC stress")
+
+    // 4. Branches rapides == null / != null / == true/false / == "lit"
+    var z = 0
+    var fl = false
+    var tr = true
+    var es = ""
+    var nl = null
+    if z == null:
+        print("FAIL: z == null")
+        errs += 1
+    if fl == null:
+        print("FAIL: fl == null")
+        errs += 1
+    if es == null:
+        print("FAIL: es == null")
+        errs += 1
+    if nl != null:
+        print("FAIL: nl != null")
+        errs += 1
+    if z == false:
+        print("FAIL: z == false")
+        errs += 1
+    if 1 == true:
+        print("FAIL: 1 == true")
+        errs += 1
+    if nl == false:
+        print("FAIL: nl == false")
+        errs += 1
+    if not (tr == true and fl == false):
+        print("FAIL: tr/fl")
+        errs += 1
+    var dyn_abc = "ab" + "c"
+    if dyn_abc != "abc":
+        print("FAIL: dyn_abc != abc")
+        errs += 1
+    if not (dyn_abc == "abc"):
+        print("FAIL: not dyn_abc == abc")
+        errs += 1
+    if z == "0":
+        print("FAIL: z == '0'")
+        errs += 1
+    if nl == "null":
+        print("FAIL: nl == 'null'")
+        errs += 1
+    if make_opt_str(true) == null:
+        print("FAIL: opt true == null")
+        errs += 1
+    if make_opt_str(false) != null:
+        print("FAIL: opt false != null")
+        errs += 1
+    var nan_v = float("nan")
+    if nan_v == nan_v:
+        print("FAIL: nan == nan")
+        errs += 1
+
+    // 5. Cleanup ladder (retours multiples + scopes imbriques + defer)
+    errs += assert_eq(multi_return_ladder(0), "heap_0_r0", "ladder r0")
+    errs += assert_eq(multi_return_ladder(1), "heap_1:3", "ladder r1")
+    errs += assert_eq(multi_return_ladder(2), "heap_2:in_2", "ladder r2")
+    errs += assert_eq(multi_return_ladder(3), "tail_3", "ladder r3")
+    errs += assert_eq(multi_return_ladder(4), "heap_4:tail_4", "ladder r4")
+
+    var dlog = []
+    errs += assert_eq(defer_with_early_return(dlog, true), "tmp_1_early", "defer early ret")
+    errs += assert_eq(dlog.join(","), "d2,d1", "defer LIFO order")
+
+    if errs != 0:
+        print("TOTAL ERRORS:", errs)
+        return 1
+    print("PASS: test_phase5_containers_compact")
+    return 0

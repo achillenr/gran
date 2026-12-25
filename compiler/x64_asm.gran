@@ -602,6 +602,11 @@ fn emit_rep_movsb(buf):
     buf.add(243)
     buf.add(164)
 
+fn emit_rep_movsq(buf):
+    buf.add(243)
+    buf.add(72)
+    buf.add(165)
+
 fn emit_rep_stosb(buf):
     buf.add(243)
     buf.add(170)

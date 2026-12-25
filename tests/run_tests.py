@@ -36,6 +36,7 @@ NATIVE_TESTS = [
     "tests/test_phase2_loops_bce_licm.gran",
     "tests/test_phase3_regalloc_opt.gran",
     "tests/test_phase4_simd.gran",
+    "tests/test_phase5_containers_compact.gran",
 ]
 
 CLI_EXAMPLES = [

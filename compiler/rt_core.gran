@@ -588,6 +588,49 @@ fn emit_rt_core(buf, ctx):
     emit_mov_rr(buf, reg_rax(), reg_rbx())
     rt_end(buf, f_sc)
 
+    // 13b. rt_str_concat_n(rcx = ptr GranStr*[count], rdx = raw_count) -> rax = GranStr* (1 seule allocation!)
+    var f_scn = rt_begin(buf, ctx, "rt_str_concat_n", [reg_rbx(), reg_rsi(), reg_rdi(), reg_r14()], 48)
+    emit_mov_rr(buf, reg_rbx(), reg_rcx()) // arr_ptr
+    emit_mov_rr(buf, reg_r14(), reg_rdx()) // count
+    // Passe 1 : sommer les longueurs (en verifiant type_id == -2, sinon 0)
+    emit_xor_rr(buf, reg_rcx(), reg_rcx()) // total_len = 0
+    emit_xor_rr(buf, reg_r8(), reg_r8())   // i = 0
+    var scn_l1 = buf.length()
+    emit_cmp_rr(buf, reg_r8(), reg_r14())
+    var jge_scn_alloc = emit_jcc_ph(buf, cond_jge())
+    emit_mov_rm_idx(buf, reg_rax(), reg_rbx(), reg_r8(), 3, 0)
+    var scn_nh1 = emit_jcc_not_heap(buf, reg_rax(), reg_r10())
+    emit_cmp_mi(buf, reg_rax(), 8, -2)
+    var jne_scn_s1 = emit_jcc_ph(buf, cond_jne())
+    emit_mov_rm(buf, reg_rax(), reg_rax(), 16)
+    emit_add_rr(buf, reg_rcx(), reg_rax())
+    patch_jmps(buf, scn_nh1)
+    patch_here(buf, jne_scn_s1)
+    emit_inc_r(buf, reg_r8())
+    emit_jmp_to(buf, scn_l1)
+    patch_here(buf, jge_scn_alloc)
+    emit_call_rt(buf, ctx, "rt_str_new")
+    emit_mov_mr(buf, reg_rsp(), 32, reg_rax()) // save dst_str
+    emit_lea_rm(buf, reg_rdi(), reg_rax(), 24) // dst write ptr
+    emit_xor_rr(buf, reg_r8(), reg_r8())
+    var scn_l2 = buf.length()
+    emit_cmp_rr(buf, reg_r8(), reg_r14())
+    var jge_scn_done = emit_jcc_ph(buf, cond_jge())
+    emit_mov_rm_idx(buf, reg_rax(), reg_rbx(), reg_r8(), 3, 0)
+    var scn_nh2 = emit_jcc_not_heap(buf, reg_rax(), reg_r10())
+    emit_cmp_mi(buf, reg_rax(), 8, -2)
+    var jne_scn_s2 = emit_jcc_ph(buf, cond_jne())
+    emit_lea_rm(buf, reg_rsi(), reg_rax(), 24)
+    emit_mov_rm(buf, reg_rcx(), reg_rax(), 16)
+    emit_rep_movsb(buf)
+    patch_jmps(buf, scn_nh2)
+    patch_here(buf, jne_scn_s2)
+    emit_inc_r(buf, reg_r8())
+    emit_jmp_to(buf, scn_l2)
+    patch_here(buf, jge_scn_done)
+    emit_mov_rm(buf, reg_rax(), reg_rsp(), 32)
+    rt_end(buf, f_scn)
+
     // -------------------------------------------------------------
     // 14. rt_int_to_str_raw(rcx = raw_int64) -> rax = GranStr*
     // -------------------------------------------------------------
@@ -2188,6 +2231,11 @@ fn emit_rt_core(buf, ctx):
     // -------------------------------------------------------------
     // 24. Primitives Math : floor, ceil, round, abs, sqrt, sin, cos, pow, min, max, clamp, random
     // -------------------------------------------------------------
+    if ctx["uses_math_extra"] == true:
+        emit_rt_math_extra(buf, ctx)
+    emit_rt_core_part2(buf, ctx)
+
+fn emit_rt_math_extra(buf, ctx):
     var f_flr = rt_begin(buf, ctx, "rt_math_floor", [reg_rbx()], 32)
     var jne_flr_fl = emit_jcc_not_int(buf, reg_rcx(), reg_r10())
     emit_mov_rr(buf, reg_rax(), reg_rcx())
@@ -2449,6 +2497,7 @@ fn emit_rt_core(buf, ctx):
     emit_box_int(buf, reg_rax(), reg_r10())
     rt_end(buf, f_rng)
 
+fn emit_rt_core_part2(buf, ctx):
     // -------------------------------------------------------------
     // 25. Primitives Chaines : ord, chr, get_char, slice, replace, contains, upper, lower, trim, split, starts/ends_with
     // -------------------------------------------------------------
@@ -2569,6 +2618,11 @@ fn emit_rt_core(buf, ctx):
     patch_here(buf, jmp_ssl_done)
     rt_end(buf, f_ssl)
 
+    if ctx["uses_str_ops"] == true:
+        emit_rt_str_ops(buf, ctx)
+    emit_rt_core_part3(buf, ctx)
+
+fn emit_rt_str_ops(buf, ctx):
     // rt_str_contains(rcx = s, rdx = sub) -> tagged bool (2/6)
     var f_scnt = rt_begin(buf, ctx, "rt_str_contains", [reg_rbx(), reg_rsi(), reg_rdi()], 0)
     var scnt_nh1 = emit_jcc_not_heap(buf, reg_rcx(), reg_r10())
@@ -2952,6 +3006,7 @@ fn emit_rt_core(buf, ctx):
     patch_here(buf, jmp_spl_done)
     rt_end(buf, f_spl)
 
+fn emit_rt_core_part3(buf, ctx):
     // -------------------------------------------------------------
     // 25b. Operateurs bit-a-bit int48 (&, |, ^, ~, <<, >>) + Helpers FFI
     // -------------------------------------------------------------
