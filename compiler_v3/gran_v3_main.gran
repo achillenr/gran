@@ -252,6 +252,19 @@ fn v3_compile_program(src_bytes: bytes, out_path: string, release_mode: bool, av
         mono_irs.add(mir)
         mi += 1
 
+    // 2a. Inlining generaliste sur la Micro-IR (fonctions feuilles <= 56 insts) !
+    v3_ir_inline_calls(te, main_ir, mono_irs)
+    mi = 0
+    while mi < mono_irs.length():
+        let mir_in: V3IrFn = mono_irs[mi]
+        v3_ir_inline_calls(te, mir_in, mono_irs)
+        mi += 1
+    let mut ci_in: int = 0
+    while ci_in < par_chunks.length():
+        let pc_in: V3IrFn = par_chunks[ci_in]
+        v3_ir_inline_calls(te, pc_in, mono_irs)
+        ci_in += 1
+
     // 2b. Whole-Program LTO Tree-Shaking : BFS d'atteignabilite depuis gran: (+ par_chunks) !
     // Elimine toutes les fonctions mortes et instances mono TY_UNK non appelees.
     let n_monos: int = mono_irs.length()
