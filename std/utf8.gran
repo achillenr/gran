@@ -1,0 +1,131 @@
+// ===================================================================
+// STD/UTF8.GRAN — Support UTF-8 RFC 3629 natif (validation, runes u32, encodage)
+// ===================================================================
+
+pub fn utf8_char_width(b0: i64) -> i64:
+    if b0 < 128: return 1
+    if (b0 & 224) == 192: return 2
+    if (b0 & 240) == 224: return 3
+    if (b0 & 248) == 240: return 4
+    return 0
+
+pub fn utf8_is_valid(b: bytes) -> bool:
+    let n: i64 = b.length()
+    let mut i: i64 = 0
+    while i < n:
+        let b0: i64 = b[i]
+        if b0 < 128:
+            i += 1
+        elif (b0 & 224) == 192:
+            if i + 1 >= n: return false
+            let b1: i64 = b[i + 1]
+            if (b1 & 192) != 128: return false
+            let cp: i64 = ((b0 & 31) << 6) | (b1 & 63)
+            if cp < 128: return false // overlong
+            i += 2
+        elif (b0 & 240) == 224:
+            if i + 2 >= n: return false
+            let b1: i64 = b[i + 1]
+            let b2: i64 = b[i + 2]
+            if (b1 & 192) != 128 or (b2 & 192) != 128: return false
+            let cp: i64 = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+            if cp < 2048: return false // overlong
+            if cp >= 55296 and cp <= 57343: return false // UTF-16 surrogates U+D800..U+DFFF
+            i += 3
+        elif (b0 & 248) == 240:
+            if i + 3 >= n: return false
+            let b1: i64 = b[i + 1]
+            let b2: i64 = b[i + 2]
+            let b3: i64 = b[i + 3]
+            if (b1 & 192) != 128 or (b2 & 192) != 128 or (b3 & 192) != 128: return false
+            let cp: i64 = ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+            if cp < 65536 or cp > 1114111: return false
+            i += 4
+        else:
+            return false
+    return true
+
+pub fn utf8_len(b: bytes) -> i64:
+    let n: i64 = b.length()
+    let mut i: i64 = 0
+    let mut cnt: i64 = 0
+    while i < n:
+        let w: i64 = utf8_char_width(b[i])
+        if w <= 0: i += 1
+        else: i += w
+        cnt += 1
+    return cnt
+
+pub fn utf8_decode_at(b: bytes, pos: i64) -> i64:
+    let n: i64 = b.length()
+    if pos < 0 or pos >= n: return -1
+    let b0: i64 = b[pos]
+    if b0 < 128: return b0
+    if (b0 & 224) == 192 and pos + 1 < n:
+        return ((b0 & 31) << 6) | (b[pos + 1] & 63)
+    if (b0 & 240) == 224 and pos + 2 < n:
+        return ((b0 & 15) << 12) | ((b[pos + 1] & 63) << 6) | (b[pos + 2] & 63)
+    if (b0 & 248) == 240 and pos + 3 < n:
+        return ((b0 & 7) << 18) | ((b[pos + 1] & 63) << 12) | ((b[pos + 2] & 63) << 6) | (b[pos + 3] & 63)
+    return -1
+
+pub fn utf8_decode_all(b: bytes) -> i64[]:
+    let rcnt: i64 = utf8_len(b)
+    let out: i64[] = i64_buf(rcnt)
+    let n: i64 = b.length()
+    let mut i: i64 = 0
+    let mut k: i64 = 0
+    while i < n and k < rcnt:
+        out[k] = utf8_decode_at(b, i)
+        let w: i64 = utf8_char_width(b[i])
+        if w <= 0: i += 1
+        else: i += w
+        k += 1
+    return out
+
+pub fn utf8_encode_rune(cp: i64, dst: bytes, off: i64) -> i64:
+    if cp < 0 or cp > 1114111: return 0
+    if cp < 128:
+        dst[off] = cp
+        return 1
+    if cp < 2048:
+        dst[off] = 192 | (cp >> 6)
+        dst[off + 1] = 128 | (cp & 63)
+        return 2
+    if cp < 65536:
+        dst[off] = 224 | (cp >> 12)
+        dst[off + 1] = 128 | ((cp >> 6) & 63)
+        dst[off + 2] = 128 | (cp & 63)
+        return 3
+    dst[off] = 240 | (cp >> 18)
+    dst[off + 1] = 128 | ((cp >> 12) & 63)
+    dst[off + 2] = 128 | ((cp >> 6) & 63)
+    dst[off + 3] = 128 | (cp & 63)
+    return 4
+
+pub fn utf8_encode_runes(runes: i64[], count: i64) -> bytes:
+    let mut tot: i64 = 0
+    let mut i: i64 = 0
+    while i < count:
+        let cp: i64 = runes[i]
+        if cp < 128: tot += 1
+        elif cp < 2048: tot += 2
+        elif cp < 65536: tot += 3
+        else: tot += 4
+        i += 1
+    let out: bytes = bytes(tot)
+    let mut off: i64 = 0
+    i = 0
+    while i < count:
+        off += utf8_encode_rune(runes[i], out, off)
+        i += 1
+    return out
+
+pub fn utf8_str_to_bytes(s: string) -> bytes:
+    let n: i64 = s.length()
+    let b: bytes = bytes(n)
+    let mut i: i64 = 0
+    while i < n:
+        b[i] = ord(s[i])
+        i += 1
+    return b

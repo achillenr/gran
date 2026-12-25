@@ -1,0 +1,100 @@
+// ===================================================================
+// STD/CLI.GRAN — Parseur d'options CLI (--flag, -o val, --opt=val, aide auto)
+// ===================================================================
+
+struct CliArgs {
+    flags: Dict[string, i64],
+    opts: Dict[string, string],
+    has_opt: Dict[string, i64],
+    positionals: List[string],
+    want_help: i64
+}
+
+fn cli_str_slice(s: string, st: i64, ed: i64) -> string:
+    let mut out: string = ""
+    let mut i: i64 = st
+    while i < ed:
+        out = out + s[i]
+        i += 1
+    return out
+
+fn cli_find_eq(s: string) -> i64:
+    let n: i64 = s.length()
+    let mut i: i64 = 0
+    while i < n:
+        if ord(s[i]) == 61: return i
+        i += 1
+    return -1
+
+fn cli_in_list(lst: List[string], val: string) -> bool:
+    let mut i: i64 = 0
+    while i < lst.length():
+        if lst[i] == val: return true
+        i += 1
+    return false
+
+pub fn cli_parse(argv: List[string], val_opts: List[string]) -> CliArgs:
+    let flags: Dict[string, i64] = {}
+    let opts: Dict[string, string] = {}
+    let has_opt: Dict[string, i64] = {}
+    let pos: List[string] = []
+    let mut help: i64 = 0
+    let mut i: i64 = 1
+    while i < argv.length():
+        let a: string = argv[i]
+        let n: i64 = a.length()
+        if a == "-h" or a == "--help":
+            help = 1
+            flags["help"] = 1
+            i += 1
+        elif n > 2 and ord(a[0]) == 45 and ord(a[1]) == 45:
+            let eq: i64 = cli_find_eq(a)
+            if eq > 2:
+                let k: string = cli_str_slice(a, 2, eq)
+                let v: string = cli_str_slice(a, eq + 1, n)
+                opts[k] = v
+                has_opt[k] = 1
+                i += 1
+            else:
+                let k2: string = cli_str_slice(a, 2, n)
+                if cli_in_list(val_opts, k2) and i + 1 < argv.length():
+                    opts[k2] = argv[i + 1]
+                    has_opt[k2] = 1
+                    i += 2
+                else:
+                    flags[k2] = 1
+                    i += 1
+        elif n == 2 and ord(a[0]) == 45:
+            let k3: string = cli_str_slice(a, 1, 2)
+            if cli_in_list(val_opts, k3) and i + 1 < argv.length():
+                opts[k3] = argv[i + 1]
+                has_opt[k3] = 1
+                i += 2
+            else:
+                flags[k3] = 1
+                i += 1
+        else:
+            pos.add(a)
+            i += 1
+    return CliArgs(flags, opts, has_opt, pos, help)
+
+pub fn cli_has_flag(ca: CliArgs, name: string) -> bool:
+    return ca.flags[name] == 1
+
+pub fn cli_get_opt(ca: CliArgs, name: string, fallback: string) -> string:
+    if ca.has_opt[name] != 1: return fallback
+    return ca.opts[name]
+
+pub fn cli_pos_count(ca: CliArgs) -> i64:
+    return ca.positionals.length()
+
+pub fn cli_pos_get(ca: CliArgs, idx: i64) -> string:
+    return ca.positionals[idx]
+
+pub fn cli_format_help(prog: string, desc: string, usage_opts: List[string]) -> string:
+    let mut out: string = prog + " - " + desc + "\nUsage: " + prog + " [OPTIONS]\nOptions:\n"
+    let mut i: i64 = 0
+    while i < usage_opts.length():
+        out = out + "  " + usage_opts[i] + "\n"
+        i += 1
+    return out

@@ -1,0 +1,110 @@
+// ===================================================================
+// STD/NET.GRAN — Sockets TCP/UDP natifs Win32 (ws2_32.dll) + HTTP/1.1
+// ===================================================================
+
+extern "ws2_32.dll" fn ws_startup "WSAStartup" (ver: i64, wsadata: ptr) -> i64
+extern "ws2_32.dll" fn ws_cleanup "WSACleanup" () -> i64
+extern "ws2_32.dll" fn ws_socket "socket" (af: i64, stype: i64, proto: i64) -> i64
+extern "ws2_32.dll" fn ws_bind "bind" (s: i64, addr: ptr, namelen: i64) -> i64
+extern "ws2_32.dll" fn ws_listen "listen" (s: i64, backlog: i64) -> i64
+extern "ws2_32.dll" fn ws_accept "accept" (s: i64, addr: ptr, addrlen: ptr) -> i64
+extern "ws2_32.dll" fn ws_connect "connect" (s: i64, addr: ptr, namelen: i64) -> i64
+extern "ws2_32.dll" fn ws_send "send" (s: i64, buf: ptr, len: i64, flags: i64) -> i64
+extern "ws2_32.dll" fn ws_recv "recv" (s: i64, buf: ptr, len: i64, flags: i64) -> i64
+extern "ws2_32.dll" fn ws_close "closesocket" (s: i64) -> i64
+extern "ws2_32.dll" fn ws_setsockopt "setsockopt" (s: i64, level: i64, optname: i64, optval: ptr, optlen: i64) -> i64
+
+const AF_INET     = 2
+const SOCK_STREAM = 1
+const SOCK_DGRAM  = 2
+const IPPROTO_TCP = 6
+const IPPROTO_UDP = 17
+const SOL_SOCKET  = 65535
+const SO_REUSEADDR = 4
+
+pub fn net_init() -> i64:
+    let wsa: bytes = bytes(512)
+    return ws_startup(514, wsa.ptr()) // MAKEWORD(2, 2) = 0x0202 = 514
+
+pub fn net_cleanup() -> i64:
+    return ws_cleanup()
+
+pub fn net_sockaddr_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64) -> bytes:
+    let sa: bytes = bytes(16)
+    sa[0] = AF_INET
+    sa[1] = 0
+    sa[2] = (port >> 8) & 255
+    sa[3] = port & 255
+    sa[4] = a & 255
+    sa[5] = b & 255
+    sa[6] = c & 255
+    sa[7] = d & 255
+    return sa
+
+pub fn tcp_listen(port: i64) -> i64:
+    let s: i64 = ws_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+    if s < 0: return -1
+    let opt: i64[] = i64_buf(1)
+    opt[0] = 1
+    ws_setsockopt(s, SOL_SOCKET, SO_REUSEADDR, opt.ptr(), 4)
+    let sa: bytes = net_sockaddr_ipv4(127, 0, 0, 1, port)
+    if ws_bind(s, sa.ptr(), 16) != 0:
+        ws_close(s)
+        return -1
+    if ws_listen(s, 16) != 0:
+        ws_close(s)
+        return -1
+    return s
+
+pub fn tcp_accept(srv: i64) -> i64:
+    return ws_accept(srv, 0, 0)
+
+pub fn tcp_connect_ipv4(a: i64, b: i64, c: i64, d: i64, port: i64) -> i64:
+    let s: i64 = ws_socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+    if s < 0: return -1
+    let sa: bytes = net_sockaddr_ipv4(a, b, c, d, port)
+    if ws_connect(s, sa.ptr(), 16) != 0:
+        ws_close(s)
+        return -1
+    return s
+
+pub fn udp_socket() -> i64:
+    return ws_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+
+pub fn tcp_send_str(sock: i64, s: string) -> i64:
+    let n: i64 = s.length()
+    let b: bytes = bytes(n)
+    let mut i: i64 = 0
+    while i < n:
+        b[i] = ord(s[i])
+        i += 1
+    return ws_send(sock, b.ptr(), n, 0)
+
+pub fn tcp_recv_str(sock: i64, max_len: i64) -> string:
+    let b: bytes = bytes(max_len)
+    let got: i64 = ws_recv(sock, b.ptr(), max_len, 0)
+    if got <= 0: return ""
+    let mut out: string = ""
+    let mut i: i64 = 0
+    while i < got:
+        out = out + chr(b[i])
+        i += 1
+    return out
+
+pub fn tcp_close(sock: i64) -> i64:
+    return ws_close(sock)
+
+pub fn http_build_response(status: i64, body: string) -> string:
+    let mut reason: string = "OK"
+    if status == 404: reason = "Not Found"
+    elif status == 500: reason = "Internal Server Error"
+    return "HTTP/1.1 " + str(status) + " " + reason + "\r\nContent-Length: " + str(body.length()) + "\r\nConnection: close\r\n\r\n" + body
+
+pub fn http_get_loopback(port: i64, path: string) -> string:
+    let c: i64 = tcp_connect_ipv4(127, 0, 0, 1, port)
+    if c < 0: return ""
+    let req: string = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    tcp_send_str(c, req)
+    let resp: string = tcp_recv_str(c, 4096)
+    tcp_close(c)
+    return resp

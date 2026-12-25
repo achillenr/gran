@@ -1,0 +1,297 @@
+// ===================================================================
+// STD/JSON.GRAN — Parseur & serialiseur JSON rapide sur `bytes` / arene plate
+// ===================================================================
+
+const JSON_NULL   = 0
+const JSON_BOOL   = 1
+const JSON_INT    = 2
+const JSON_FLOAT  = 3
+const JSON_STR    = 4
+const JSON_ARRAY  = 5
+const JSON_OBJECT = 6
+
+struct JsonDoc {
+    kind: i64[],
+    ival: i64[],
+    ival2: i64[],
+    fval: f64[],
+    count: i64,
+    cap: i64,
+    child_pool: i64[],
+    child_len: i64,
+    str_buf: bytes,
+    str_len: i64,
+    root: i64,
+    err: i64
+}
+
+struct JsonParser {
+    src: bytes,
+    len: i64,
+    pos: i64,
+    doc: JsonDoc
+}
+
+fn jp_add_node(d: JsonDoc, k: i64, v1: i64, v2: i64, fv: f64) -> i64:
+    let id: i64 = d.count
+    if id >= d.cap:
+        d.err = 1
+        return 0
+    d.kind[id] = k
+    d.ival[id] = v1
+    d.ival2[id] = v2
+    d.fval[id] = fv
+    d.count = id + 1
+    return id
+
+fn jp_skip_ws(p: JsonParser) -> i64:
+    let s: bytes = p.src
+    let n: i64 = p.len
+    while p.pos < n:
+        let c: i64 = s[p.pos]
+        if c == 32 or c == 9 or c == 10 or c == 13:
+            p.pos = p.pos + 1
+        else:
+            break
+    return 0
+
+fn jp_parse_str_node(p: JsonParser) -> i64:
+    let s: bytes = p.src
+    let n: i64 = p.len
+    let d: JsonDoc = p.doc
+    let sb: bytes = d.str_buf
+    p.pos = p.pos + 1 // skip '"'
+    let off: i64 = d.str_len
+    let mut sl: i64 = off
+    while p.pos < n and s[p.pos] != 34:
+        let c: i64 = s[p.pos]
+        if c == 92 and p.pos + 1 < n:
+            let e: i64 = s[p.pos + 1]
+            if e == 110: sb[sl] = 10
+            elif e == 114: sb[sl] = 13
+            elif e == 116: sb[sl] = 9
+            elif e == 98: sb[sl] = 8
+            elif e == 102: sb[sl] = 12
+            else: sb[sl] = e
+            sl += 1
+            p.pos = p.pos + 2
+        else:
+            sb[sl] = c
+            sl += 1
+            p.pos = p.pos + 1
+    if p.pos < n and s[p.pos] == 34:
+        p.pos = p.pos + 1
+    else:
+        d.err = 1
+    d.str_len = sl
+    return jp_add_node(d, JSON_STR, off, sl - off, 0.0)
+
+fn jp_parse_num(p: JsonParser) -> i64:
+    let s: bytes = p.src
+    let n: i64 = p.len
+    let st: i64 = p.pos
+    let mut is_neg: i64 = 0
+    if p.pos < n and s[p.pos] == 45:
+        is_neg = 1
+        p.pos = p.pos + 1
+    let mut iv: i64 = 0
+    while p.pos < n and s[p.pos] >= 48 and s[p.pos] <= 57:
+        iv = iv * 10 + (s[p.pos] - 48)
+        p.pos = p.pos + 1
+    let mut is_fl: i64 = 0
+    if p.pos < n and s[p.pos] == 46:
+        is_fl = 1
+        p.pos = p.pos + 1
+        while p.pos < n and s[p.pos] >= 48 and s[p.pos] <= 57:
+            p.pos = p.pos + 1
+    if p.pos < n and (s[p.pos] == 101 or s[p.pos] == 69):
+        is_fl = 1
+        p.pos = p.pos + 1
+        if p.pos < n and (s[p.pos] == 43 or s[p.pos] == 45):
+            p.pos = p.pos + 1
+        while p.pos < n and s[p.pos] >= 48 and s[p.pos] <= 57:
+            p.pos = p.pos + 1
+    if is_fl == 1:
+        let mut ns: string = ""
+        let mut i: i64 = st
+        while i < p.pos:
+            ns = ns + chr(s[i])
+            i += 1
+        return jp_add_node(p.doc, JSON_FLOAT, 0, 0, float(ns))
+    if is_neg == 1: iv = -iv
+    return jp_add_node(p.doc, JSON_INT, iv, 0, 0.0)
+
+fn jp_parse_val(p: JsonParser) -> i64:
+    jp_skip_ws(p)
+    if p.pos >= p.len:
+        p.doc.err = 1
+        return jp_add_node(p.doc, JSON_NULL, 0, 0, 0.0)
+    let s: bytes = p.src
+    let c: i64 = s[p.pos]
+    if c == 34:
+        return jp_parse_str_node(p)
+    if c == 123:
+        // Object { k: v, ... }
+        p.pos = p.pos + 1
+        jp_skip_ws(p)
+        let tmp: i64[] = i64_buf(256)
+        let mut cnt: i64 = 0
+        if p.pos < p.len and s[p.pos] != 125:
+            while p.pos < p.len:
+                jp_skip_ws(p)
+                let kn: i64 = jp_parse_str_node(p)
+                jp_skip_ws(p)
+                if p.pos < p.len and s[p.pos] == 58: p.pos = p.pos + 1
+                let vn: i64 = jp_parse_val(p)
+                tmp[cnt * 2] = kn
+                tmp[cnt * 2 + 1] = vn
+                cnt += 1
+                jp_skip_ws(p)
+                if p.pos < p.len and s[p.pos] == 44:
+                    p.pos = p.pos + 1
+                else:
+                    break
+        if p.pos < p.len and s[p.pos] == 125: p.pos = p.pos + 1
+        let d: JsonDoc = p.doc
+        let st_c: i64 = d.child_len
+        let mut ci: i64 = 0
+        while ci < cnt * 2:
+            d.child_pool[st_c + ci] = tmp[ci]
+            ci += 1
+        d.child_len = st_c + cnt * 2
+        return jp_add_node(d, JSON_OBJECT, st_c, cnt, 0.0)
+    if c == 91:
+        // Array [ v, ... ]
+        p.pos = p.pos + 1
+        jp_skip_ws(p)
+        let tmp_a: i64[] = i64_buf(256)
+        let mut acnt: i64 = 0
+        if p.pos < p.len and s[p.pos] != 93:
+            while p.pos < p.len:
+                tmp_a[acnt] = jp_parse_val(p)
+                acnt += 1
+                jp_skip_ws(p)
+                if p.pos < p.len and s[p.pos] == 44:
+                    p.pos = p.pos + 1
+                else:
+                    break
+        if p.pos < p.len and s[p.pos] == 93: p.pos = p.pos + 1
+        let d2: JsonDoc = p.doc
+        let st_a: i64 = d2.child_len
+        let mut ai: i64 = 0
+        while ai < acnt:
+            d2.child_pool[st_a + ai] = tmp_a[ai]
+            ai += 1
+        d2.child_len = st_a + acnt
+        return jp_add_node(d2, JSON_ARRAY, st_a, acnt, 0.0)
+    if c == 116 and p.pos + 3 < p.len:
+        p.pos = p.pos + 4
+        return jp_add_node(p.doc, JSON_BOOL, 1, 0, 0.0)
+    if c == 102 and p.pos + 4 < p.len:
+        p.pos = p.pos + 5
+        return jp_add_node(p.doc, JSON_BOOL, 0, 0, 0.0)
+    if c == 110 and p.pos + 3 < p.len:
+        p.pos = p.pos + 4
+        return jp_add_node(p.doc, JSON_NULL, 0, 0, 0.0)
+    if c == 45 or (c >= 48 and c <= 57):
+        return jp_parse_num(p)
+    p.doc.err = 1
+    p.pos = p.pos + 1
+    return jp_add_node(p.doc, JSON_NULL, 0, 0, 0.0)
+
+pub fn json_parse(src: bytes) -> JsonDoc:
+    let cap: i64 = 1024
+    let doc: JsonDoc = JsonDoc(i64_buf(cap), i64_buf(cap), i64_buf(cap), f64_buf(cap), 0, cap, i64_buf(4096), 0, bytes(src.length() + 64), 0, 0, 0)
+    let p: JsonParser = JsonParser(src, src.length(), 0, doc)
+    doc.root = jp_parse_val(p)
+    return doc
+
+pub fn json_parse_str(s: string) -> JsonDoc:
+    let n: i64 = s.length()
+    let b: bytes = bytes(n)
+    let mut i: i64 = 0
+    while i < n:
+        b[i] = ord(s[i])
+        i += 1
+    return json_parse(b)
+
+pub fn json_kind(doc: JsonDoc, id: i64) -> i64: return doc.kind[id]
+pub fn json_as_int(doc: JsonDoc, id: i64) -> i64: return doc.ival[id]
+pub fn json_as_float(doc: JsonDoc, id: i64) -> f64: return doc.fval[id]
+pub fn json_as_bool(doc: JsonDoc, id: i64) -> bool: return doc.ival[id] != 0
+
+pub fn json_as_str(doc: JsonDoc, id: i64) -> string:
+    let off: i64 = doc.ival[id]
+    let n: i64 = doc.ival2[id]
+    let sb: bytes = doc.str_buf
+    let mut out: string = ""
+    let mut i: i64 = 0
+    while i < n:
+        out = out + chr(sb[off + i])
+        i += 1
+    return out
+
+pub fn json_arr_len(doc: JsonDoc, id: i64) -> i64: return doc.ival2[id]
+pub fn json_arr_get(doc: JsonDoc, id: i64, idx: i64) -> i64: return doc.child_pool[doc.ival[id] + idx]
+
+pub fn json_obj_get(doc: JsonDoc, id: i64, key: string) -> i64:
+    let st: i64 = doc.ival[id]
+    let cnt: i64 = doc.ival2[id]
+    let mut i: i64 = 0
+    while i < cnt:
+        let kn: i64 = doc.child_pool[st + i * 2]
+        if json_as_str(doc, kn) == key:
+            return doc.child_pool[st + i * 2 + 1]
+        i += 1
+    return -1
+
+fn jp_escape_str(s: string) -> string:
+    let mut out: string = "\""
+    let n: i64 = s.length()
+    let mut i: i64 = 0
+    while i < n:
+        let c: i64 = ord(s[i])
+        if c == 34: out = out + "\\\""
+        elif c == 92: out = out + "\\\\"
+        elif c == 10: out = out + "\\n"
+        elif c == 13: out = out + "\\r"
+        elif c == 9: out = out + "\\t"
+        else: out = out + chr(c)
+        i += 1
+    return out + "\""
+
+pub fn json_stringify(doc: JsonDoc, id: i64) -> string:
+    let k: i64 = doc.kind[id]
+    if k == JSON_NULL: return "null"
+    if k == JSON_BOOL:
+        if doc.ival[id] != 0: return "true"
+        return "false"
+    if k == JSON_INT: return str(doc.ival[id])
+    if k == JSON_FLOAT:
+        let v1000: i64 = int(doc.fval[id] * 1000.0)
+        let whole: i64 = v1000 / 1000
+        let mut frac: i64 = v1000 - whole * 1000
+        if frac < 0: frac = -frac
+        return str(whole) + "." + str(frac)
+    if k == JSON_STR: return jp_escape_str(json_as_str(doc, id))
+    if k == JSON_ARRAY:
+        let mut out: string = "["
+        let cnt: i64 = doc.ival2[id]
+        let st: i64 = doc.ival[id]
+        let mut i: i64 = 0
+        while i < cnt:
+            if i > 0: out = out + ","
+            out = out + json_stringify(doc, doc.child_pool[st + i])
+            i += 1
+        return out + "]"
+    if k == JSON_OBJECT:
+        let mut out2: string = "{"
+        let cnt2: i64 = doc.ival2[id]
+        let st2: i64 = doc.ival[id]
+        let mut j: i64 = 0
+        while j < cnt2:
+            if j > 0: out2 = out2 + ","
+            out2 = out2 + json_stringify(doc, doc.child_pool[st2 + j * 2]) + ":" + json_stringify(doc, doc.child_pool[st2 + j * 2 + 1])
+            j += 1
+        return out2 + "}"
+    return "null"
